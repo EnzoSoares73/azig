@@ -24,7 +24,8 @@ const sync = @import("pools/sync.zig");
 const Libuv = @import("libuv_io.zig").Libuv;
 const Task = @import("libuv_io.zig").Task;
 const GenericWorker = @import("worker.zig").Worker;
-const GenericAcceptor = @import("acceptor.zig").Acceptor;
+const supervisor_file = @import("supervisor.zig");
+const sockets_file = @import("sockets.zig");
 const logger = std.log.scoped(.server);
 
 /// Largest accepted request head (request line + headers). Larger heads get a 431.
@@ -138,8 +139,6 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         linger_list: std.DoublyLinkedList,
         max_payload_size: u64,
         allowed_methods: []const []const u8,
-        /// Receives the byte sent with each connection over the worker's IPC channel.
-        channel_buffer: [16]u8,
     };
 
     return struct {
@@ -156,8 +155,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         mutex: std.Io.Mutex = .init,
         stop_requested: bool = false,
         workers: []Worker = &.{},
-        /// Only in acceptor mode, while it runs.
-        acceptor: ?*Acceptor = null,
+        /// Only in the supervisor process in process mode, while it runs.
+        supervisor: ?*Supervisor = null,
         /// The port actually bound while the server is listening
         bound_port: u16 = 0,
 
@@ -187,19 +186,22 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             .uvCheck = uvCheck,
             .bindAndListen = bindAndListen,
             .usesReusePort = usesReusePort,
-            .watchInterrupt = watchInterrupt,
+            .watchSignal = watchSignal,
+            .onInterrupt = onInterrupt,
+            .onTerminate = onTerminate,
+            .setBoundPort = setBoundPort,
+            .closeSocket = sockets_file.close,
             .logRoutes = logRoutes,
             .closeConnectionHandle = closeConnectionHandle,
-            .acceptConnection = acceptConnection,
             .onConnection = onConnection,
             .isStopping = isStopping,
         };
         const Worker = GenericWorker(internals);
-        const Acceptor = GenericAcceptor(internals, Worker);
+        const Supervisor = supervisor_file.Supervisor(internals);
         const Source = Worker.Source;
 
-        const Mode = enum { single, reuse_port, acceptor };
-        const Plan = struct { mode: Mode, workers: usize };
+        const Mode = enum { threads, processes, worker_process };
+        const Plan = struct { mode: Mode, processes: usize, threads: usize };
 
         /// Call `deinit` once the server is no longer used (after `start()` has returned).
         /// `router` is compiled into a lookup tree at comptime; invalid route trees fail to compile.
@@ -221,13 +223,10 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// Returns an error if a loop cannot be set up or the address cannot be bound.
         pub fn start(self: *Self) WorkerError!void {
             const plan = planFor(self.config);
-            if (plan.mode == .single) {
-                logger.info("Starting server", .{});
-            } else {
-                logger.info("Starting server with {d} workers ({s})", .{ plan.workers, @tagName(plan.mode) });
-            }
+            if (plan.mode != .worker_process) logger.info("Starting server", .{});
 
-            const workers = try self.allocator.alloc(Worker, plan.workers);
+            // The supervisor's workers are processes.
+            const workers = try self.allocator.alloc(Worker, if (plan.mode == .processes) 0 else plan.threads);
             defer self.allocator.free(workers);
             for (workers, 0..) |*worker, index| worker.* = .{ .server = self, .index = index };
 
@@ -244,20 +243,54 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 self.mutex.unlock(sync.io());
             }
 
-            var acceptor: Acceptor = .{ .server = self, .workers = workers };
+            var supervisor: Supervisor = .{ .server = self, .processes = plan.processes, .threads = plan.threads };
             const result = switch (plan.mode) {
-                .single, .reuse_port => workers[0].run(.{ .listen = self.config.port }, if (plan.workers > 1) Worker.spawnOthers else null),
-                .acceptor => acceptor.run(),
+                .processes => if (comptime supervisor_file.supported) supervisor.run() else unreachable,
+                .threads, .worker_process => self.runWorkers(workers, plan.mode),
             };
             for (workers) |*worker| {
                 if (worker.thread) |thread| thread.join();
             }
             try result;
-            if (acceptor.start_error) |err| return err;
             for (workers) |*worker| {
                 if (worker.start_error) |err| return err;
             }
-            logger.info("Server stopped", .{});
+            if (plan.mode != .worker_process) logger.info("Server stopped", .{});
+        }
+
+        /// Runs the first worker on this thread and the others on their own.
+        fn runWorkers(self: *Self, workers: []Worker, mode: Mode) WorkerError!void {
+            var sockets: []sockets_file.Socket = &.{};
+            defer self.allocator.free(sockets);
+            if (mode == .threads) {
+                sockets = try self.allocator.alloc(sockets_file.Socket, workers.len);
+                const port = sockets_file.listen(internals, self.allocator, self.config, sockets, usesReusePort(self.config)) catch |err| {
+                    self.allocator.free(sockets);
+                    sockets = &.{};
+                    return err;
+                };
+                self.mutex.lockUncancelable(sync.io());
+                self.bound_port = port;
+                self.mutex.unlock(sync.io());
+            }
+            const Sources = struct {
+                sockets: []sockets_file.Socket,
+                fn get(sources: @This(), index: usize) Source {
+                    if (sources.sockets.len > 0) return .{ .socket = sources.sockets[index] };
+                    return .{ .supervisor = @intCast(supervisor_file.first_channel_fd + index) };
+                }
+            };
+            const sources: Sources = .{ .sockets = sockets };
+
+            for (workers[1..], 1..) |*worker, index| {
+                worker.thread = std.Thread.spawn(.{}, Worker.threadMain, .{ worker, sources.get(index) }) catch |err| {
+                    logger.warn("Failed to spawn a worker thread: {}", .{err});
+                    if (sockets.len > 0) for (sockets[index..]) |socket| sockets_file.close(socket);
+                    worker.fail(error.WorkerSpawnFailed);
+                    break;
+                };
+            }
+            try workers[0].run(sources.get(0));
         }
 
         fn isStopping(self: *Self) bool {
@@ -272,17 +305,26 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
         // How the server will work based on config
         fn planFor(config: Config) Plan {
-            const count: usize = config.num_workers orelse std.Thread.getCpuCount() catch |err| blk: {
-                logger.warn("Failed to get the CPU count, running a single worker: {}", .{err});
-                break :blk 1;
-            };
-            if (count == 0) return .{ .mode = .single, .workers = 1 };
-            if (usesReusePort(config)) return .{ .mode = .reuse_port, .workers = count };
-            if (count == 1) return .{ .mode = .single, .workers = 1 };
-            return .{ .mode = .acceptor, .workers = count };
+            const threads = @max(1, config.threads orelse cpuCount());
+            const processes = config.num_workers orelse cpuCount();
+            if (processes == 0) return .{ .mode = .threads, .processes = 0, .threads = threads };
+            if (!supervisor_file.supported) {
+                logger.warn("Worker processes are not supported on this platform, running every worker as a thread", .{});
+                return .{ .mode = .threads, .processes = 0, .threads = processes * threads };
+            }
+            if (supervisor_file.isWorkerProcess()) return .{ .mode = .worker_process, .processes = 1, .threads = threads };
+            return .{ .mode = .processes, .processes = processes, .threads = threads };
         }
 
-        /// Binds `server` and starts listening; returns the bound port (resolves port 0).
+        fn cpuCount() usize {
+            return std.Thread.getCpuCount() catch |err| {
+                logger.warn("Failed to get the CPU count, using 1: {}", .{err});
+                return 1;
+            };
+        }
+
+        /// Binds `server` and starts listening unless `on_connection` is null; returns the bound
+        /// port (resolves port 0).
         fn bindAndListen(allocator: mem.Allocator, config: Config, server: *uv.uv_tcp_t, port: u16, reuse_port: bool, on_connection: uv.uv_connection_cb) WorkerError!u16 {
             // libuv expects a null-terminated string; the configured address is a plain slice.
             const listen_address = try allocator.dupeSentinel(u8, config.listen_address, 0);
@@ -293,22 +335,41 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             // Some platforms only report errors such as EADDRINUSE from uv_listen, so both are checked.
             const flags: c_uint = if (reuse_port) uv.UV_TCP_REUSEPORT else 0;
             try uvCheck(uv.uv_tcp_bind(server, @ptrCast(&addr), flags), "bind the server", error.BindFailed);
+            if (on_connection == null) {
+                // libuv reports a failed bind (EADDRINUSE) only from uv_listen; the socket then
+                // has no port yet.
+                const bound = boundPort(server) orelse 0;
+                if (bound == 0) {
+                    logger.warn("Failed to bind the server: address already in use", .{});
+                    return error.BindFailed;
+                }
+                return bound;
+            }
             try uvCheck(uv.uv_listen(@ptrCast(server), config.backlog_size, on_connection), "listen", error.ListenFailed);
+            return boundPort(server) orelse port;
+        }
 
+        fn boundPort(server: *uv.uv_tcp_t) ?u16 {
             var bound_addr: uv.struct_sockaddr_in = undefined;
             var bound_len: c_int = @sizeOf(uv.struct_sockaddr_in);
-            if (uv.uv_tcp_getsockname(server, @ptrCast(&bound_addr), &bound_len) == 0) {
-                return mem.bigToNative(u16, bound_addr.sin_port);
-            }
-            return port;
+            if (uv.uv_tcp_getsockname(server, @ptrCast(&bound_addr), &bound_len) != 0) return null;
+            return mem.bigToNative(u16, bound_addr.sin_port);
+        }
+
+        /// For a worker process, once it has received its listener.
+        fn setBoundPort(self: *Self, server: *uv.uv_tcp_t) void {
+            const port = boundPort(server) orelse return;
+            self.mutex.lockUncancelable(sync.io());
+            defer self.mutex.unlock(sync.io());
+            self.bound_port = port;
         }
 
         /// libuv turns SIGINT (a console Ctrl+C event on Windows) into a regular callback on the
         /// loop. One-shot: a second Ctrl+C gets the default behaviour and terminates the process.
-        fn watchInterrupt(self: *Self, loop: *uv.uv_loop_t, signal: *uv.uv_signal_t) StartError!void {
+        fn watchSignal(self: *Self, loop: *uv.uv_loop_t, signal: *uv.uv_signal_t, signum: c_int, callback: uv.uv_signal_cb) StartError!void {
             try uvCheck(uv.uv_signal_init(loop, signal), "initialize the interrupt signal", error.InterruptSignalInitFailed);
             signal.data = self;
-            try uvCheck(uv.uv_signal_start_oneshot(signal, onInterrupt, uv.SIGINT), "watch for interrupts", error.InterruptSignalInitFailed);
+            try uvCheck(uv.uv_signal_start_oneshot(signal, callback, signum), "watch for interrupts", error.InterruptSignalInitFailed);
         }
 
         /// The port the server is listening on, or null if it is not (yet) ready to serve.
@@ -316,12 +377,10 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         pub fn listeningPort(self: *Self) ?u16 {
             self.mutex.lockUncancelable(sync.io());
             defer self.mutex.unlock(sync.io());
-            if (self.workers.len == 0) return null;
+            if (self.supervisor) |supervisor| return if (supervisor.ready) self.bound_port else null;
+            if (self.workers.len == 0 or self.bound_port == 0) return null;
             for (self.workers) |*worker| {
                 if (worker.stop_signal == null) return null;
-            }
-            if (self.acceptor) |acceptor| {
-                if (!acceptor.ready) return null;
             }
             return self.bound_port;
         }
@@ -333,8 +392,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             defer self.mutex.unlock(sync.io());
 
             self.stop_requested = true;
-            if (self.acceptor) |acceptor| {
-                if (acceptor.stop_signal) |signal| _ = uv.uv_async_send(signal);
+            if (self.supervisor) |supervisor| {
+                if (supervisor.stop_signal) |signal| _ = uv.uv_async_send(signal);
             }
             for (self.workers) |*worker| {
                 if (worker.stop_signal) |signal| _ = uv.uv_async_send(signal);
@@ -354,6 +413,11 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         fn onInterrupt(handle: [*c]uv.uv_signal_t, _: c_int) callconv(.c) void {
             const self: *Self = @ptrCast(@alignCast(handle.*.data));
             logger.info("Interrupt received", .{});
+            self.stop();
+        }
+
+        fn onTerminate(handle: [*c]uv.uv_signal_t, _: c_int) callconv(.c) void {
+            const self: *Self = @ptrCast(@alignCast(handle.*.data));
             self.stop();
         }
 
@@ -1232,7 +1296,7 @@ test "start returns an error when the port is already in use" {
         }
     }.run;
 
-    var first = try TestServer.init(allocator, .{ .port = 0 }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    var first = try TestServer.init(allocator, .{ .port = 0, .num_workers = 0, .reuse_port = false }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer first.deinit();
     const thread = try std.Thread.spawn(.{}, run, .{&first});
     defer {
@@ -1242,7 +1306,7 @@ test "start returns an error when the port is already in use" {
 
     const port = try waitUntilListening(&first);
 
-    var second = try TestServer.init(allocator, .{}, .{ .handlers = &.{.any("", onResponse)} }, {});
+    var second = try TestServer.init(allocator, .{ .num_workers = 0, .reuse_port = false }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer second.deinit();
     second.config.port = port;
     if (second.start()) |_| {
@@ -1264,7 +1328,7 @@ test "stop called before start makes start return" {
         fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
     }.onResponse;
 
-    var server = try TestServer.init(allocator, .{ .port = 2602 }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    var server = try TestServer.init(allocator, .{ .num_workers = 0, .port = 2602 }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
     server.stop();
     // Would block forever if the early stop request were lost.
@@ -1309,7 +1373,7 @@ test "testing server" {
         }
     }.run;
 
-    var server = try TestServer.init(allocator, .{}, .{ .handlers = &.{.any("", onResponse)} }, {});
+    var server = try TestServer.init(allocator, .{ .num_workers = 0 }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, run, .{&server});
 
@@ -1510,6 +1574,7 @@ test "should handle mid-request timeout gracefully" {
     }.run;
 
     var server = try TestServer.init(allocator, Config{
+        .num_workers = 0,
         .timeout = 100,
     }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
@@ -1562,6 +1627,7 @@ test "should handle mid-request timeout gracefully, where afterProcess is called
     }.run;
 
     var server = try TestServer.init(allocator, Config{
+        .num_workers = 0,
         .timeout = 100,
     }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
@@ -1606,6 +1672,7 @@ test "should enforce max_payload_size limit" {
 
     const max_payload_size: u64 = comptime std.math.pow(u64, 2, 17);
     var server = try TestServer.init(allocator, Config{
+        .num_workers = 0,
         .max_payload_size = max_payload_size,
     }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
@@ -1691,7 +1758,7 @@ test "should call middlewares in order" {
         }
     }.run;
 
-    var server = try TestServer.init(allocator, Config{}, .{
+    var server = try TestServer.init(allocator, Config{ .num_workers = 0 }, .{
         .middlewares = &.{ mid1, mid2, mid3 },
         .handlers = &.{.any("", onResponse)},
     }, {});
@@ -1765,7 +1832,7 @@ test "pipelined requests sent in a single write are answered in order" {
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -1802,7 +1869,7 @@ test "pipelined requests split across reads, including a large body, are answere
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -1854,7 +1921,7 @@ test "bytes sent after an inactivity timeout are ignored and the server keeps se
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -1921,7 +1988,7 @@ test "slow handlers do not stall the server" {
         }
     }.handler;
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -1984,7 +2051,7 @@ test "handlers can run io.async tasks concurrently" {
         }
     }.handler;
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -2022,7 +2089,7 @@ test "a handler that exceeds the timeout is canceled" {
         }
     }.handler;
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -2054,7 +2121,7 @@ test "stop cancels the handlers still running" {
         }
     }.handler;
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     const port = try waitUntilListening(&server);
@@ -2128,7 +2195,7 @@ test "handlers query a TCP backend concurrently through io" {
         }
     }.handler;
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -2206,7 +2273,7 @@ test "routes are chosen by path and method" {
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, routed_router, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, routed_router, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -2307,7 +2374,7 @@ test "404 and 405 run the middlewares of the routers the path is under" {
     defer _ = gpa.deinit();
 
     guarded_requests.store(0, .monotonic);
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, guarded_router, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, guarded_router, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -2383,41 +2450,36 @@ const WorkerTestApp = struct {
     }
 };
 
-test "reuse_port mode spreads connections across workers" {
+test "reuse_port spreads connections across threads" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // The kernel picks a listener by hashing each connection: 64 all landing on one of 4
-    // workers is vanishingly unlikely.
-    try expectSpreadAcrossWorkers(.{ .port = 0, .reuse_port = true, .num_workers = 4 });
+    // threads is vanishingly unlikely.
+    try expectSpreadAcrossWorkers(.{ .port = 0, .reuse_port = true, .num_workers = 0, .threads = 4 });
 }
 
-test "stop called before start makes start return with several workers" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-
+test "stop called before start makes start return with several threads" {
     var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0, .reuse_port = true, .num_workers = 3 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
-    defer server.deinit();
-    server.stop();
-    // Would block forever if any worker missed the early stop request.
-    try server.start();
+    inline for (.{ true, false }) |reuse_port| {
+        var server = try Server(void, void).init(allocator, .{ .port = 0, .reuse_port = reuse_port, .num_workers = 0, .threads = 3 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+        defer server.deinit();
+        server.stop();
+        // Would block forever if any worker missed the early stop request.
+        try server.start();
+    }
 }
 
-test "num_workers and reuse_port select the mode" {
+test "num_workers and threads select the mode" {
     const TestServer = Server(void, void);
     const Plan = TestServer.Plan;
-    try testing.expectEqual(Plan{ .mode = .single, .workers = 1 }, TestServer.planFor(.{ .num_workers = 0 }));
-    try testing.expectEqual(Plan{ .mode = .single, .workers = 1 }, TestServer.planFor(.{ .num_workers = 1 }));
-    try testing.expectEqual(Plan{ .mode = .acceptor, .workers = 8 }, TestServer.planFor(.{ .num_workers = 8 }));
-    try testing.expectEqual(Plan{ .mode = .single, .workers = 1 }, TestServer.planFor(.{ .reuse_port = true, .num_workers = 0 }));
     const cpus = try std.Thread.getCpuCount();
-    if (builtin.os.tag == .linux) {
-        try testing.expectEqual(Plan{ .mode = .reuse_port, .workers = 8 }, TestServer.planFor(.{ .reuse_port = true, .num_workers = 8 }));
-        try testing.expectEqual(cpus, TestServer.planFor(.{ .reuse_port = true }).workers);
-    } else {
-        try testing.expectEqual(Plan{ .mode = .acceptor, .workers = 8 }, TestServer.planFor(.{ .reuse_port = true, .num_workers = 8 }));
-    }
+    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .num_workers = 0 }));
+    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .num_workers = 0, .threads = 0 }));
+    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = cpus }, TestServer.planFor(.{ .num_workers = 0, .threads = null }));
+    try testing.expectEqual(Plan{ .mode = .processes, .processes = 4, .threads = 2 }, TestServer.planFor(.{ .num_workers = 4, .threads = 2 }));
+    try testing.expectEqual(Plan{ .mode = .processes, .processes = cpus, .threads = 1 }, TestServer.planFor(.{}));
 }
 
 fn expectSpreadAcrossWorkers(comptime config: Config) !void {
@@ -2456,19 +2518,8 @@ fn expectSpreadAcrossWorkers(comptime config: Config) !void {
     try testing.expectEqual(@as(?u16, null), server.listeningPort());
 }
 
-test "acceptor mode hands connections to every worker" {
-    try expectSpreadAcrossWorkers(.{ .port = 0, .num_workers = 4 });
-}
-
-test "stop called before start makes start return in acceptor mode" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
-
-    var server = try Server(void, void).init(allocator, .{ .port = 0, .num_workers = 3 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
-    defer server.deinit();
-    server.stop();
-    try server.start();
+test "threads sharing a socket all accept connections" {
+    try expectSpreadAcrossWorkers(.{ .port = 0, .reuse_port = false, .num_workers = 0, .threads = 4 });
 }
 
 fn headerPerPath(_: std.Io, request: *GenericRequest(void), response: *Response) !void {
@@ -2578,7 +2629,7 @@ test "produces negotiates the response type from Accept" {
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, negotiated_router, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, negotiated_router, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {
@@ -2670,7 +2721,7 @@ test "consumes checks the Content-Type of request bodies" {
     const allocator = gpa.allocator();
     defer _ = gpa.deinit();
 
-    var server = try Server(void, void).init(allocator, .{ .port = 0 }, consumes_router, {});
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, consumes_router, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, runServer, .{&server});
     defer {

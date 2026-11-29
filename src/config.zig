@@ -12,9 +12,13 @@ pub const Config = struct {
     task_stack_size: usize = constants.default_task_stack_size,
     /// Per worker. Connections accepted past it are closed right away.
     max_connections: u32 = constants.default_max_connections,
-    /// Linux only: each worker gets its own listener on the port (SO_REUSEPORT) and the kernel
-    /// balances connections. Other processes of the same user can then bind the port too.
-    reuse_port: bool = false,
-    // The default is the number of cpu cores
+    /// Linux only: each worker thread gets its own listener on the port (SO_REUSEPORT)
+    reuse_port: bool = true,
+    /// Worker processes, supervised by the process that calls `start()`, null is the number of CPU cores; 0 runs the
+    /// threads in the calling process, unsupervised (for tests and debugging).
+    /// Supported on Linux, Windows, macOS and FreeBSD; elsewhere workers are threads.
     num_workers: ?u16 = null,
+    /// Event loops (threads) per worker process. They share memory, so a crash in one takes
+    /// down the others. null is the number of CPU cores.
+    threads: ?u16 = 1,
 };

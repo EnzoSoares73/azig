@@ -1,0 +1,349 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const uv = @import("uv");
+const sync = @import("pools/sync.zig");
+const sockets_file = @import("sockets.zig");
+const logger = std.log.scoped(.server);
+
+pub const supported = switch (builtin.os.tag) {
+    .linux, .windows, .macos, .freebsd => true,
+    else => false,
+};
+
+const env_name = "AZIG_WORKER";
+/// Worker thread i of a worker process gets its IPC channel on file descriptor
+/// `first_channel_fd + i`.
+pub const first_channel_fd = 3;
+const min_lifetime_ms: u64 = 1000;
+const clean_exit_delay_ms: u64 = 1000;
+const max_backoff_ms: u64 = 10_000;
+
+pub fn isWorkerProcess() bool {
+    var buf: [8]u8 = undefined;
+    var len: usize = buf.len;
+    if (uv.uv_os_getenv(env_name, &buf, &len) != 0) return false;
+    _ = uv.uv_os_unsetenv(env_name);
+    return true;
+}
+
+/// Process isolation: the executable is started again once per worker process, with the same
+/// arguments, and every worker process is restarted if it dies. The supervisor owns the
+/// listening sockets and hands one to each worker thread over its own IPC channel, so
+/// connections queued on them survive a crash. Closing the channels tells a process to stop.
+pub fn Supervisor(comptime internals: anytype) type {
+    const Server = internals.Server;
+    return struct {
+        const Self = @This();
+
+        const Slot = struct {
+            sup: *Self,
+            /// One per worker thread, like the channels.
+            listeners: []*uv.uv_tcp_t,
+            channels: []uv.uv_pipe_t,
+            write_reqs: []uv.uv_write_t,
+            process: uv.uv_process_t = undefined,
+            timer: uv.uv_timer_t = undefined,
+            running: bool = false,
+            /// Handles of the last process still closing; the slot is reused once it is 0.
+            closing: usize = 0,
+            spawned_at: u64 = 0,
+            failures: u6 = 0,
+            next_delay: u64 = 0,
+        };
+
+        server: *Server,
+        processes: usize,
+        threads: usize,
+        loop: uv.uv_loop_t = undefined,
+        slots: []Slot = &.{},
+        options: uv.uv_process_options_t = .{},
+        stdio: []uv.uv_stdio_container_t = &.{},
+        interrupt_signal: uv.uv_signal_t = undefined,
+        terminate_signal: uv.uv_signal_t = undefined,
+        stopping: bool = false,
+        /// Guarded by `server.mutex`.
+        stop_signal: ?*uv.uv_async_t = null,
+        /// Guarded by `server.mutex`.
+        ready: bool = false,
+
+        pub fn run(sup: *Self) internals.Error!void {
+            const self = sup.server;
+            const allocator = self.allocator;
+            const config = self.config;
+
+            var arena_state: std.heap.ArenaAllocator = .init(allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const reuse_port = internals.usesReusePort(config);
+            const sockets = try arena.alloc(sockets_file.Socket, if (reuse_port) sup.processes * sup.threads else 1);
+            const port = try sockets_file.listen(internals, allocator, config, sockets, reuse_port);
+            var opened: usize = 0;
+            defer for (sockets[opened..]) |socket| sockets_file.close(socket);
+
+            const loop = &sup.loop;
+            try internals.uvCheck(uv.uv_loop_init(loop), "initialize the event loop", error.LoopInitFailed);
+            defer internals.closeLoop(loop);
+
+            // Only sent to the workers, never watched here.
+            const handles = try arena.alloc(uv.uv_tcp_t, sockets.len);
+            for (handles, sockets) |*tcp, socket| {
+                try internals.uvCheck(uv.uv_tcp_init(loop, tcp), "initialize the server handle", error.ServerInitFailed);
+                try internals.uvCheck(uv.uv_tcp_open(tcp, socket), "open the listening socket", error.ServerInitFailed);
+                opened += 1;
+            }
+
+            try sup.prepareSpawn(arena);
+            sup.slots = try arena.alloc(Slot, sup.processes);
+            for (sup.slots, 0..) |*slot, i| {
+                slot.* = .{
+                    .sup = sup,
+                    .listeners = try arena.alloc(*uv.uv_tcp_t, sup.threads),
+                    .channels = try arena.alloc(uv.uv_pipe_t, sup.threads),
+                    .write_reqs = try arena.alloc(uv.uv_write_t, sup.threads),
+                };
+                for (slot.listeners, 0..) |*listener, t| listener.* = &handles[if (reuse_port) i * sup.threads + t else 0];
+                try internals.uvCheck(uv.uv_timer_init(loop, &slot.timer), "initialize a timer", error.LoopInitFailed);
+                slot.timer.data = slot;
+            }
+
+            var stop_signal: uv.uv_async_t = undefined;
+            try internals.uvCheck(uv.uv_async_init(loop, &stop_signal, onStopSignal), "initialize the stop signal", error.StopSignalInitFailed);
+            stop_signal.data = sup;
+            try internals.watchSignal(self, loop, &sup.interrupt_signal, uv.SIGINT, internals.onInterrupt);
+            if (builtin.os.tag != .windows) {
+                try internals.watchSignal(self, loop, &sup.terminate_signal, uv.SIGTERM, internals.onInterrupt);
+            }
+
+            {
+                self.mutex.lockUncancelable(sync.io());
+                defer self.mutex.unlock(sync.io());
+                self.supervisor = sup;
+                sup.stop_signal = &stop_signal;
+                self.bound_port = port;
+                sup.ready = true;
+                if (self.stop_requested) _ = uv.uv_async_send(&stop_signal);
+            }
+            defer {
+                self.mutex.lockUncancelable(sync.io());
+                self.supervisor = null;
+                sup.stop_signal = null;
+                sup.ready = false;
+                self.mutex.unlock(sync.io());
+            }
+
+            if (!internals.isStopping(self)) for (sup.slots) |*slot| spawn(slot);
+            logger.info("Server listening on {s}:{d} with {d} worker processes of {d} threads", .{ config.listen_address, port, sup.processes, sup.threads });
+            internals.logRoutes(allocator, self.routes.list);
+            _ = uv.uv_run(loop, uv.UV_RUN_DEFAULT);
+        }
+
+        fn prepareSpawn(sup: *Self, arena: std.mem.Allocator) internals.Error!void {
+            var path_buf: [4096]u8 = undefined;
+            var path_len: usize = path_buf.len;
+            try internals.uvCheck(uv.uv_exepath(&path_buf, &path_len), "find the executable", error.WorkerSpawnFailed);
+            const file = try arena.dupeSentinel(u8, path_buf[0..path_len], 0);
+
+            var items: [*c]uv.uv_env_item_t = undefined;
+            var item_count: c_int = 0;
+            try internals.uvCheck(uv.uv_os_environ(&items, &item_count), "read the environment", error.WorkerSpawnFailed);
+            defer uv.uv_os_free_environ(items, item_count);
+            const env = try arena.allocSentinel(?[*:0]u8, @intCast(item_count + 1), null);
+            for (items[0..@intCast(item_count)], env[0..@intCast(item_count)]) |item, *entry| {
+                entry.* = try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ std.mem.span(item.name), std.mem.span(item.value) }, 0);
+            }
+            env[@intCast(item_count)] = @constCast(env_name ++ "=1");
+
+            sup.stdio = try arena.alloc(uv.uv_stdio_container_t, first_channel_fd + sup.threads);
+            for (sup.stdio[0..first_channel_fd], 0..) |*io, fd| io.* = .{ .flags = uv.UV_INHERIT_FD, .data = .{ .fd = @intCast(fd) } };
+            sup.options = .{
+                .exit_cb = onExit,
+                .file = file.ptr,
+                .args = @ptrCast((try processArgs(arena, &sup.loop)).ptr),
+                .env = @ptrCast(env.ptr),
+                .stdio_count = @intCast(sup.stdio.len),
+                .stdio = sup.stdio.ptr,
+                // Windows gets the original command line as is (see processArgs).
+                .flags = if (builtin.os.tag == .windows) uv.UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS else 0,
+            };
+        }
+
+        fn spawn(slot: *Slot) void {
+            const sup = slot.sup;
+            for (slot.channels, sup.stdio[first_channel_fd..], 0..) |*channel, *io, i| {
+                if (uv.uv_pipe_init(&sup.loop, channel, 1) != 0) {
+                    logger.err("Failed to create a worker channel", .{});
+                    slot.next_delay = backoff(slot, true);
+                    slot.closing = i;
+                    for (slot.channels[0..i]) |*open| uv.uv_close(@ptrCast(open), onSlotHandleClosed);
+                    if (i == 0) scheduleRespawn(slot);
+                    return;
+                }
+                channel.data = slot;
+                io.* = .{ .flags = uv.UV_CREATE_PIPE | uv.UV_READABLE_PIPE | uv.UV_WRITABLE_PIPE, .data = .{ .stream = @ptrCast(channel) } };
+            }
+            const result = uv.uv_spawn(&sup.loop, &slot.process, &sup.options);
+            slot.process.data = slot;
+            slot.closing = slot.channels.len + 1;
+            if (result != 0) {
+                logger.err("Failed to start a worker process: {s}", .{uv.uv_strerror(result)});
+                slot.next_delay = backoff(slot, true);
+                uv.uv_close(@ptrCast(&slot.process), onSlotHandleClosed);
+                for (slot.channels) |*channel| uv.uv_close(@ptrCast(channel), onSlotHandleClosed);
+                return;
+            }
+            slot.running = true;
+            slot.spawned_at = uv.uv_now(&sup.loop);
+
+            const buf = uv.uv_buf_init(@constCast("."), 1);
+            for (slot.channels, slot.write_reqs, slot.listeners) |*channel, *req, listener| {
+                if (uv.uv_write2(req, @ptrCast(channel), &buf, 1, @ptrCast(listener), onListenerSent) != 0) {
+                    logger.err("Failed to send the listener to a worker process", .{});
+                }
+            }
+        }
+
+        fn onListenerSent(_: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
+            if (status < 0 and status != uv.UV_ECANCELED and status != uv.UV_EPIPE) {
+                logger.err("Failed to send the listener to a worker process: {s}", .{uv.uv_strerror(status)});
+            }
+        }
+
+        fn onExit(process: [*c]uv.uv_process_t, exit_status: i64, term_signal: c_int) callconv(.c) void {
+            const slot: *Slot = @ptrCast(@alignCast(process.*.data));
+            slot.running = false;
+            const clean = exit_status == 0 and term_signal == 0;
+            if (!slot.sup.stopping) {
+                const pid = uv.uv_process_get_pid(process);
+                if (term_signal != 0) {
+                    logger.err("Worker process {d} was killed by signal {d}", .{ pid, term_signal });
+                } else if (!clean) {
+                    logger.err("Worker process {d} exited with status {d}", .{ pid, exit_status });
+                }
+            }
+            slot.next_delay = backoff(slot, !clean);
+            uv.uv_close(@ptrCast(process), onSlotHandleClosed);
+            for (slot.channels) |*channel| closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
+        }
+
+        fn onSlotHandleClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
+            const slot: *Slot = @ptrCast(@alignCast(handle.*.data));
+            slot.closing -= 1;
+            if (slot.closing == 0) scheduleRespawn(slot);
+        }
+
+        fn scheduleRespawn(slot: *Slot) void {
+            if (slot.sup.stopping) return;
+            if (slot.next_delay > 0) logger.warn("Restarting the worker process in {d}ms", .{slot.next_delay});
+            _ = uv.uv_timer_start(&slot.timer, onRespawnTimer, slot.next_delay, 0);
+        }
+
+        /// A crash right after starting backs off; a clean exit (the worker got the terminal's
+        /// Ctrl+C before the supervisor) waits long enough for the shutdown to begin.
+        fn backoff(slot: *Slot, crashed: bool) u64 {
+            if (!crashed) return clean_exit_delay_ms;
+            if (uv.uv_now(&slot.sup.loop) -| slot.spawned_at >= min_lifetime_ms) slot.failures = 0;
+            const delay: u64 = if (slot.failures == 0) 0 else @min(@as(u64, 100) << @min(slot.failures - 1, 7), max_backoff_ms);
+            slot.failures +|= 1;
+            return delay;
+        }
+
+        fn onRespawnTimer(timer: [*c]uv.uv_timer_t) callconv(.c) void {
+            const slot: *Slot = @ptrCast(@alignCast(timer.*.data));
+            if (!slot.sup.stopping) spawn(slot);
+        }
+
+        fn onStopSignal(handle: [*c]uv.uv_async_t) callconv(.c) void {
+            const sup: *Self = @ptrCast(@alignCast(handle.*.data));
+            const self = sup.server;
+            {
+                self.mutex.lockUncancelable(sync.io());
+                defer self.mutex.unlock(sync.io());
+                sup.stop_signal = null;
+                sup.ready = false;
+            }
+            sup.stopping = true;
+            uv.uv_close(@ptrCast(handle), null);
+            closeIfOpen(@ptrCast(&sup.interrupt_signal), null);
+            if (builtin.os.tag != .windows) closeIfOpen(@ptrCast(&sup.terminate_signal), null);
+            for (sup.slots) |*slot| {
+                _ = uv.uv_timer_stop(&slot.timer);
+                // The workers read EOF and shut down; the exit closes the process handle.
+                if (slot.running) {
+                    for (slot.channels) |*channel| closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
+                }
+            }
+            logger.info("Server stopping", .{});
+        }
+
+        fn closeIfOpen(handle: [*c]uv.uv_handle_t, callback: uv.uv_close_cb) void {
+            if (uv.uv_is_closing(handle) == 0) uv.uv_close(handle, callback);
+        }
+    };
+}
+
+/// The arguments this process was started with, as a null-terminated list for uv_spawn.
+/// Zig only hands them to `main`, so they are read back from the operating system.
+fn processArgs(arena: std.mem.Allocator, loop: *uv.uv_loop_t) ![:null]?[*:0]u8 {
+    switch (builtin.os.tag) {
+        // Passed verbatim: the whole command line as a single argument.
+        .windows => {
+            const line = std.os.windows.peb().ProcessParameters.CommandLine;
+            const utf8 = try std.unicode.wtf16LeToWtf8AllocZ(arena, line.Buffer.?[0 .. line.Length / 2]);
+            const args = try arena.allocSentinel(?[*:0]u8, 1, null);
+            args[0] = utf8.ptr;
+            return args;
+        },
+        .macos => {
+            const argv = _NSGetArgv().*;
+            const argc: usize = @intCast(_NSGetArgc().*);
+            const args = try arena.allocSentinel(?[*:0]u8, argc, null);
+            for (args, argv[0..argc]) |*arg, src| arg.* = try arena.dupeSentinel(u8, std.mem.span(src), 0);
+            return args;
+        },
+        .linux => return splitNul(arena, try readFile(arena, loop, "/proc/self/cmdline")),
+        .freebsd => {
+            const mib = [_]c_int{ 1, 14, 7, -1 }; // CTL_KERN, KERN_PROC, KERN_PROC_ARGS, this process
+            var len: usize = 0;
+            if (std.c.sysctl(&mib, mib.len, null, &len, null, 0) != 0) return error.WorkerSpawnFailed;
+            const buf = try arena.alloc(u8, len);
+            if (std.c.sysctl(&mib, mib.len, buf.ptr, &len, null, 0) != 0) return error.WorkerSpawnFailed;
+            return splitNul(arena, buf[0..len]);
+        },
+        else => @compileError("unsupported"),
+    }
+}
+
+extern "c" fn _NSGetArgv() *[*][*:0]u8;
+extern "c" fn _NSGetArgc() *c_int;
+
+fn splitNul(arena: std.mem.Allocator, bytes: []u8) ![:null]?[*:0]u8 {
+    const trimmed = std.mem.trimEnd(u8, bytes, "\x00");
+    const count = std.mem.countScalar(u8, trimmed, 0) + 1;
+    const args = try arena.allocSentinel(?[*:0]u8, count, null);
+    var it = std.mem.splitScalar(u8, trimmed, 0);
+    for (args) |*arg| arg.* = try arena.dupeSentinel(u8, it.next().?, 0);
+    return args;
+}
+
+fn readFile(arena: std.mem.Allocator, loop: *uv.uv_loop_t, path: [*:0]const u8) ![]u8 {
+    var req: uv.uv_fs_t = undefined;
+    const fd = uv.uv_fs_open(loop, &req, path, uv.UV_FS_O_RDONLY, 0, null);
+    uv.uv_fs_req_cleanup(&req);
+    if (fd < 0) return error.WorkerSpawnFailed;
+    defer {
+        _ = uv.uv_fs_close(loop, &req, fd, null);
+        uv.uv_fs_req_cleanup(&req);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    while (true) {
+        try out.ensureUnusedCapacity(arena, 4096);
+        const spare = out.unusedCapacitySlice();
+        var buf = uv.uv_buf_init(spare.ptr, @intCast(spare.len));
+        const n = uv.uv_fs_read(loop, &req, fd, &buf, 1, -1, null);
+        uv.uv_fs_req_cleanup(&req);
+        if (n < 0) return error.WorkerSpawnFailed;
+        if (n == 0) return out.items;
+        out.items.len += @intCast(n);
+    }
+}
