@@ -122,6 +122,9 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         routes: Router.Table,
         lio: *Libuv,
         timeout: u64,
+        max_connections: u32,
+        /// Connections whose state has not been freed yet, rejected ones included.
+        connections: u32,
         /// One timer drives every connection's deadline. Connections are kept in one list per
         /// duration: a connection is (re)armed by moving it to the end of its list, so each list
         /// stays sorted by deadline, re-arming is O(1) and never touches libuv, and the timer
@@ -402,6 +405,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         fn acceptConnection(ctx: *Context, source: [*c]uv.uv_stream_t) bool {
             const client_pool = ctx.client_allocator;
             const state_pool = ctx.state_allocator;
+            // Still accepted, so it does not sit in the backlog, then closed.
+            const over_limit = ctx.connections >= ctx.max_connections;
 
             const client = client_pool.create(ctx.allocator) catch {
                 logger.err("Failed to allocate client", .{});
@@ -444,16 +449,20 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             }
             client.*.data = state;
             state.stream_open = true;
+            ctx.connections += 1;
 
-            if (uv.uv_accept(source, stream) == 0) {
+            if (uv.uv_accept(source, stream) != 0) {
+                logger.debug("Connection refused", .{});
+                closeConnection(state);
+            } else if (over_limit) {
+                logger.debug("Connection rejected: max_connections reached", .{});
+                closeConnection(state);
+            } else {
                 logger.debug("Connection accepted", .{});
                 // Responses are written in one go, so there is nothing to gain from Nagle's algorithm.
                 _ = uv.uv_tcp_nodelay(client, 1);
                 armDeadline(state, .timeout);
                 startReading(state);
-            } else {
-                logger.debug("Connection refused", .{});
-                closeConnection(state);
             }
             return true;
         }
@@ -1126,6 +1135,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             logger.debug("Connection closed", .{});
             ctx.*.client_allocator.destroy(@ptrCast(@alignCast(state.*.stream)));
             ctx.*.state_allocator.destroy(state);
+            ctx.*.connections -= 1;
         }
 
         fn allocBuffer(handle: [*c]uv.uv_handle_t, _: usize, buf: [*c]uv.uv_buf_t) callconv(.c) void {
@@ -2489,6 +2499,56 @@ test "a reused request and response carry nothing over to the next request" {
 
     try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nX-First: yes\r\nContent-Length: 6\r\n\r\n/first" ++
         "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n/second", received);
+}
+
+test "connections past max_connections are closed and the slot is reused once freed" {
+    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
+    const allocator = gpa.allocator();
+    defer _ = gpa.deinit();
+
+    var server = try Server(void, void).init(allocator, .{ .port = 0, .num_workers = 0, .max_connections = 1 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
+    defer {
+        server.stop();
+        thread.join();
+    }
+    const port = try waitUntilListening(&server);
+
+    const first = try raw_client.connect(port);
+    {
+        defer first.close(raw_client.io);
+        // Served first, so the server has accepted it before the second one arrives.
+        try raw_client.send(first, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var buf: [256]u8 = undefined;
+        var reader = first.reader(raw_client.io, &buf);
+        _ = try reader.interface.peekByte();
+
+        const second = try raw_client.connect(port);
+        defer second.close(raw_client.io);
+        raw_client.send(second, "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {};
+        const received = raw_client.receiveAll(second, allocator) catch try allocator.dupe(u8, "");
+        defer allocator.free(received);
+        try testing.expectEqualStrings("", received);
+    }
+
+    // The first connection is gone, so a new one is served (once the server has seen the close).
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        const stream = try raw_client.connect(port);
+        defer stream.close(raw_client.io);
+        raw_client.send(stream, "GET /third HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {};
+        const received = raw_client.receiveAll(stream, allocator) catch try allocator.dupe(u8, "");
+        defer allocator.free(received);
+        if (received.len == 0 and attempt < 20) {
+            raw_client.sleep(10);
+            continue;
+        }
+        const expected = try raw_client.okResponse(allocator, "/third:");
+        defer allocator.free(expected);
+        try testing.expectEqualStrings(expected, received);
+        break;
+    }
 }
 
 fn negotiatedDoc(_: std.Io, _: *GenericRequest(void), response: *Response) !void {

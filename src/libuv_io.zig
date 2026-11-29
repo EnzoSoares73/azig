@@ -63,7 +63,7 @@ const futex_bucket_count = 64;
 pub const Options = struct {
     /// Stack size of each task. On POSIX systems the memory is reserved up front but only
     /// committed as it is used; on Windows it is the fiber's reserved stack size.
-    stack_size: usize = 4 * 1024 * 1024,
+    stack_size: usize,
     /// Finished tasks keep their stack for reuse, up to this many.
     max_idle_tasks: usize = 256,
 };
@@ -1743,7 +1743,7 @@ fn runOnLoop(comptime func: fn (Io) anyerror!void) !void {
     try testing.expectEqual(@as(c_int, 0), uv.uv_loop_init(&loop));
 
     var lio: Libuv = undefined;
-    try lio.init(gpa.allocator(), &loop, .{});
+    try lio.init(gpa.allocator(), &loop, .{ .stack_size = 256 * 1024 });
 
     const Root = struct {
         lio: *Libuv,

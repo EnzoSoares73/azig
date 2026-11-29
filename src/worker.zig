@@ -48,6 +48,8 @@ pub fn Worker(comptime internals: anytype) type {
             ctx.*.timeout = config.timeout;
             ctx.*.max_payload_size = config.max_payload_size;
             ctx.*.allowed_methods = config.allowed_methods;
+            ctx.*.max_connections = config.max_connections;
+            ctx.*.connections = 0;
 
             const cleanup = try internals.initPools(allocator, ctx, config.pool_size);
             defer cleanup(allocator, ctx);

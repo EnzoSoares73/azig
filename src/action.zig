@@ -18,7 +18,6 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
         request: *Request,
         response: *Response,
         index: u8,
-        /// The `Allow` value of the request's path ("GET, HEAD, PUT")
         allow: []const u8 = "",
         app_context: *AppContext,
         middleware_list: []const Middleware(AppContext, RequestContext),
@@ -28,8 +27,10 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
 
         pub fn next(self: Self) !void {
             if (self.index == self.middleware_list.len) {
-                if (self.config.consumes.len > 0) try self.checkContentType();
-                if (self.config.produces.len > 0) try self.negotiate();
+                {
+                    if (self.config.consumes.len > 0) try self.checkContentType();
+                    if (self.config.produces.len > 0) try self.negotiate();
+                }
                 if (AppContext == void) {
                     try self.callback(self.io, self.request, self.response);
                 } else {
