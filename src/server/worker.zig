@@ -1,7 +1,8 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const uv = @import("uv");
-const Libuv = @import("libuv_io.zig").Libuv;
+const util = @import("../util.zig");
+const sockets = @import("sockets.zig");
+const Libuv = @import("../libuv_io.zig").Libuv;
 const logger = std.log.scoped(.server);
 
 /// One event loop with its own Io, pools and handles, accepting on one listening socket. The
@@ -46,7 +47,7 @@ pub fn Worker(comptime internals: anytype) type {
 
         pub fn run(worker: *Self, source: Source) internals.Error!void {
             var owned_socket: ?uv.uv_os_sock_t = if (source == .socket) source.socket else null;
-            defer if (owned_socket) |socket| internals.closeSocket(socket);
+            defer if (owned_socket) |socket| sockets.close(socket);
 
             const self = worker.server;
             const allocator = self.allocator;
@@ -61,15 +62,15 @@ pub fn Worker(comptime internals: anytype) type {
             logger.debug("Pools allocated", .{});
 
             var loop: uv.uv_loop_t = undefined;
-            try internals.uvCheck(uv.uv_loop_init(&loop), "initialize the event loop", error.LoopInitFailed);
+            try util.initLoop(&loop);
             // Runs before the pools are cleaned up: closes whatever is still open (e.g. on a
             // listen error), lets every close callback and in-flight request finish, then
             // closes the loop.
-            defer internals.closeLoop(&loop);
+            defer util.closeLoop(&loop);
 
             // Closed by closeLoop like any other handle left open; it never keeps the loop
             // running by itself, since it is stopped whenever no connection has a deadline.
-            try internals.uvCheck(uv.uv_timer_init(&loop, &ctx.deadline_timer), "initialize the deadline timer", error.LoopInitFailed);
+            try util.uvCheck(uv.uv_timer_init(&loop, &ctx.deadline_timer), "initialize the deadline timer", error.LoopInitFailed);
             ctx.deadline_timer.data = ctx;
 
             // The Io the handlers run on. Its deinit runs before closeLoop (defers run in
@@ -84,11 +85,11 @@ pub fn Worker(comptime internals: anytype) type {
 
             var handles: Handles = undefined;
             try worker.openSource(&loop, &handles, ctx, source, &owned_socket);
-            try internals.uvCheck(uv.uv_async_init(&loop, &handles.stop_signal, onStopSignal), "initialize the stop signal", error.StopSignalInitFailed);
+            try util.uvCheck(uv.uv_async_init(&loop, &handles.stop_signal, onStopSignal), "initialize the stop signal", error.StopSignalInitFailed);
             handles.stop_signal.data = worker;
             try worker.watchSignals(&loop, &handles, source);
 
-            worker.publishStopSignal(&handles.stop_signal);
+            internals.publishStopSignal(self, &worker.stop_signal, &handles.stop_signal);
             defer worker.retire();
 
             switch (source) {
@@ -128,22 +129,22 @@ pub fn Worker(comptime internals: anytype) type {
         /// Starts listening on the socket, or opens the channel the supervisor sends it on.
         fn openSource(worker: *Self, loop: *uv.uv_loop_t, handles: *Handles, ctx: *internals.Context, source: Source, owned_socket: *?uv.uv_os_sock_t) internals.Error!void {
             const server = &handles.server;
-            try internals.uvCheck(uv.uv_tcp_init(loop, server), "initialize the server handle", error.ServerInitFailed);
+            try util.uvCheck(uv.uv_tcp_init(loop, server), "initialize the server handle", error.ServerInitFailed);
             server.data = ctx;
             switch (source) {
                 .socket => |socket| {
                     worker.listener = server;
-                    try internals.uvCheck(uv.uv_tcp_open(server, socket), "open the listening socket", error.ServerInitFailed);
+                    try util.uvCheck(uv.uv_tcp_open(server, socket), "open the listening socket", error.ServerInitFailed);
                     owned_socket.* = null;
-                    try internals.uvCheck(uv.uv_listen(@ptrCast(server), worker.server.config.backlog_size, internals.onConnection), "listen", error.ListenFailed);
+                    try util.uvCheck(uv.uv_listen(@ptrCast(server), worker.server.config.backlog_size, internals.onConnection), "listen", error.ListenFailed);
                 },
                 .supervisor => |fd| {
                     const channel = &handles.channel;
                     worker.pending_listener = server;
-                    try internals.uvCheck(uv.uv_pipe_init(loop, channel, 1), "initialize the worker channel", error.WorkerChannelFailed);
+                    try util.uvCheck(uv.uv_pipe_init(loop, channel, 1), "initialize the worker channel", error.WorkerChannelFailed);
                     channel.data = worker;
                     worker.channel = channel;
-                    try internals.uvCheck(uv.uv_pipe_open(channel, fd), "open the supervisor channel", error.WorkerChannelFailed);
+                    try util.uvCheck(uv.uv_pipe_open(channel, fd), "open the supervisor channel", error.WorkerChannelFailed);
                 },
             }
         }
@@ -153,37 +154,17 @@ pub fn Worker(comptime internals: anytype) type {
         fn watchSignals(worker: *Self, loop: *uv.uv_loop_t, handles: *Handles, source: Source) internals.Error!void {
             if (worker.index != 0) return;
             const self = worker.server;
-            switch (source) {
-                .socket => {
-                    try internals.watchSignal(self, loop, &handles.interrupt_signal, uv.SIGINT, internals.onInterrupt);
-                    worker.interrupt_signal = &handles.interrupt_signal;
-                },
-                .supervisor => {
-                    try internals.watchSignal(self, loop, &handles.interrupt_signal, uv.SIGINT, internals.onTerminate);
-                    worker.interrupt_signal = &handles.interrupt_signal;
-                    if (builtin.os.tag != .windows) {
-                        try internals.watchSignal(self, loop, &handles.terminate_signal, uv.SIGTERM, internals.onTerminate);
-                        worker.terminate_signal = &handles.terminate_signal;
-                    }
-                },
-            }
-        }
-
-        /// If stop() was already called (before the signal existed), sends it now so the loop
-        /// shuts down as soon as it starts running.
-        fn publishStopSignal(worker: *Self, stop_signal: *uv.uv_async_t) void {
-            const self = worker.server;
-            internals.lock(self);
-            defer internals.unlock(self);
-            worker.stop_signal = stop_signal;
-            if (self.stop_requested) _ = uv.uv_async_send(stop_signal);
+            const interrupt = &handles.interrupt_signal;
+            worker.terminate_signal = switch (source) {
+                .socket => try internals.watchStopSignals(self, loop, interrupt, null, internals.onInterrupt),
+                .supervisor => try internals.watchStopSignals(self, loop, interrupt, &handles.terminate_signal, internals.onTerminate),
+            };
+            worker.interrupt_signal = interrupt;
         }
 
         /// Forgets the handles once the loop has stopped.
         fn retire(worker: *Self) void {
-            internals.lock(worker.server);
-            worker.stop_signal = null;
-            internals.unlock(worker.server);
+            internals.unpublishStopSignal(worker.server, &worker.stop_signal);
             worker.listener = null;
             worker.channel = null;
             worker.interrupt_signal = null;
@@ -209,21 +190,16 @@ pub fn Worker(comptime internals: anytype) type {
             const worker: *Self = @ptrCast(@alignCast(handle.*.data));
             const self = worker.server;
 
-            {
-                internals.lock(self);
-                defer internals.unlock(self);
-                // From now on stop() won't touch the handle, so it can be closed.
-                worker.stop_signal = null;
-            }
+            internals.unpublishStopSignal(self, &worker.stop_signal);
             uv.uv_close(@ptrCast(handle), null);
 
             if (worker.listener) |listener| uv.uv_close(@ptrCast(listener), null);
             if (worker.pending_listener) |pending| uv.uv_close(@ptrCast(pending), null);
-            if (worker.channel) |channel| internals.closeIfOpen(@ptrCast(channel), null);
+            if (worker.channel) |channel| util.closeIfOpen(@ptrCast(channel), null);
             // Closing it also restores the default SIGINT behaviour once no other server or
             // loop in the process watches it.
-            if (worker.interrupt_signal) |signal| internals.closeIfOpen(@ptrCast(signal), null);
-            if (worker.terminate_signal) |signal| internals.closeIfOpen(@ptrCast(signal), null);
+            if (worker.interrupt_signal) |signal| util.closeIfOpen(@ptrCast(signal), null);
+            if (worker.terminate_signal) |signal| util.closeIfOpen(@ptrCast(signal), null);
 
             uv.uv_walk(handle.*.loop, internals.closeConnectionHandle, null);
             if (worker.interrupt_signal != null and worker.channel == null) logger.info("Server stopping", .{});
@@ -243,7 +219,7 @@ pub fn Worker(comptime internals: anytype) type {
                 logger.err("Failed to receive the listener from the supervisor", .{});
                 return worker.fail(error.WorkerChannelFailed);
             }
-            internals.uvCheck(uv.uv_listen(@ptrCast(listener), worker.server.config.backlog_size, internals.onConnection), "listen", error.ListenFailed) catch |err| return worker.fail(err);
+            util.uvCheck(uv.uv_listen(@ptrCast(listener), worker.server.config.backlog_size, internals.onConnection), "listen", error.ListenFailed) catch |err| return worker.fail(err);
             internals.setBoundPort(worker.server, listener);
         }
 

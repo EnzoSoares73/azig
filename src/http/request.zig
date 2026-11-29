@@ -208,7 +208,7 @@ pub fn GenericRequest(comptime RequestContext: type) type {
         }
 
         /// Returns the offset of the first header line.
-        fn parseRequestLine(self: *Self, request_raw: []const u8, allowed_methods: []const []const u8) !usize {
+        fn parseRequestLine(self: *Self, request_raw: []u8, allowed_methods: []const []const u8) !usize {
             const method_end = mem.indexOfScalar(u8, request_raw, ' ') orelse return HttpError.BadRequest;
             self.method = request_raw[0..method_end];
             if (!isValidMethod(self.method, allowed_methods)) {
@@ -230,22 +230,51 @@ pub fn GenericRequest(comptime RequestContext: type) type {
             return version_end + 2;
         }
 
-        /// Splits the request target into the path and the query parameters.
-        fn parseTarget(self: *Self, target: []const u8) !void {
-            const query_start = mem.indexOfScalar(u8, target, '?') orelse {
-                self.path = target;
-                return;
-            };
-            self.path = target[0..query_start];
+        /// Splits the request target into the path and the query parameters, percent-decoding
+        /// both in place.
+        fn parseTarget(self: *Self, target: []u8) !void {
+            const query_start = mem.indexOfScalar(u8, target, '?') orelse target.len;
+            self.path = try percentDecode(target[0..query_start], .path);
+            if (query_start == target.len) return;
 
             var query_iter = mem.splitScalar(u8, target[query_start + 1 ..], '&');
-            while (query_iter.next()) |param| {
+            while (query_iter.next()) |param_const| {
+                const param = @constCast(param_const);
                 if (mem.indexOfScalar(u8, param, '=')) |equals_pos| {
-                    try self.query_params.append(param[0..equals_pos], param[equals_pos + 1 ..]);
+                    try self.query_params.append(
+                        try percentDecode(param[0..equals_pos], .query),
+                        try percentDecode(param[equals_pos + 1 ..], .query),
+                    );
                 } else if (param.len > 0) {
-                    try self.query_params.append(param, "");
+                    try self.query_params.append(try percentDecode(param, .query), "");
                 }
             }
+        }
+
+        fn percentDecode(buf: []u8, comptime part: enum { path, query }) HttpError![]u8 {
+            var w: usize = 0;
+            var r: usize = 0;
+            while (r < buf.len) : (w += 1) {
+                switch (buf[r]) {
+                    '%' => {
+                        if (r + 2 >= buf.len) return HttpError.BadRequest;
+                        const hi = std.fmt.charToDigit(buf[r + 1], 16) catch return HttpError.BadRequest;
+                        const lo = std.fmt.charToDigit(buf[r + 2], 16) catch return HttpError.BadRequest;
+                        buf[w] = hi << 4 | lo;
+                        if (part == .path and buf[w] == '/') return HttpError.BadRequest;
+                        r += 3;
+                    },
+                    '+' => {
+                        buf[w] = if (part == .query) ' ' else '+';
+                        r += 1;
+                    },
+                    else => |c| {
+                        buf[w] = c;
+                        r += 1;
+                    },
+                }
+            }
+            return buf[0..w];
         }
 
         /// Parses the header lines from `start` up to the empty line; returns the offset after it.
@@ -567,6 +596,49 @@ test "request with query parameters" {
     try testing.expectEqualStrings("", request.query_params.get("flag").?);
 
     request.deinit();
+}
+
+fn parseTargetForTest(request: *GenericRequest(void), buf: []u8, comptime target: []const u8) !void {
+    const raw = "GET " ++ target ++ " HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    @memcpy(buf[0..raw.len], raw);
+    try request.parseRequest(buf[0..raw.len], test_allowed_methods);
+}
+
+test "path and query parameters are percent-decoded" {
+    var request = GenericRequest(void).init(testing.allocator);
+    defer request.deinit();
+
+    const raw = try testing.allocator.dupe(u8, "GET /caf%C3%A9/a+b%20c?na%6De=John+Doe%21&a%26b=1%3D2&%3F HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    defer testing.allocator.free(raw);
+    try request.parseRequest(raw, test_allowed_methods);
+
+    try testing.expectEqualStrings("/café/a+b c", request.path);
+    try testing.expectEqual(@as(usize, 3), request.query_params.count());
+    try testing.expectEqualStrings("John Doe!", request.query_params.get("name").?);
+    try testing.expectEqualStrings("1=2", request.query_params.get("a&b").?);
+    try testing.expectEqualStrings("", request.query_params.get("?").?);
+}
+
+test "malformed percent-encoding is rejected" {
+    inline for (.{ "/a%zz", "/a%4", "/a%", "/?q=%G1", "/?q=1%", "/?%=1" }) |target| {
+        var request = GenericRequest(void).init(testing.allocator);
+        defer request.deinit();
+        var buf: [128]u8 = undefined;
+        try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, target));
+    }
+}
+
+test "an encoded slash in the path is rejected, but not in the query" {
+    var request = GenericRequest(void).init(testing.allocator);
+    defer request.deinit();
+    var buf: [128]u8 = undefined;
+    try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, "/files/a%2Fb"));
+    try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, "/files/a%2fb"));
+
+    var ok = GenericRequest(void).init(testing.allocator);
+    defer ok.deinit();
+    try parseTargetForTest(&ok, &buf, "/files?p=a%2Fb");
+    try testing.expectEqualStrings("a/b", ok.query_params.get("p").?);
 }
 
 test "test basic chunked body parsing" {

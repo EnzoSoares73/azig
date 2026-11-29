@@ -3,30 +3,30 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
 const uv = @import("uv");
-const Config = @import("config.zig").Config;
-const GenericRequest = @import("http/request.zig").GenericRequest;
-const Response = @import("http/response.zig").Response;
-const GenericAction = @import("action.zig").GenericAction;
-const suggested_buffer_size = @import("constants.zig").suggested_buffer_size;
-const Callback = @import("constants.zig").Callback;
-const read_chunk_size = @import("constants.zig").read_chunk_size;
-const ClientPool = @import("constants.zig").ClientPool;
-const WriteReqPool = @import("constants.zig").WriteReqPool;
-const Middleware = @import("constants.zig").Middleware;
-const ReusePool = @import("pools/reuse_pool.zig").ReusePool;
-const Fields = @import("http/fields.zig").Fields;
-const errorToStatusCode = @import("http/http_error.zig").errorToStatusCode;
-const HttpError = @import("http/http_error.zig").HttpError;
-const toHttpError = @import("http/http_error.zig").toHttpError;
-const GenericRouter = @import("router.zig").GenericRouter;
+const Config = @import("../config.zig").Config;
+const GenericRequest = @import("../http/request.zig").GenericRequest;
+const Response = @import("../http/response.zig").Response;
+const GenericAction = @import("../action.zig").GenericAction;
+const suggested_buffer_size = @import("../constants.zig").suggested_buffer_size;
+const read_chunk_size = @import("../constants.zig").read_chunk_size;
+const ReusePool = @import("../pools/reuse_pool.zig").ReusePool;
+const Fields = @import("../http/fields.zig").Fields;
+const errorToStatusCode = @import("../http/http_error.zig").errorToStatusCode;
+const HttpError = @import("../http/http_error.zig").HttpError;
+const toHttpError = @import("../http/http_error.zig").toHttpError;
+const GenericRouter = @import("../router.zig").GenericRouter;
+const util = @import("../util.zig");
 
-const sync = @import("pools/sync.zig");
-const Libuv = @import("libuv_io.zig").Libuv;
-const Task = @import("libuv_io.zig").Task;
+const sync = @import("../pools/sync.zig");
+const Libuv = @import("../libuv_io.zig").Libuv;
+const Task = @import("../libuv_io.zig").Task;
 const GenericWorker = @import("worker.zig").Worker;
 const supervisor_file = @import("supervisor.zig");
 const sockets_file = @import("sockets.zig");
 const logger = std.log.scoped(.server);
+
+const ClientPool = std.heap.MemoryPool(uv.uv_tcp_t);
+const WriteReqPool = std.heap.MemoryPool(uv.uv_write_t);
 
 /// Largest accepted request head (request line + headers). Larger heads get a 431.
 const max_head_size: usize = suggested_buffer_size;
@@ -87,7 +87,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         mutex: std.Io.Mutex = .init,
         stop_requested: bool = false,
         workers: []Worker = &.{},
-        /// Only in the supervisor process in process mode, while it runs.
+        /// Only in the supervisor process in process mode, while `start()` runs.
         supervisor: ?*Supervisor = null,
         /// The port actually bound while the server is listening
         bound_port: u16 = 0,
@@ -182,22 +182,18 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             .Context = Context,
             .Error = WorkerError,
             .initPools = initPools,
-            .closeLoop = closeLoop,
-            .uvCheck = uvCheck,
-            .bind = bind,
-            .usesReusePort = usesReusePort,
-            .watchSignal = watchSignal,
+            .watchStopSignals = watchStopSignals,
+            .publishStopSignal = publishStopSignal,
+            .unpublishStopSignal = unpublishStopSignal,
             .onInterrupt = onInterrupt,
             .onTerminate = onTerminate,
             .setBoundPort = setBoundPort,
-            .closeSocket = sockets_file.close,
             .logRoutes = logRoutes,
             .closeConnectionHandle = closeConnectionHandle,
             .onConnection = onConnection,
             .isStopping = isStopping,
             .lock = lock,
             .unlock = unlock,
-            .closeIfOpen = closeIfOpen,
         };
         const Worker = GenericWorker(internals);
         const Supervisor = supervisor_file.Supervisor(internals);
@@ -233,20 +229,22 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             defer self.allocator.free(workers);
             for (workers, 0..) |*worker, index| worker.* = .{ .server = self, .index = index };
 
+            var supervisor: Supervisor = .{ .server = self, .processes = plan.processes, .threads = plan.threads };
             {
                 self.lock();
                 defer self.unlock();
                 self.workers = workers;
+                if (plan.mode == .processes) self.supervisor = &supervisor;
             }
             defer {
                 self.lock();
                 self.workers = &.{};
+                self.supervisor = null;
                 self.bound_port = 0;
                 self.stop_requested = false;
                 self.unlock();
             }
 
-            var supervisor: Supervisor = .{ .server = self, .processes = plan.processes, .threads = plan.threads };
             const result = switch (plan.mode) {
                 .processes => if (comptime supervisor_file.supported) supervisor.run() else unreachable,
                 .threads, .worker_process => self.runWorkers(workers, plan.mode),
@@ -267,7 +265,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             defer self.allocator.free(sockets);
             if (mode == .threads) {
                 sockets = try self.allocator.alloc(sockets_file.Socket, workers.len);
-                const port = sockets_file.listen(internals, self.allocator, self.config, sockets, usesReusePort(self.config)) catch |err| {
+                const port = sockets_file.listen(self.allocator, self.config, sockets, sockets_file.usesReusePort(self.config)) catch |err| {
                     self.allocator.free(sockets);
                     sockets = &.{};
                     return err;
@@ -310,10 +308,6 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             return self.stop_requested;
         }
 
-        fn usesReusePort(config: Config) bool {
-            return config.reuse_port and builtin.os.tag == .linux;
-        }
-
         // How the server will work based on config
         fn planFor(config: Config) Plan {
             const threads = @max(1, config.threads orelse cpuCount());
@@ -334,47 +328,46 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             };
         }
 
-        /// Binds `server` without listening; returns the bound port (resolves port 0).
-        fn bind(allocator: mem.Allocator, config: Config, server: *uv.uv_tcp_t, port: u16, reuse_port: bool) WorkerError!u16 {
-            // libuv expects a null-terminated string; the configured address is a plain slice.
-            const listen_address = try allocator.dupeSentinel(u8, config.listen_address, 0);
-            defer allocator.free(listen_address);
-
-            var addr: uv.struct_sockaddr_in = undefined;
-            try uvCheck(uv.uv_ip4_addr(listen_address.ptr, @intCast(port), &addr), "parse the listen address", error.InvalidListenAddress);
-            const flags: c_uint = if (reuse_port) uv.UV_TCP_REUSEPORT else 0;
-            try uvCheck(uv.uv_tcp_bind(server, @ptrCast(&addr), flags), "bind the server", error.BindFailed);
-            // libuv reports a failed bind (EADDRINUSE) only from uv_listen; the socket then has
-            // no port yet.
-            const bound = boundPort(server) orelse 0;
-            if (bound == 0) {
-                logger.warn("Failed to bind the server: address already in use", .{});
-                return error.BindFailed;
-            }
-            return bound;
-        }
-
-        fn boundPort(server: *uv.uv_tcp_t) ?u16 {
-            var bound_addr: uv.struct_sockaddr_in = undefined;
-            var bound_len: c_int = @sizeOf(uv.struct_sockaddr_in);
-            if (uv.uv_tcp_getsockname(server, @ptrCast(&bound_addr), &bound_len) != 0) return null;
-            return mem.bigToNative(u16, bound_addr.sin_port);
-        }
-
         /// For a worker process, once it has received its listener.
         fn setBoundPort(self: *Self, server: *uv.uv_tcp_t) void {
-            const port = boundPort(server) orelse return;
+            const port = sockets_file.boundPort(server) orelse return;
             self.lock();
             defer self.unlock();
             self.bound_port = port;
         }
 
+        /// Watches SIGINT, and SIGTERM as well when `terminate` is given (except on Windows), with
+        /// `callback`. Returns the SIGTERM watcher, if any.
+        fn watchStopSignals(self: *Self, loop: *uv.uv_loop_t, interrupt: *uv.uv_signal_t, terminate: ?*uv.uv_signal_t, callback: uv.uv_signal_cb) StartError!?*uv.uv_signal_t {
+            try watchSignal(self, loop, interrupt, uv.SIGINT, callback);
+            if (builtin.os.tag == .windows) return null;
+            const signal = terminate orelse return null;
+            try watchSignal(self, loop, signal, uv.SIGTERM, callback);
+            return signal;
+        }
+
+        /// Makes `signal` reachable from stop() through `slot`. If stop() was already called
+        /// (before the signal existed), sends it now so the loop shuts down as soon as it runs.
+        fn publishStopSignal(self: *Self, slot: *?*uv.uv_async_t, signal: *uv.uv_async_t) void {
+            self.lock();
+            defer self.unlock();
+            slot.* = signal;
+            if (self.stop_requested) _ = uv.uv_async_send(signal);
+        }
+
+        /// From then on stop() won't touch the signal, so it can be closed.
+        fn unpublishStopSignal(self: *Self, slot: *?*uv.uv_async_t) void {
+            self.lock();
+            defer self.unlock();
+            slot.* = null;
+        }
+
         /// libuv turns SIGINT (a console Ctrl+C event on Windows) into a regular callback on the
         /// loop. One-shot: a second Ctrl+C gets the default behaviour and terminates the process.
         fn watchSignal(self: *Self, loop: *uv.uv_loop_t, signal: *uv.uv_signal_t, signum: c_int, callback: uv.uv_signal_cb) StartError!void {
-            try uvCheck(uv.uv_signal_init(loop, signal), "initialize the interrupt signal", error.InterruptSignalInitFailed);
+            try util.uvCheck(uv.uv_signal_init(loop, signal), "initialize the interrupt signal", error.InterruptSignalInitFailed);
             signal.data = self;
-            try uvCheck(uv.uv_signal_start_oneshot(signal, callback, signum), "watch for interrupts", error.InterruptSignalInitFailed);
+            try util.uvCheck(uv.uv_signal_start_oneshot(signal, callback, signum), "watch for interrupts", error.InterruptSignalInitFailed);
         }
 
         /// The port the server is listening on, or null if it is not (yet) ready to serve.
@@ -382,7 +375,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         pub fn listeningPort(self: *Self) ?u16 {
             self.lock();
             defer self.unlock();
-            if (self.supervisor) |supervisor| return if (supervisor.ready) self.bound_port else null;
+            if (self.supervisor) |supervisor| return if (supervisor.stop_signal != null) self.bound_port else null;
             if (self.workers.len == 0 or self.bound_port == 0) return null;
             for (self.workers) |*worker| {
                 if (worker.stop_signal == null) return null;
@@ -402,15 +395,6 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             }
             for (self.workers) |*worker| {
                 if (worker.stop_signal) |signal| _ = uv.uv_async_send(signal);
-            }
-        }
-
-        fn uvCheck(result: c_int, comptime action: []const u8, err: StartError) StartError!void {
-            if (result < 0) {
-                // Warning rather than error: the failure is returned to the caller of start(),
-                // which decides how serious it is.
-                logger.warn("Failed to " ++ action ++ ": {s}", .{uv.uv_strerror(result)});
-                return err;
             }
         }
 
@@ -434,26 +418,6 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             if (uv.uv_handle_get_type(handle) == @as(uv.uv_handle_type, uv.UV_TCP)) {
                 const state: *State = @ptrCast(@alignCast(handle.*.data));
                 closeConnection(state);
-            }
-        }
-
-        fn closeIfOpen(handle: [*c]uv.uv_handle_t, callback: uv.uv_close_cb) void {
-            if (uv.uv_is_closing(handle) == 0) uv.uv_close(handle, callback);
-        }
-
-        fn closeLoop(loop: *uv.uv_loop_t) void {
-            // After a normal shutdown nothing is left open; after a startup error the listener
-            // (and possibly the stop signal) still are.
-            uv.uv_walk(loop, struct {
-                fn cb(handle: [*c]uv.uv_handle_t, _: ?*anyopaque) callconv(.c) void {
-                    closeIfOpen(handle, null);
-                }
-            }.cb, null);
-            _ = uv.uv_run(loop, uv.UV_RUN_DEFAULT);
-
-            const status = uv.uv_loop_close(loop);
-            if (status != 0) {
-                logger.err("Failed to close the event loop: {s}", .{uv.uv_strerror(status)});
             }
         }
 
@@ -591,12 +555,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// Empties the write buffer once a write is done, keeping its capacity unless a large
         /// response made it grow.
         fn resetWriteBuf(state: *State) void {
-            const ctx = state.context;
-            if (state.write_buf.capacity > max_retained_buffer_size) {
-                state.write_buf.clearAndFree(ctx.allocator);
-            } else {
-                state.write_buf.clearRetainingCapacity();
-            }
+            util.shrinkOrClear(&state.write_buf, state.context.allocator, max_retained_buffer_size);
         }
 
         /// Runs on the loop's own context once the handler task has finished.
@@ -987,9 +946,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             state.request_len = 0;
 
             // Don't let one large request pin its buffer for the rest of the connection.
-            if (remaining == 0 and state.read_buf.capacity > max_retained_buffer_size) {
-                state.read_buf.clearAndFree(ctx.allocator);
-            }
+            if (remaining == 0) util.shrinkOrClear(&state.read_buf, ctx.allocator, max_retained_buffer_size);
         }
 
         /// Releases the request and every buffered byte, e.g. when the connection

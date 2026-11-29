@@ -1740,7 +1740,7 @@ fn runOnLoop(comptime func: fn (Io) anyerror!void) !void {
     lio.deinit();
     uv.uv_walk(&loop, struct {
         fn cb(handle: [*c]uv.uv_handle_t, _: ?*anyopaque) callconv(.c) void {
-            if (uv.uv_is_closing(handle) == 0) uv.uv_close(handle, null);
+            @import("util.zig").closeIfOpen(handle, null);
         }
     }.cb, null);
     _ = uv.uv_run(&loop, uv.UV_RUN_DEFAULT);

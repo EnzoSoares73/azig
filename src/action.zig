@@ -1,8 +1,9 @@
 const std = @import("std");
 const GenericRequest = @import("http/request.zig").GenericRequest;
 const Response = @import("http/response.zig").Response;
-const Middleware = @import("constants.zig").Middleware;
-const Callback = @import("constants.zig").Callback;
+const Middleware = @import("handler.zig").Middleware;
+const Callback = @import("handler.zig").Callback;
+const invoke = @import("handler.zig").invoke;
 const negotiation = @import("http/negotiation.zig");
 const HttpError = @import("http/http_error.zig").HttpError;
 const ResolvedRouteConfig = @import("router.zig").ResolvedRouteConfig;
@@ -31,11 +32,7 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
                     if (self.config.consumes.len > 0) try self.checkContentType();
                     if (self.config.produces.len > 0) try self.negotiate();
                 }
-                if (AppContext == void) {
-                    try self.callback(self.io, self.request, self.response);
-                } else {
-                    try self.callback(self.app_context, self.io, self.request, self.response);
-                }
+                try invoke(AppContext, self.callback, self.app_context, .{ self.io, self.request, self.response });
             } else {
                 const middleware = self.middleware_list[self.index];
                 const action: Self = .{
@@ -49,11 +46,7 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
                     .allow = self.allow,
                     .config = self.config,
                 };
-                if (AppContext == void) {
-                    try middleware(self.io, self.request, self.response, action);
-                } else {
-                    try middleware(self.app_context, self.io, self.request, self.response, action);
-                }
+                try invoke(AppContext, middleware, self.app_context, .{ self.io, self.request, self.response, action });
             }
         }
 

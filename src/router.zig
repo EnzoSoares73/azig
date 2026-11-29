@@ -1,6 +1,8 @@
 const std = @import("std");
-const Middleware = @import("constants.zig").Middleware;
-const Callback = @import("constants.zig").Callback;
+const Middleware = @import("handler.zig").Middleware;
+const Callback = @import("handler.zig").Callback;
+const wrapCallback = @import("handler.zig").wrapCallback;
+const comptimeJoin = @import("util.zig").comptimeJoin;
 const Response = @import("http/response.zig").Response;
 const GenericRequest = @import("http/request.zig").GenericRequest;
 const negotiation = @import("http/negotiation.zig");
@@ -77,14 +79,12 @@ pub const ResolvedRouteConfig = struct {
         }
         checkDuplicates(produces, route, "produces");
         const consumes = o.consumes orelse &.{};
-        var consumes_header: []const u8 = "";
         for (consumes) |range| {
             if (!negotiation.isMediaRange(range))
                 @compileError("route " ++ route ++ ": \"" ++ range ++ "\" in consumes is not a type/subtype, type/* or */* without parameters");
-            consumes_header = consumes_header ++ (if (consumes_header.len == 0) "" else ", ") ++ range;
         }
         checkDuplicates(consumes, route, "consumes");
-        return .{ .status = status, .produces = produces, .consumes = consumes, .consumes_header = consumes_header };
+        return .{ .status = status, .produces = produces, .consumes = consumes, .consumes_header = comptimeJoin(consumes, ", ") };
     }
 
     fn checkDuplicates(comptime list: []const []const u8, comptime route: []const u8, comptime field: []const u8) void {
@@ -200,15 +200,11 @@ pub fn GenericRouter(comptime AppContext: type, comptime RequestContext: type) t
         }
 
         fn failCallback(comptime err: MatchError) CallbackFn {
-            return if (AppContext == void) struct {
+            return wrapCallback(AppContext, RequestContext, struct {
                 fn f(_: std.Io, _: *Request, _: *Response) anyerror!void {
                     return err;
                 }
-            }.f else struct {
-                fn f(_: *AppContext, _: std.Io, _: *Request, _: *Response) anyerror!void {
-                    return err;
-                }
-            }.f;
+            }.f);
         }
 
         /// Compiles the router tree into a segment radix tree at comptime.
@@ -315,25 +311,19 @@ pub fn GenericRouter(comptime AppContext: type, comptime RequestContext: type) t
             var has_get = false;
             var has_head = false;
             for (entries) |e| {
-                const m = e.handler.method orelse return allowHeaderAll();
+                const m = e.handler.method orelse return comptimeJoin(@typeInfo(std.http.Method).@"enum".field_names, ", ");
                 if (m == .GET) has_get = true;
                 if (m == .HEAD) has_head = true;
             }
-            var out: []const u8 = "";
+            var methods: []const []const u8 = &.{};
             for (std.meta.tags(std.http.Method)) |m| {
                 var listed = m == .HEAD and has_get and !has_head;
                 for (entries) |e| {
                     if (e.handler.method.? == m) listed = true;
                 }
-                if (listed) out = out ++ (if (out.len == 0) "" else ", ") ++ @tagName(m);
+                if (listed) methods = methods ++ &[_][]const u8{@tagName(m)};
             }
-            return out;
-        }
-
-        fn allowHeaderAll() []const u8 {
-            var out: []const u8 = "";
-            for (std.meta.tags(std.http.Method)) |m| out = out ++ (if (out.len == 0) "" else ", ") ++ @tagName(m);
-            return out;
+            return comptimeJoin(methods, ", ");
         }
 
         const CNode = struct {

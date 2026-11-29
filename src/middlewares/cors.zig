@@ -1,5 +1,7 @@
 const std = @import("std");
-const Middleware = @import("../constants.zig").Middleware;
+const Middleware = @import("../handler.zig").Middleware;
+const wrapMiddleware = @import("../handler.zig").wrapMiddleware;
+const comptimeJoin = @import("../util.zig").comptimeJoin;
 const Response = @import("../http/response.zig").Response;
 const GenericRequest = @import("../http/request.zig").GenericRequest;
 const GenericAction = @import("../action.zig").GenericAction;
@@ -33,8 +35,8 @@ pub fn CorsMiddleware(
                 @compileError("CorsOptions: browsers reject the \"*\" origin with credentials; list the origins instead");
         }
 
-        const allow_headers: ?[]const u8 = if (opts.allow_headers) |h| join(h) else null;
-        const expose_headers = join(opts.expose_headers);
+        const allow_headers: ?[]const u8 = if (opts.allow_headers) |h| comptimeJoin(h, ", ") else null;
+        const expose_headers = comptimeJoin(opts.expose_headers, ", ");
         const max_age: ?[]const u8 = if (opts.max_age) |s| std.fmt.comptimePrint("{d}", .{s}) else null;
         const preflight_vary: ?[]const u8 = if (!wildcard and allow_headers == null)
             "Origin, Access-Control-Request-Headers"
@@ -45,12 +47,6 @@ pub fn CorsMiddleware(
         else
             null;
 
-        fn join(comptime list: []const []const u8) []const u8 {
-            var out: []const u8 = "";
-            for (list) |item| out = out ++ (if (out.len == 0) "" else ", ") ++ item;
-            return out;
-        }
-
         fn allowedOrigin(origin: []const u8) ?[]const u8 {
             if (wildcard) return "*";
             for (opts.origins) |o| {
@@ -59,7 +55,7 @@ pub fn CorsMiddleware(
             return null;
         }
 
-        fn handle(request: *Request, response: *Response, action: Action) !void {
+        fn handle(_: std.Io, request: *Request, response: *Response, action: Action) anyerror!void {
             if (!wildcard) try response.addHeader("Vary", "Origin");
 
             const origin = request.getHeader("Origin") orelse return action.next();
@@ -91,19 +87,10 @@ pub fn CorsMiddleware(
         }
     };
 
-    return if (AppContext == void) struct {
-        fn cb(_: std.Io, request: *Request, response: *Response, action: Action) anyerror!void {
-            return Cors.handle(request, response, action);
-        }
-    }.cb else struct {
-        fn cb(_: *AppContext, _: std.Io, request: *Request, response: *Response, action: Action) anyerror!void {
-            return Cors.handle(request, response, action);
-        }
-    }.cb;
+    return wrapMiddleware(AppContext, RequestContext, Cors.handle);
 }
 
 const testing = std.testing;
-const Callback = @import("../constants.zig").Callback;
 const test_allowed_methods: []const []const u8 = &.{ "GET", "PUT", "OPTIONS" };
 
 const TestRequest = GenericRequest(void);

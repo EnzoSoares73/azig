@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const uv = @import("uv");
+const util = @import("../util.zig");
 const sockets_file = @import("sockets.zig");
 const logger = std.log.scoped(.server);
 
@@ -60,10 +61,8 @@ pub fn Supervisor(comptime internals: anytype) type {
         interrupt_signal: uv.uv_signal_t = undefined,
         terminate_signal: uv.uv_signal_t = undefined,
         stopping: bool = false,
-        /// Guarded by `server.mutex`.
+        /// Guarded by `server.mutex`. Non-null while the supervisor runs.
         stop_signal: ?*uv.uv_async_t = null,
-        /// Guarded by `server.mutex`.
-        ready: bool = false,
 
         pub fn run(sup: *Self) internals.Error!void {
             const self = sup.server;
@@ -74,21 +73,21 @@ pub fn Supervisor(comptime internals: anytype) type {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            const reuse_port = internals.usesReusePort(config);
+            const reuse_port = sockets_file.usesReusePort(config);
             const sockets = try arena.alloc(sockets_file.Socket, if (reuse_port) sup.processes * sup.threads else 1);
-            const port = try sockets_file.listen(internals, allocator, config, sockets, reuse_port);
+            const port = try sockets_file.listen(allocator, config, sockets, reuse_port);
             var opened: usize = 0;
             defer for (sockets[opened..]) |socket| sockets_file.close(socket);
 
             const loop = &sup.loop;
-            try internals.uvCheck(uv.uv_loop_init(loop), "initialize the event loop", error.LoopInitFailed);
-            defer internals.closeLoop(loop);
+            try util.initLoop(loop);
+            defer util.closeLoop(loop);
 
             // Only sent to the workers, never watched here.
             const handles = try arena.alloc(uv.uv_tcp_t, sockets.len);
             for (handles, sockets) |*tcp, socket| {
-                try internals.uvCheck(uv.uv_tcp_init(loop, tcp), "initialize the server handle", error.ServerInitFailed);
-                try internals.uvCheck(uv.uv_tcp_open(tcp, socket), "open the listening socket", error.ServerInitFailed);
+                try util.uvCheck(uv.uv_tcp_init(loop, tcp), "initialize the server handle", error.ServerInitFailed);
+                try util.uvCheck(uv.uv_tcp_open(tcp, socket), "open the listening socket", error.ServerInitFailed);
                 opened += 1;
             }
 
@@ -102,34 +101,20 @@ pub fn Supervisor(comptime internals: anytype) type {
                     .write_reqs = try arena.alloc(uv.uv_write_t, sup.threads),
                 };
                 for (slot.listeners, 0..) |*listener, t| listener.* = &handles[if (reuse_port) i * sup.threads + t else 0];
-                try internals.uvCheck(uv.uv_timer_init(loop, &slot.timer), "initialize a timer", error.LoopInitFailed);
+                try util.uvCheck(uv.uv_timer_init(loop, &slot.timer), "initialize a timer", error.LoopInitFailed);
                 slot.timer.data = slot;
             }
 
             var stop_signal: uv.uv_async_t = undefined;
-            try internals.uvCheck(uv.uv_async_init(loop, &stop_signal, onStopSignal), "initialize the stop signal", error.StopSignalInitFailed);
+            try util.uvCheck(uv.uv_async_init(loop, &stop_signal, onStopSignal), "initialize the stop signal", error.StopSignalInitFailed);
             stop_signal.data = sup;
-            try internals.watchSignal(self, loop, &sup.interrupt_signal, uv.SIGINT, internals.onInterrupt);
-            if (builtin.os.tag != .windows) {
-                try internals.watchSignal(self, loop, &sup.terminate_signal, uv.SIGTERM, internals.onInterrupt);
-            }
+            _ = try internals.watchStopSignals(self, loop, &sup.interrupt_signal, &sup.terminate_signal, internals.onInterrupt);
 
-            {
-                internals.lock(self);
-                defer internals.unlock(self);
-                self.supervisor = sup;
-                sup.stop_signal = &stop_signal;
-                self.bound_port = port;
-                sup.ready = true;
-                if (self.stop_requested) _ = uv.uv_async_send(&stop_signal);
-            }
-            defer {
-                internals.lock(self);
-                self.supervisor = null;
-                sup.stop_signal = null;
-                sup.ready = false;
-                internals.unlock(self);
-            }
+            internals.lock(self);
+            self.bound_port = port;
+            internals.unlock(self);
+            internals.publishStopSignal(self, &sup.stop_signal, &stop_signal);
+            defer internals.unpublishStopSignal(self, &sup.stop_signal);
 
             if (!internals.isStopping(self)) for (sup.slots) |*slot| spawn(slot);
             logger.info("Server listening on {s}:{d} with {d} worker processes of {d} threads", .{ config.listen_address, port, sup.processes, sup.threads });
@@ -140,12 +125,12 @@ pub fn Supervisor(comptime internals: anytype) type {
         fn prepareSpawn(sup: *Self, arena: std.mem.Allocator) internals.Error!void {
             var path_buf: [4096]u8 = undefined;
             var path_len: usize = path_buf.len;
-            try internals.uvCheck(uv.uv_exepath(&path_buf, &path_len), "find the executable", error.WorkerSpawnFailed);
+            try util.uvCheck(uv.uv_exepath(&path_buf, &path_len), "find the executable", error.WorkerSpawnFailed);
             const file = try arena.dupeSentinel(u8, path_buf[0..path_len], 0);
 
             var items: [*c]uv.uv_env_item_t = undefined;
             var item_count: c_int = 0;
-            try internals.uvCheck(uv.uv_os_environ(&items, &item_count), "read the environment", error.WorkerSpawnFailed);
+            try util.uvCheck(uv.uv_os_environ(&items, &item_count), "read the environment", error.WorkerSpawnFailed);
             defer uv.uv_os_free_environ(items, item_count);
             const env = try arena.allocSentinel(?[*:0]u8, @intCast(item_count + 1), null);
             for (items[0..@intCast(item_count)], env[0..@intCast(item_count)]) |item, *entry| {
@@ -222,7 +207,7 @@ pub fn Supervisor(comptime internals: anytype) type {
             }
             slot.next_delay = backoff(slot, !clean);
             uv.uv_close(@ptrCast(process), onSlotHandleClosed);
-            for (slot.channels) |*channel| internals.closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
+            for (slot.channels) |*channel| util.closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
         }
 
         fn onSlotHandleClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
@@ -251,21 +236,16 @@ pub fn Supervisor(comptime internals: anytype) type {
         fn onStopSignal(handle: [*c]uv.uv_async_t) callconv(.c) void {
             const sup: *Self = @ptrCast(@alignCast(handle.*.data));
             const self = sup.server;
-            {
-                internals.lock(self);
-                defer internals.unlock(self);
-                sup.stop_signal = null;
-                sup.ready = false;
-            }
+            internals.unpublishStopSignal(self, &sup.stop_signal);
             sup.stopping = true;
             uv.uv_close(@ptrCast(handle), null);
-            internals.closeIfOpen(@ptrCast(&sup.interrupt_signal), null);
-            if (builtin.os.tag != .windows) internals.closeIfOpen(@ptrCast(&sup.terminate_signal), null);
+            util.closeIfOpen(@ptrCast(&sup.interrupt_signal), null);
+            if (builtin.os.tag != .windows) util.closeIfOpen(@ptrCast(&sup.terminate_signal), null);
             for (sup.slots) |*slot| {
                 _ = uv.uv_timer_stop(&slot.timer);
                 // The workers read EOF and shut down; the exit closes the process handle.
                 if (slot.running) {
-                    for (slot.channels) |*channel| internals.closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
+                    for (slot.channels) |*channel| util.closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
                 }
             }
             logger.info("Server stopping", .{});

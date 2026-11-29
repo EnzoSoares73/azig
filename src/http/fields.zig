@@ -1,6 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const shrinkOrClear = @import("../util.zig").shrinkOrClear;
 
 pub const Field = struct {
     name: []const u8,
@@ -87,11 +88,7 @@ pub const Fields = struct {
 
     /// Empties the list for reuse, keeping its capacity unless it grew unusually large.
     pub fn reset(self: *Fields) void {
-        if (self.list.capacity > max_retained) {
-            self.list.clearAndFree(self.allocator);
-        } else {
-            self.list.clearRetainingCapacity();
-        }
+        shrinkOrClear(&self.list, self.allocator, max_retained);
     }
 };
 
