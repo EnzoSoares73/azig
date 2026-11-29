@@ -69,77 +69,9 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         linger,
     };
 
-    const State = struct {
-        context: *anyopaque,
-        stream: [*c]uv.uv_stream_t,
-        /// Bytes read from the connection that have not been consumed yet: the request being
-        /// read or processed, possibly followed by the start of the next (pipelined) request.
-        /// The parsed request points into this buffer. libuv reads straight into its spare
-        /// capacity (see allocBuffer), and it is kept across keep-alive requests.
-        read_buf: std.ArrayList(u8),
-        phase: Phase,
-        after_write: AfterWrite,
-        /// Length of the current request's head; valid while `request` is set.
-        head_len: usize,
-        /// Total length (head + body) of the request being processed.
-        request_len: usize,
-        request: ?*Request,
-        /// Set by the handler task in `process`, consumed in `afterProcess`.
-        response: ?*Response,
-        /// The handler task; non-null from dispatch until afterProcess, whatever the phase
-        /// (a timed-out task keeps running until its next cancelation point).
-        task: ?Task,
-        /// Serialized response. It must not be touched while `write_in_flight`; afterwards it
-        /// is cleared, keeping its capacity for the next response on this connection.
-        write_buf: std.ArrayList(u8),
-        /// True from uv_write until onWriteComplete. Not implied by the phase: a write can
-        /// still be in flight once the connection is `.closing`.
-        write_in_flight: bool,
-        shutdown_req: uv.uv_shutdown_t,
-        /// False once the stream's close callback has run.
-        stream_open: bool,
-        /// The deadline list the connection is in, if any (see armDeadline).
-        deadline_kind: DeadlineKind,
-        /// Loop time (uv_now) at which the deadline expires; valid unless `deadline_kind` is `.none`.
-        deadline: u64,
-        deadline_node: std.DoublyLinkedList.Node,
-    };
-
-    const StatePool = std.heap.MemoryPool(State);
-
     const Action = GenericAction(AppContext, RequestContext);
 
     const Router = GenericRouter(AppContext, RequestContext);
-
-    //Application-wide context
-    const Context = struct {
-        allocator: mem.Allocator,
-        request_allocator: *RequestPool,
-        response_allocator: *ResponsePool,
-        client_allocator: *ClientPool,
-        write_req_allocator: *WriteReqPool,
-        state_allocator: *StatePool,
-        app_context: *AppContext,
-        routes: Router.Table,
-        lio: *Libuv,
-        timeout: u64,
-        max_connections: u32,
-        /// Connections whose state has not been freed yet, rejected ones included.
-        connections: u32,
-        /// One timer drives every connection's deadline. Connections are kept in one list per
-        /// duration: a connection is (re)armed by moving it to the end of its list, so each list
-        /// stays sorted by deadline, re-arming is O(1) and never touches libuv, and the timer
-        /// only needs to fire for the earliest head. See armDeadline and onDeadlineTimer.
-        deadline_timer: uv.uv_timer_t,
-        /// When `deadline_timer` is due (loop time), null if it is not running. It may be due
-        /// before any deadline (the connection it was set for was disarmed): it then just
-        /// reschedules itself.
-        deadline_timer_due: ?u64,
-        timeout_list: std.DoublyLinkedList,
-        linger_list: std.DoublyLinkedList,
-        max_payload_size: u64,
-        allowed_methods: []const []const u8,
-    };
 
     return struct {
         allocator: mem.Allocator,
@@ -161,6 +93,74 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         bound_port: u16 = 0,
 
         const Self = @This();
+
+        const State = struct {
+            context: *Context,
+            stream: [*c]uv.uv_stream_t,
+            /// Bytes read from the connection that have not been consumed yet: the request being
+            /// read or processed, possibly followed by the start of the next (pipelined) request.
+            /// The parsed request points into this buffer. libuv reads straight into its spare
+            /// capacity (see allocBuffer), and it is kept across keep-alive requests.
+            read_buf: std.ArrayList(u8),
+            phase: Phase,
+            after_write: AfterWrite,
+            /// Length of the current request's head; valid while `request` is set.
+            head_len: usize,
+            /// Total length (head + body) of the request being processed.
+            request_len: usize,
+            request: ?*Request,
+            /// Set by the handler task in `process`, consumed in `afterProcess`.
+            response: ?*Response,
+            /// The handler task; non-null from dispatch until afterProcess, whatever the phase
+            /// (a timed-out task keeps running until its next cancelation point).
+            task: ?Task,
+            /// Serialized response. It must not be touched while `write_in_flight`; afterwards it
+            /// is cleared, keeping its capacity for the next response on this connection.
+            write_buf: std.ArrayList(u8),
+            /// True from uv_write until onWriteComplete. Not implied by the phase: a write can
+            /// still be in flight once the connection is `.closing`.
+            write_in_flight: bool,
+            shutdown_req: uv.uv_shutdown_t,
+            /// False once the stream's close callback has run.
+            stream_open: bool,
+            /// The deadline list the connection is in, if any (see armDeadline).
+            deadline_kind: DeadlineKind,
+            /// Loop time (uv_now) at which the deadline expires; valid unless `deadline_kind` is `.none`.
+            deadline: u64,
+            deadline_node: std.DoublyLinkedList.Node,
+        };
+
+        const StatePool = std.heap.MemoryPool(State);
+
+        /// Application-wide context, one per worker.
+        const Context = struct {
+            allocator: mem.Allocator,
+            request_allocator: *RequestPool,
+            response_allocator: *ResponsePool,
+            client_allocator: *ClientPool,
+            write_req_allocator: *WriteReqPool,
+            state_allocator: *StatePool,
+            app_context: *AppContext,
+            routes: Router.Table,
+            lio: *Libuv,
+            timeout: u64,
+            max_connections: u32,
+            /// Connections whose state has not been freed yet, rejected ones included.
+            connections: u32,
+            /// One timer drives every connection's deadline. Connections are kept in one list per
+            /// duration: a connection is (re)armed by moving it to the end of its list, so each list
+            /// stays sorted by deadline, re-arming is O(1) and never touches libuv, and the timer
+            /// only needs to fire for the earliest head. See armDeadline and onDeadlineTimer.
+            deadline_timer: uv.uv_timer_t,
+            /// When `deadline_timer` is due (loop time), null if it is not running. It may be due
+            /// before any deadline (the connection it was set for was disarmed): it then just
+            /// reschedules itself.
+            deadline_timer_due: ?u64,
+            timeout_list: std.DoublyLinkedList,
+            linger_list: std.DoublyLinkedList,
+            max_payload_size: u64,
+            allowed_methods: []const []const u8,
+        };
 
         pub const StartError = error{
             LoopInitFailed,
@@ -184,7 +184,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             .initPools = initPools,
             .closeLoop = closeLoop,
             .uvCheck = uvCheck,
-            .bindAndListen = bindAndListen,
+            .bind = bind,
             .usesReusePort = usesReusePort,
             .watchSignal = watchSignal,
             .onInterrupt = onInterrupt,
@@ -195,6 +195,9 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             .closeConnectionHandle = closeConnectionHandle,
             .onConnection = onConnection,
             .isStopping = isStopping,
+            .lock = lock,
+            .unlock = unlock,
+            .closeIfOpen = closeIfOpen,
         };
         const Worker = GenericWorker(internals);
         const Supervisor = supervisor_file.Supervisor(internals);
@@ -231,16 +234,16 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             for (workers, 0..) |*worker, index| worker.* = .{ .server = self, .index = index };
 
             {
-                self.mutex.lockUncancelable(sync.io());
-                defer self.mutex.unlock(sync.io());
+                self.lock();
+                defer self.unlock();
                 self.workers = workers;
             }
             defer {
-                self.mutex.lockUncancelable(sync.io());
+                self.lock();
                 self.workers = &.{};
                 self.bound_port = 0;
                 self.stop_requested = false;
-                self.mutex.unlock(sync.io());
+                self.unlock();
             }
 
             var supervisor: Supervisor = .{ .server = self, .processes = plan.processes, .threads = plan.threads };
@@ -269,9 +272,9 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                     sockets = &.{};
                     return err;
                 };
-                self.mutex.lockUncancelable(sync.io());
+                self.lock();
                 self.bound_port = port;
-                self.mutex.unlock(sync.io());
+                self.unlock();
             }
             const Sources = struct {
                 sockets: []sockets_file.Socket,
@@ -293,9 +296,17 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             try workers[0].run(sources.get(0));
         }
 
-        fn isStopping(self: *Self) bool {
+        fn lock(self: *Self) void {
             self.mutex.lockUncancelable(sync.io());
-            defer self.mutex.unlock(sync.io());
+        }
+
+        fn unlock(self: *Self) void {
+            self.mutex.unlock(sync.io());
+        }
+
+        fn isStopping(self: *Self) bool {
+            self.lock();
+            defer self.unlock();
             return self.stop_requested;
         }
 
@@ -323,30 +334,24 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             };
         }
 
-        /// Binds `server` and starts listening unless `on_connection` is null; returns the bound
-        /// port (resolves port 0).
-        fn bindAndListen(allocator: mem.Allocator, config: Config, server: *uv.uv_tcp_t, port: u16, reuse_port: bool, on_connection: uv.uv_connection_cb) WorkerError!u16 {
+        /// Binds `server` without listening; returns the bound port (resolves port 0).
+        fn bind(allocator: mem.Allocator, config: Config, server: *uv.uv_tcp_t, port: u16, reuse_port: bool) WorkerError!u16 {
             // libuv expects a null-terminated string; the configured address is a plain slice.
             const listen_address = try allocator.dupeSentinel(u8, config.listen_address, 0);
             defer allocator.free(listen_address);
 
             var addr: uv.struct_sockaddr_in = undefined;
             try uvCheck(uv.uv_ip4_addr(listen_address.ptr, @intCast(port), &addr), "parse the listen address", error.InvalidListenAddress);
-            // Some platforms only report errors such as EADDRINUSE from uv_listen, so both are checked.
             const flags: c_uint = if (reuse_port) uv.UV_TCP_REUSEPORT else 0;
             try uvCheck(uv.uv_tcp_bind(server, @ptrCast(&addr), flags), "bind the server", error.BindFailed);
-            if (on_connection == null) {
-                // libuv reports a failed bind (EADDRINUSE) only from uv_listen; the socket then
-                // has no port yet.
-                const bound = boundPort(server) orelse 0;
-                if (bound == 0) {
-                    logger.warn("Failed to bind the server: address already in use", .{});
-                    return error.BindFailed;
-                }
-                return bound;
+            // libuv reports a failed bind (EADDRINUSE) only from uv_listen; the socket then has
+            // no port yet.
+            const bound = boundPort(server) orelse 0;
+            if (bound == 0) {
+                logger.warn("Failed to bind the server: address already in use", .{});
+                return error.BindFailed;
             }
-            try uvCheck(uv.uv_listen(@ptrCast(server), config.backlog_size, on_connection), "listen", error.ListenFailed);
-            return boundPort(server) orelse port;
+            return bound;
         }
 
         fn boundPort(server: *uv.uv_tcp_t) ?u16 {
@@ -359,8 +364,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// For a worker process, once it has received its listener.
         fn setBoundPort(self: *Self, server: *uv.uv_tcp_t) void {
             const port = boundPort(server) orelse return;
-            self.mutex.lockUncancelable(sync.io());
-            defer self.mutex.unlock(sync.io());
+            self.lock();
+            defer self.unlock();
             self.bound_port = port;
         }
 
@@ -375,8 +380,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// The port the server is listening on, or null if it is not (yet) ready to serve.
         /// Safe to call from any thread.
         pub fn listeningPort(self: *Self) ?u16 {
-            self.mutex.lockUncancelable(sync.io());
-            defer self.mutex.unlock(sync.io());
+            self.lock();
+            defer self.unlock();
             if (self.supervisor) |supervisor| return if (supervisor.ready) self.bound_port else null;
             if (self.workers.len == 0 or self.bound_port == 0) return null;
             for (self.workers) |*worker| {
@@ -388,8 +393,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// Asks the server to shut down. Safe to call from any thread, and before or while
         /// `start()` is running. Returns immediately; `start()` returns once shutdown is complete.
         pub fn stop(self: *Self) void {
-            self.mutex.lockUncancelable(sync.io());
-            defer self.mutex.unlock(sync.io());
+            self.lock();
+            defer self.unlock();
 
             self.stop_requested = true;
             if (self.supervisor) |supervisor| {
@@ -432,14 +437,16 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             }
         }
 
+        fn closeIfOpen(handle: [*c]uv.uv_handle_t, callback: uv.uv_close_cb) void {
+            if (uv.uv_is_closing(handle) == 0) uv.uv_close(handle, callback);
+        }
+
         fn closeLoop(loop: *uv.uv_loop_t) void {
             // After a normal shutdown nothing is left open; after a startup error the listener
             // (and possibly the stop signal) still are.
             uv.uv_walk(loop, struct {
                 fn cb(handle: [*c]uv.uv_handle_t, _: ?*anyopaque) callconv(.c) void {
-                    if (uv.uv_is_closing(handle) == 0) {
-                        uv.uv_close(handle, null);
-                    }
+                    closeIfOpen(handle, null);
                 }
             }.cb, null);
             _ = uv.uv_run(loop, uv.UV_RUN_DEFAULT);
@@ -486,7 +493,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             const stream: [*c]uv.uv_stream_t = @ptrCast(client);
 
             state.* = .{
-                .context = @ptrCast(@alignCast(ctx)),
+                .context = ctx,
                 .stream = stream,
                 .read_buf = .empty,
                 .phase = .reading,
@@ -511,7 +518,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 client_pool.destroy(client);
                 return false;
             }
-            client.*.data = state;
+            client.data = state;
             state.stream_open = true;
             ctx.connections += 1;
 
@@ -533,30 +540,30 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
         /// Only called in `.reading` and `.draining`.
         fn startReading(state: *State) void {
-            std.debug.assert(state.*.phase == .reading or state.*.phase == .draining);
-            _ = uv.uv_read_start(state.*.stream, allocBuffer, onRead);
+            std.debug.assert(state.phase == .reading or state.phase == .draining);
+            _ = uv.uv_read_start(state.stream, allocBuffer, onRead);
         }
 
         fn stopReading(state: *State) void {
-            _ = uv.uv_read_stop(state.*.stream);
+            _ = uv.uv_read_stop(state.stream);
         }
 
         /// Serializes the response into the connection's write buffer and starts writing it.
         /// The response itself can be destroyed as soon as this returns.
         fn sendResponse(state: *State, response: *Response) void {
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
-            const allocator = ctx.*.allocator;
-            const write_req_pool = ctx.*.write_req_allocator;
+            const ctx = state.context;
+            const allocator = ctx.allocator;
+            const write_req_pool = ctx.write_req_allocator;
 
-            std.debug.assert(!state.*.write_in_flight);
+            std.debug.assert(!state.write_in_flight);
 
-            response.*.serializeInto(allocator, &state.*.write_buf) catch |err| {
+            response.serializeInto(allocator, &state.write_buf) catch |err| {
                 // E.g. a handler set a header containing CR/LF. Send a plain 500 instead, without
                 // the headers: the invalid one would make serialization fail again.
-                logger.err("Failed to serialize response: {}", .{err});
-                response.*.headers.clear();
-                response.*.setResponseError(500);
-                response.*.serializeInto(allocator, &state.*.write_buf) catch {
+                logger.warn("Failed to serialize response: {}", .{err});
+                response.headers.clear();
+                response.setResponseError(500);
+                response.serializeInto(allocator, &state.write_buf) catch {
                     closeConnection(state);
                     return;
                 };
@@ -568,50 +575,50 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 return;
             };
 
-            const data = state.*.write_buf.items;
+            const data = state.write_buf.items;
             var buf_resp = uv.uv_buf_init(data.ptr, @intCast(data.len));
-            const result = uv.uv_write(write_req, state.*.stream, &buf_resp, 1, onWriteComplete);
+            const result = uv.uv_write(write_req, state.stream, &buf_resp, 1, onWriteComplete);
             if (result != 0) {
                 logger.err("Write error: {s}", .{uv.uv_strerror(result)});
                 write_req_pool.destroy(write_req);
                 closeConnection(state);
                 return;
             }
-            state.*.write_in_flight = true;
-            state.*.phase = .writing;
+            state.write_in_flight = true;
+            state.phase = .writing;
         }
 
         /// Empties the write buffer once a write is done, keeping its capacity unless a large
         /// response made it grow.
         fn resetWriteBuf(state: *State) void {
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
-            if (state.*.write_buf.capacity > max_retained_buffer_size) {
-                state.*.write_buf.clearAndFree(ctx.*.allocator);
+            const ctx = state.context;
+            if (state.write_buf.capacity > max_retained_buffer_size) {
+                state.write_buf.clearAndFree(ctx.allocator);
             } else {
-                state.*.write_buf.clearRetainingCapacity();
+                state.write_buf.clearRetainingCapacity();
             }
         }
 
         /// Runs on the loop's own context once the handler task has finished.
         fn afterProcess(arg: *anyopaque) void {
             const state: *State = @ptrCast(@alignCast(arg));
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            const ctx = state.context;
 
-            state.*.task = null;
-            const response = state.*.response;
-            state.*.response = null;
+            state.task = null;
+            const response = state.response;
+            state.response = null;
 
             // Any other phase means the response slot is no longer ours: the handler timed out
             // and a 408 was sent instead (`.writing`), or the connection is `.closing`.
-            if (state.*.phase == .processing) {
+            if (state.phase == .processing) {
                 // No timeouts while the response is being written; onWriteComplete
                 // re-arms the deadline for keep-alive connections.
                 disarmDeadline(state);
                 if (response) |r| {
                     // A HEAD response carries the headers (including Content-Length) of the
                     // equivalent GET response, but never a body.
-                    if (mem.eql(u8, state.*.request.?.method, "HEAD")) {
-                        r.*.send_body = false;
+                    if (mem.eql(u8, state.request.?.method, "HEAD")) {
+                        r.send_body = false;
                     }
                     sendResponse(state, r);
                 } else {
@@ -625,7 +632,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             releaseRequest(state);
             consumeRequestBytes(state);
 
-            if (state.*.phase == .closing) {
+            if (state.phase == .closing) {
                 tryFreeState(state);
             }
         }
@@ -634,16 +641,16 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// it passes to the handler) without blocking the loop.
         fn process(arg: *anyopaque) void {
             const state: *State = @ptrCast(@alignCast(arg));
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            const ctx = state.context;
 
-            const request = state.*.request.?;
+            const request = state.request.?;
 
             const response = createResponse(ctx) catch |err| {
                 logger.err("Error creating response: {}", .{err});
                 return;
             };
 
-            state.*.response = response;
+            state.response = response;
 
             logger.debug("{s} {s}", .{ request.method, request.path });
 
@@ -669,11 +676,11 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         }
 
         fn handleCallback(ctx: *Context, request: *Request, response: *Response) void {
-            const routes = ctx.*.routes;
-            const method = std.meta.stringToEnum(std.http.Method, request.*.method);
+            const routes = ctx.routes;
+            const method = std.meta.stringToEnum(std.http.Method, request.method);
             var action: Action = .{
-                .io = ctx.*.lio.io(),
-                .app_context = ctx.*.app_context,
+                .io = ctx.lio.io(),
+                .app_context = ctx.app_context,
                 .index = 0,
                 .middleware_list = undefined,
                 .request = request,
@@ -682,15 +689,15 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             };
             var allow: []const u8 = "";
 
-            if (routes.match(method, request.*.path, &request.*.path_params)) |entry| {
+            if (routes.match(method, request.path, &request.path_params)) |entry| {
                 action.middleware_list = entry.middlewares;
                 action.callback = entry.handler.callback;
                 action.allow = entry.allow;
-                response.*.status_code = @intFromEnum(entry.config.status);
+                response.status_code = @backingInt(entry.config.status);
                 action.config = &entry.config;
             } else |err| {
                 // The middlewares still run
-                const miss = routes.miss(request.*.path);
+                const miss = routes.miss(request.path);
                 action.middleware_list = miss.middlewares;
                 action.allow = miss.allow;
                 action.callback = Router.failWith(err);
@@ -700,9 +707,9 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             action.next() catch |err| {
                 const http_error = toHttpError(err, HttpError.InternalServerError);
                 const code = errorToStatusCode(http_error);
-                response.*.setResponseError(code);
+                response.setResponseError(code);
                 if (code == 405 and allow.len > 0) {
-                    response.*.addHeader("Allow", allow) catch response.*.setResponseError(500);
+                    response.addHeader("Allow", allow) catch response.setResponseError(500);
                 }
             };
         }
@@ -719,11 +726,11 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         // rebased onto the new buffer. Only the addresses of the old buffer are used; it is
         // never dereferenced (it has already been freed).
         fn transferBufferSlices(request: *Request, old_buffer: []u8, new_buffer: []u8) void {
-            request.*.method = transferBufferSlice(old_buffer, @constCast(request.*.method), new_buffer);
-            request.*.path = transferBufferSlice(old_buffer, @constCast(request.*.path), new_buffer);
-            request.*.version = transferBufferSlice(old_buffer, @constCast(request.*.version), new_buffer);
-            if (request.*.body) |body| {
-                request.*.body = transferBufferSlice(old_buffer, @constCast(body), new_buffer);
+            request.method = transferBufferSlice(old_buffer, @constCast(request.method), new_buffer);
+            request.path = transferBufferSlice(old_buffer, @constCast(request.path), new_buffer);
+            request.version = transferBufferSlice(old_buffer, @constCast(request.version), new_buffer);
+            if (request.body) |body| {
+                request.body = transferBufferSlice(old_buffer, @constCast(body), new_buffer);
             }
 
             transferFields(&request.headers, old_buffer, new_buffer);
@@ -758,7 +765,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             // (1.53, on Unix and Windows) calls allocBuffer and onRead back to back and never
             // reports a read after uv_read_stop. Should that ever change, such bytes are dropped
             // too rather than appended to a buffer that may have been cleared.
-            if (nread > 0 and state.*.phase != .reading) {
+            if (nread > 0 and state.phase != .reading) {
                 return;
             }
 
@@ -768,7 +775,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                     uv.UV_EOF => {},
                     else => {
                         // A client that gives up on a rejected request may reset the connection.
-                        if (state.*.phase == .draining) {
+                        if (state.phase == .draining) {
                             logger.debug("Read error while draining: {s}", .{uv.uv_strerror(@intCast(nread))});
                         } else {
                             logger.err("Read error: {s}", .{uv.uv_strerror(@intCast(nread))});
@@ -783,9 +790,9 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
             // libuv read straight into read_buf's spare capacity (see allocBuffer).
             const new_read: usize = @intCast(nread);
-            std.debug.assert(buf.*.base == state.*.read_buf.unusedCapacitySlice().ptr);
-            std.debug.assert(new_read <= state.*.read_buf.unusedCapacitySlice().len);
-            state.*.read_buf.items.len += new_read;
+            std.debug.assert(buf.*.base == state.read_buf.unusedCapacitySlice().ptr);
+            std.debug.assert(new_read <= state.read_buf.unusedCapacitySlice().len);
+            state.read_buf.items.len += new_read;
 
             _ = tryDispatch(state);
         }
@@ -803,79 +810,79 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// starts a handler task for it. Bytes after the request (a pipelined request) stay in
         /// the buffer and are looked at once the response has been written.
         fn tryDispatch(state: *State) DispatchResult {
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
-            const data = state.*.read_buf.items;
-
-            if (state.*.request == null) {
-                const head_len = Request.headLength(data) orelse {
-                    if (data.len > max_head_size) {
-                        handleErrorAndStopReading(state, 431);
-                        return .failed;
-                    }
-                    return .need_more;
-                };
-                if (head_len > max_head_size) {
-                    handleErrorAndStopReading(state, 431);
-                    return .failed;
-                }
-
-                const request = ctx.*.request_allocator.acquire() catch |err| {
-                    logger.err("There was an error initializing the request: {}", .{err});
+            readRequest(state) catch |err| switch (err) {
+                error.NeedMore => return .need_more,
+                error.OutOfMemory => {
                     closeConnection(state);
                     return .failed;
-                };
-                state.*.request = request;
-                state.*.head_len = head_len;
-
-                request.*.parseRequest(data[0..head_len], ctx.*.allowed_methods) catch |err| {
-                    logger.debug("{}", .{err});
-                    const http_error = toHttpError(err, HttpError.BadRequest);
+                },
+                else => |http_error| {
                     handleErrorAndStopReading(state, errorToStatusCode(http_error));
                     return .failed;
-                };
-
-                state.*.after_write = if (request.isKeepAlive()) .read_next else .close;
-
-                // Reject an oversized body up front instead of buffering it first.
-                if (request.getHeader("Content-Length")) |header| {
-                    const content_length = std.fmt.parseInt(usize, header, 10) catch 0;
-                    if (content_length > ctx.*.max_payload_size) {
-                        handleErrorAndStopReading(state, 413);
-                        return .failed;
-                    }
-                }
-            }
-
-            const request = state.*.request.?;
-            const body_data = data[state.*.head_len..];
-
-            const maybe_body_len = request.*.bodyLength(body_data) catch {
-                handleErrorAndStopReading(state, 400);
-                return .failed;
+                },
             };
-            const body_len = maybe_body_len orelse {
-                if (body_data.len > ctx.*.max_payload_size) {
-                    handleErrorAndStopReading(state, 413);
-                    return .failed;
-                }
-                return .need_more;
+            return spawnHandler(state);
+        }
+
+        const ReadError = HttpError || error{ NeedMore, OutOfMemory };
+
+        fn readRequest(state: *State) ReadError!void {
+            if (state.request == null) try readHead(state);
+            try readBody(state);
+        }
+
+        /// Parses the request head, once it is complete, into a new `state.request`.
+        fn readHead(state: *State) ReadError!void {
+            const ctx = state.context;
+            const data = state.read_buf.items;
+
+            const head_len = Request.headLength(data) orelse
+                return if (data.len > max_head_size) HttpError.RequestHeaderFieldsTooLarge else error.NeedMore;
+            if (head_len > max_head_size) return HttpError.RequestHeaderFieldsTooLarge;
+
+            const request = ctx.request_allocator.acquire() catch |err| {
+                logger.err("There was an error initializing the request: {}", .{err});
+                return err;
             };
-            if (body_len > ctx.*.max_payload_size) {
-                handleErrorAndStopReading(state, 413);
-                return .failed;
+            state.request = request;
+            state.head_len = head_len;
+
+            request.parseRequest(data[0..head_len], ctx.allowed_methods) catch |err| {
+                logger.debug("{}", .{err});
+                return toHttpError(err, HttpError.BadRequest);
+            };
+            state.after_write = if (request.isKeepAlive()) .read_next else .close;
+
+            // Reject an oversized body up front instead of buffering it first.
+            if (request.getHeader("Content-Length")) |header| {
+                const content_length = std.fmt.parseInt(usize, header, 10) catch 0;
+                if (content_length > ctx.max_payload_size) return HttpError.PayloadTooLarge;
             }
+        }
 
-            state.*.request_len = state.*.head_len + body_len;
-            request.*.body = if (body_len > 0) body_data[0..body_len] else null;
+        /// Sets the body of the parsed request once all of it has been buffered.
+        fn readBody(state: *State) ReadError!void {
+            const max_payload_size = state.context.max_payload_size;
+            const request = state.request.?;
+            const body_data = state.read_buf.items[state.head_len..];
 
-            if (request.*.getHeader("Transfer-Encoding") != null) {
+            const body_len = (request.bodyLength(body_data) catch return HttpError.BadRequest) orelse
+                return if (body_data.len > max_payload_size) HttpError.PayloadTooLarge else error.NeedMore;
+            if (body_len > max_payload_size) return HttpError.PayloadTooLarge;
+
+            state.request_len = state.head_len + body_len;
+            request.body = if (body_len > 0) body_data[0..body_len] else null;
+
+            if (request.getHeader("Transfer-Encoding") != null) {
                 // bodyLength only accepts chunked. Decoding happens in place, within this
                 // request's bytes, so any pipelined bytes after it are untouched.
-                request.*.parseChunkedBody() catch {
-                    handleErrorAndStopReading(state, 400);
-                    return .failed;
-                };
+                request.parseChunkedBody() catch return HttpError.BadRequest;
             }
+        }
+
+        /// Hands the complete request to a handler task.
+        fn spawnHandler(state: *State) DispatchResult {
+            const ctx = state.context;
 
             // The handler task now owns the request: stop reading so no new data can touch it
             // (reading restarts once the response has been written, see onWriteComplete).
@@ -883,33 +890,33 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             // the client gets a 408 and the task is canceled (see onTimeout).
             stopReading(state);
 
-            state.*.task = ctx.*.lio.spawnDetached(process, afterProcess, state) catch {
+            state.task = ctx.lio.spawnDetached(process, afterProcess, state) catch {
                 logger.err("Failed to start a handler task", .{});
                 discardRequest(state);
                 setResponseAndSend(state, 503, .close);
                 return .failed;
             };
-            state.*.phase = .processing;
+            state.phase = .processing;
             armDeadline(state, .timeout);
 
             // Run the handler now rather than in the loop's next idle phase: deferring it costs a
             // whole loop iteration per request, which under load cut throughput by about 25%.
             // The handler may finish here, and afterProcess may free `state` (if the connection is
             // closing), so `state` must not be touched after this; callers return right away.
-            ctx.*.lio.drain();
+            ctx.lio.drain();
             return .dispatched;
         }
 
         fn onWriteComplete(req: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
             const state: *State = @ptrCast(@alignCast(req.*.handle.*.data));
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            const ctx = state.context;
 
-            ctx.*.write_req_allocator.destroy(req);
+            ctx.write_req_allocator.destroy(req);
 
-            state.*.write_in_flight = false;
+            state.write_in_flight = false;
             resetWriteBuf(state);
 
-            if (state.*.phase == .closing) {
+            if (state.phase == .closing) {
                 tryFreeState(state);
                 return;
             }
@@ -920,7 +927,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 return;
             }
 
-            switch (state.*.after_write) {
+            switch (state.after_write) {
                 .close => {
                     closeConnection(state);
                     return;
@@ -933,13 +940,13 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             }
 
             // A keep-alive response is only sent after the handler finished.
-            std.debug.assert(state.*.task == null);
-            state.*.phase = .reading;
+            std.debug.assert(state.task == null);
+            state.phase = .reading;
             armDeadline(state, .timeout);
 
             // A pipelined request may already be fully buffered. No read event will
             // arrive for it, so handle it now.
-            if (state.*.read_buf.items.len > 0) {
+            if (state.read_buf.items.len > 0) {
                 switch (tryDispatch(state)) {
                     .dispatched, .failed => return,
                     .need_more => {},
@@ -950,60 +957,60 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         }
 
         fn createResponse(ctx: *Context) !*Response {
-            return ctx.*.response_allocator.acquire();
+            return ctx.response_allocator.acquire();
         }
 
         fn destroyResponse(ctx: *Context, response: *Response) void {
-            ctx.*.response_allocator.release(response);
+            ctx.response_allocator.release(response);
         }
 
         /// Releases the parsed request (if any). Its bytes stay in the read buffer.
         fn releaseRequest(state: *State) void {
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            const ctx = state.context;
 
-            if (state.*.request) |request| {
-                ctx.*.request_allocator.release(request);
-                state.*.request = null;
+            if (state.request) |request| {
+                ctx.request_allocator.release(request);
+                state.request = null;
             }
-            state.*.head_len = 0;
+            state.head_len = 0;
         }
 
         /// Drops the bytes of the request that was just processed, keeping anything after it
         /// (the start of a pipelined request).
         fn consumeRequestBytes(state: *State) void {
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
-            const items = state.*.read_buf.items;
+            const ctx = state.context;
+            const items = state.read_buf.items;
 
-            const remaining = items.len - state.*.request_len;
-            mem.copyForwards(u8, items[0..remaining], items[state.*.request_len..]);
-            state.*.read_buf.shrinkRetainingCapacity(remaining);
-            state.*.request_len = 0;
+            const remaining = items.len - state.request_len;
+            mem.copyForwards(u8, items[0..remaining], items[state.request_len..]);
+            state.read_buf.shrinkRetainingCapacity(remaining);
+            state.request_len = 0;
 
             // Don't let one large request pin its buffer for the rest of the connection.
-            if (remaining == 0 and state.*.read_buf.capacity > max_retained_buffer_size) {
-                state.*.read_buf.clearAndFree(ctx.*.allocator);
+            if (remaining == 0 and state.read_buf.capacity > max_retained_buffer_size) {
+                state.read_buf.clearAndFree(ctx.allocator);
             }
         }
 
         /// Releases the request and every buffered byte, e.g. when the connection
         /// is about to be closed.
         fn discardRequest(state: *State) void {
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            const ctx = state.context;
 
             releaseRequest(state);
-            state.*.read_buf.clearAndFree(ctx.*.allocator);
-            state.*.request_len = 0;
+            state.read_buf.clearAndFree(ctx.allocator);
+            state.request_len = 0;
         }
 
         /// Sends an error response; once it has been written, the connection is closed the way
         /// `after_write` says (`.close` or `.linger`).
         fn setResponseAndSend(state: *State, code: u16, after_write: AfterWrite) void {
             std.debug.assert(after_write != .read_next);
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            const ctx = state.context;
 
             // No more timeouts: the connection is closed as soon as the write completes.
             disarmDeadline(state);
-            state.*.after_write = after_write;
+            state.after_write = after_write;
 
             const response = createResponse(ctx) catch |err| {
                 logger.err("Error creating response: {}", .{err});
@@ -1012,7 +1019,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             };
             defer destroyResponse(ctx, response);
 
-            response.*.setResponseError(code);
+            response.setResponseError(code);
             sendResponse(state, response);
         }
 
@@ -1030,8 +1037,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// reading and discarding input until the client closes its side or linger_timeout_ms
         /// passes.
         fn lingeringClose(state: *State) void {
-            state.*.phase = .draining;
-            if (uv.uv_shutdown(&state.*.shutdown_req, state.*.stream, onShutdown) != 0) {
+            state.phase = .draining;
+            if (uv.uv_shutdown(&state.shutdown_req, state.stream, onShutdown) != 0) {
                 closeConnection(state);
                 return;
             }
@@ -1047,8 +1054,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
         fn listFor(ctx: *Context, kind: DeadlineKind) *std.DoublyLinkedList {
             return switch (kind) {
-                .timeout => &ctx.*.timeout_list,
-                .linger => &ctx.*.linger_list,
+                .timeout => &ctx.timeout_list,
+                .linger => &ctx.linger_list,
                 .none => unreachable,
             };
         }
@@ -1058,50 +1065,50 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// when the shared timer is idle or due later than this deadline.
         fn armDeadline(state: *State, kind: DeadlineKind) void {
             std.debug.assert(kind != .none);
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            const ctx = state.context;
 
             disarmDeadline(state);
 
-            const now = uv.uv_now(ctx.*.deadline_timer.loop);
+            const now = uv.uv_now(ctx.deadline_timer.loop);
             const duration = switch (kind) {
-                .timeout => ctx.*.timeout,
+                .timeout => ctx.timeout,
                 .linger => linger_timeout_ms,
                 .none => unreachable,
             };
-            state.*.deadline = now + duration;
-            state.*.deadline_kind = kind;
+            state.deadline = now + duration;
+            state.deadline_kind = kind;
             // Every entry of a list has the same duration and uv_now never goes back, so
             // appending keeps the list sorted by deadline.
-            listFor(ctx, kind).append(&state.*.deadline_node);
+            listFor(ctx, kind).append(&state.deadline_node);
 
-            if (ctx.*.deadline_timer_due == null or state.*.deadline < ctx.*.deadline_timer_due.?) {
-                scheduleDeadlineTimer(ctx, now, state.*.deadline);
+            if (ctx.deadline_timer_due == null or state.deadline < ctx.deadline_timer_due.?) {
+                scheduleDeadlineTimer(ctx, now, state.deadline);
             }
         }
 
         fn disarmDeadline(state: *State) void {
-            if (state.*.deadline_kind == .none) return;
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            if (state.deadline_kind == .none) return;
+            const ctx = state.context;
 
-            listFor(ctx, state.*.deadline_kind).remove(&state.*.deadline_node);
-            state.*.deadline_kind = .none;
-            state.*.deadline_node = .{};
+            listFor(ctx, state.deadline_kind).remove(&state.deadline_node);
+            state.deadline_kind = .none;
+            state.deadline_node = .{};
 
             // Don't let a timer with nothing to do keep the loop alive (e.g. during shutdown).
-            if (ctx.*.timeout_list.first == null and ctx.*.linger_list.first == null and ctx.*.deadline_timer_due != null) {
-                _ = uv.uv_timer_stop(&ctx.*.deadline_timer);
-                ctx.*.deadline_timer_due = null;
+            if (ctx.timeout_list.first == null and ctx.linger_list.first == null and ctx.deadline_timer_due != null) {
+                _ = uv.uv_timer_stop(&ctx.deadline_timer);
+                ctx.deadline_timer_due = null;
             }
         }
 
         fn scheduleDeadlineTimer(ctx: *Context, now: u64, due: u64) void {
-            ctx.*.deadline_timer_due = due;
-            _ = uv.uv_timer_start(&ctx.*.deadline_timer, onDeadlineTimer, due -| now, 0);
+            ctx.deadline_timer_due = due;
+            _ = uv.uv_timer_start(&ctx.deadline_timer, onDeadlineTimer, due -| now, 0);
         }
 
         fn onDeadlineTimer(timer: [*c]uv.uv_timer_t) callconv(.c) void {
             const ctx: *Context = @ptrCast(@alignCast(timer.*.data));
-            ctx.*.deadline_timer_due = null;
+            ctx.deadline_timer_due = null;
             const now = uv.uv_now(timer.*.loop);
 
             expireDeadlines(ctx, .timeout, now);
@@ -1113,14 +1120,14 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             for ([_]DeadlineKind{ .timeout, .linger }) |kind| {
                 if (listFor(ctx, kind).first) |node| {
                     const state: *State = @fieldParentPtr("deadline_node", node);
-                    if (next == null or state.*.deadline < next.?) next = state.*.deadline;
+                    if (next == null or state.deadline < next.?) next = state.deadline;
                 }
             }
             if (next) |due| {
-                if (ctx.*.deadline_timer_due != due) scheduleDeadlineTimer(ctx, now, due);
-            } else if (ctx.*.deadline_timer_due != null) {
-                _ = uv.uv_timer_stop(&ctx.*.deadline_timer);
-                ctx.*.deadline_timer_due = null;
+                if (ctx.deadline_timer_due != due) scheduleDeadlineTimer(ctx, now, due);
+            } else if (ctx.deadline_timer_due != null) {
+                _ = uv.uv_timer_stop(&ctx.deadline_timer);
+                ctx.deadline_timer_due = null;
             }
         }
 
@@ -1128,7 +1135,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             const list = listFor(ctx, kind);
             while (list.first) |node| {
                 const state: *State = @fieldParentPtr("deadline_node", node);
-                if (state.*.deadline > now) break;
+                if (state.deadline > now) break;
                 // Removed before the handler runs: it may close the connection.
                 disarmDeadline(state);
                 switch (kind) {
@@ -1143,20 +1150,20 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         // being processed. It is disarmed while a response is being written, so it never races
         // with a pending write.
         fn onTimeout(state: *State) void {
-            if (state.*.phase == .processing) {
+            if (state.phase == .processing) {
                 // The handler is taking too long. Answer 408 now, close the connection once it
                 // is written, and cancel the handler: its next cancelation point (or the one it
                 // is waiting in) returns error.Canceled. The task still owns the request, so it
                 // is left alone: sending moves the phase to `.writing`, so afterProcess drops
                 // the handler's response and only releases the request.
                 logger.debug("Request handler exceeded the timeout", .{});
-                const ctx: *Context = @ptrCast(@alignCast(state.*.context));
-                ctx.*.lio.cancelTask(state.*.task.?);
+                const ctx = state.context;
+                ctx.lio.cancelTask(state.task.?);
                 setResponseAndSend(state, 408, .close);
                 return;
             }
 
-            std.debug.assert(state.*.phase == .reading);
+            std.debug.assert(state.phase == .reading);
             logger.debug("Connection closing due to inactivity", .{});
             stopReading(state);
             discardRequest(state);
@@ -1166,50 +1173,50 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// Starts closing the connection's stream. The state is freed once its close callback
         /// has run and no handler task or write is pending.
         fn closeConnection(state: *State) void {
-            if (state.*.phase == .closing) return;
-            state.*.phase = .closing;
+            if (state.phase == .closing) return;
+            state.phase = .closing;
 
             // Nobody is left to receive the response: cancel the handler, if one is running.
-            if (state.*.task) |task| {
-                const ctx: *Context = @ptrCast(@alignCast(state.*.context));
-                ctx.*.lio.cancelTask(task);
+            if (state.task) |task| {
+                const ctx = state.context;
+                ctx.lio.cancelTask(task);
             }
 
             disarmDeadline(state);
-            uv.uv_close(@ptrCast(@alignCast(state.*.stream)), onHandleClosed);
+            uv.uv_close(@ptrCast(@alignCast(state.stream)), onHandleClosed);
         }
 
         fn onHandleClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
             const state: *State = @ptrCast(@alignCast(handle.*.data));
-            state.*.stream_open = false;
+            state.stream_open = false;
             tryFreeState(state);
         }
 
         fn tryFreeState(state: *State) void {
-            if (state.*.stream_open or state.*.task != null or state.*.write_in_flight) {
+            if (state.stream_open or state.task != null or state.write_in_flight) {
                 return;
             }
 
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
-            const allocator = ctx.*.allocator;
+            const ctx = state.context;
+            const allocator = ctx.allocator;
 
             discardRequest(state);
-            state.*.write_buf.deinit(allocator);
+            state.write_buf.deinit(allocator);
 
             logger.debug("Connection closed", .{});
-            ctx.*.client_allocator.destroy(@ptrCast(@alignCast(state.*.stream)));
-            ctx.*.state_allocator.destroy(state);
-            ctx.*.connections -= 1;
+            ctx.client_allocator.destroy(@ptrCast(@alignCast(state.stream)));
+            ctx.state_allocator.destroy(state);
+            ctx.connections -= 1;
         }
 
         fn allocBuffer(handle: [*c]uv.uv_handle_t, _: usize, buf: [*c]uv.uv_buf_t) callconv(.c) void {
             const state: *State = @ptrCast(@alignCast(handle.*.data));
-            const ctx: *Context = @ptrCast(@alignCast(state.*.context));
+            const ctx = state.context;
 
             // libuv reads straight into the spare capacity of the connection's read buffer,
             // so the bytes need no copy and the buffer is reused across keep-alive requests.
-            const old_items = state.*.read_buf.items;
-            state.*.read_buf.ensureUnusedCapacity(ctx.*.allocator, read_chunk_size) catch |err| {
+            const old_items = state.read_buf.items;
+            state.read_buf.ensureUnusedCapacity(ctx.allocator, read_chunk_size) catch |err| {
                 logger.err("Error growing the read buffer: {}", .{err});
                 buf.* = uv.uv_buf_init(null, 0);
                 return;
@@ -1217,49 +1224,49 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
             // Growing may have moved the buffer. If the request head was already parsed (its
             // body is still arriving), its slices point into the old buffer: rebase them.
-            if (state.*.request) |request| {
-                if (state.*.read_buf.items.ptr != old_items.ptr) {
-                    transferBufferSlices(request, old_items, state.*.read_buf.items);
+            if (state.request) |request| {
+                if (state.read_buf.items.ptr != old_items.ptr) {
+                    transferBufferSlices(request, old_items, state.read_buf.items);
                 }
             }
 
-            const spare = state.*.read_buf.unusedCapacitySlice();
+            const spare = state.read_buf.unusedCapacitySlice();
             const len: c_uint = @intCast(@min(spare.len, std.math.maxInt(c_uint)));
             buf.* = uv.uv_buf_init(spare.ptr, len);
         }
 
         fn initPools(allocator: mem.Allocator, ctx: *Context, pool_size: u16) !*const fn (allocator: mem.Allocator, ctx: *Context) void {
-            ctx.*.request_allocator = try allocator.create(RequestPool);
-            ctx.*.request_allocator.* = try RequestPool.initPreheated(allocator, pool_size);
+            ctx.request_allocator = try allocator.create(RequestPool);
+            ctx.request_allocator.* = try RequestPool.initPreheated(allocator, pool_size);
 
-            ctx.*.response_allocator = try allocator.create(ResponsePool);
-            ctx.*.response_allocator.* = try ResponsePool.initPreheated(allocator, pool_size);
+            ctx.response_allocator = try allocator.create(ResponsePool);
+            ctx.response_allocator.* = try ResponsePool.initPreheated(allocator, pool_size);
 
-            ctx.*.client_allocator = try allocator.create(ClientPool);
-            ctx.*.client_allocator.* = try ClientPool.initCapacity(allocator, pool_size);
+            ctx.client_allocator = try allocator.create(ClientPool);
+            ctx.client_allocator.* = try ClientPool.initCapacity(allocator, pool_size);
 
-            ctx.*.write_req_allocator = try allocator.create(WriteReqPool);
-            ctx.*.write_req_allocator.* = try WriteReqPool.initCapacity(allocator, pool_size);
+            ctx.write_req_allocator = try allocator.create(WriteReqPool);
+            ctx.write_req_allocator.* = try WriteReqPool.initCapacity(allocator, pool_size);
 
-            ctx.*.state_allocator = try allocator.create(StatePool);
-            ctx.*.state_allocator.* = try StatePool.initCapacity(allocator, pool_size);
+            ctx.state_allocator = try allocator.create(StatePool);
+            ctx.state_allocator.* = try StatePool.initCapacity(allocator, pool_size);
 
             return struct {
                 fn clean(allocator_inner: mem.Allocator, ctx_inner: *Context) void {
-                    ctx_inner.*.request_allocator.deinit();
-                    allocator_inner.destroy(ctx_inner.*.request_allocator);
+                    ctx_inner.request_allocator.deinit();
+                    allocator_inner.destroy(ctx_inner.request_allocator);
 
-                    ctx_inner.*.response_allocator.deinit();
-                    allocator_inner.destroy(ctx_inner.*.response_allocator);
+                    ctx_inner.response_allocator.deinit();
+                    allocator_inner.destroy(ctx_inner.response_allocator);
 
-                    ctx_inner.*.client_allocator.deinit(allocator_inner);
-                    allocator_inner.destroy(ctx_inner.*.client_allocator);
+                    ctx_inner.client_allocator.deinit(allocator_inner);
+                    allocator_inner.destroy(ctx_inner.client_allocator);
 
-                    ctx_inner.*.write_req_allocator.deinit(allocator_inner);
-                    allocator_inner.destroy(ctx_inner.*.write_req_allocator);
+                    ctx_inner.write_req_allocator.deinit(allocator_inner);
+                    allocator_inner.destroy(ctx_inner.write_req_allocator);
 
-                    ctx_inner.*.state_allocator.deinit(allocator_inner);
-                    allocator_inner.destroy(ctx_inner.*.state_allocator);
+                    ctx_inner.state_allocator.deinit(allocator_inner);
+                    allocator_inner.destroy(ctx_inner.state_allocator);
                 }
             }.clean;
         }
@@ -1278,33 +1285,50 @@ fn waitUntilListening(server: anytype) !u16 {
     return error.ServerDidNotStart;
 }
 
+/// A server running on its own thread, from `startServer` until `stop`.
+fn RunningServer(comptime S: type) type {
+    return struct {
+        server: *S,
+        thread: ?std.Thread,
+        port: u16,
+
+        fn stop(self: *@This()) void {
+            const thread = self.thread orelse return;
+            self.server.stop();
+            thread.join();
+            self.thread = null;
+        }
+    };
+}
+
+fn startServer(server: anytype) !RunningServer(@TypeOf(server.*)) {
+    const thread = try std.Thread.spawn(.{}, @TypeOf(server.*).start, .{server});
+    errdefer {
+        server.stop();
+        thread.join();
+    }
+    return .{ .server = server, .thread = thread, .port = try waitUntilListening(server) };
+}
+
+fn localUri(port: u16, path: []const u8) std.Uri {
+    return .{ .scheme = "http", .host = .{ .raw = "127.0.0.1" }, .port = port, .path = .{ .raw = path } };
+}
+
 test "start returns an error when the port is already in use" {
     const TestServer = Server(void, void);
     const Request = GenericRequest(void);
 
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const onResponse = struct {
         fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
     }.onResponse;
 
-    const run = struct {
-        fn run(server_ptr: *TestServer) !void {
-            try server_ptr.start();
-        }
-    }.run;
-
     var first = try TestServer.init(allocator, .{ .port = 0, .num_workers = 0, .reuse_port = false }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer first.deinit();
-    const thread = try std.Thread.spawn(.{}, run, .{&first});
-    defer {
-        first.stop();
-        thread.join();
-    }
-
-    const port = try waitUntilListening(&first);
+    var running = try startServer(&first);
+    defer running.stop();
+    const port = running.port;
 
     var second = try TestServer.init(allocator, .{ .num_workers = 0, .reuse_port = false }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer second.deinit();
@@ -1320,15 +1344,13 @@ test "stop called before start makes start return" {
     const TestServer = Server(void, void);
     const Request = GenericRequest(void);
 
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const onResponse = struct {
         fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
     }.onResponse;
 
-    var server = try TestServer.init(allocator, .{ .num_workers = 0, .port = 2602 }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    var server = try TestServer.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
     server.stop();
     // Would block forever if the early stop request were lost.
@@ -1339,51 +1361,37 @@ test "testing server" {
     const TestServer = Server(void, void);
     const Request = GenericRequest(void);
 
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const onResponse = struct {
         fn onResponse(_: std.Io, request: *Request, response: *Response) !void {
             if (mem.eql(u8, request.path, "/")) {
-                response.*.body = "Home Page";
-                try response.*.addHeader("Content-Type", "text/plain");
+                response.body = "Home Page";
+                try response.addHeader("Content-Type", "text/plain");
             } else if (mem.eql(u8, request.path, "/error")) {
                 return HttpError.InternalServerError;
             } else if (mem.eql(u8, request.path, "/bad-request")) {
                 return HttpError.BadRequest;
             } else if (mem.eql(u8, request.path, "/timeout")) {
-                response.*.setResponseError(408);
+                response.setResponseError(408);
             } else if (mem.eql(u8, request.path, "/custom-status")) {
-                response.*.status_code = 201;
-                response.*.body = "Created";
+                response.status_code = 201;
+                response.body = "Created";
             } else if (mem.eql(u8, request.path, "/chunked")) {
-                response.*.body = request.body orelse "";
-                try response.*.addHeader("Content-Type", "text/plain");
+                response.body = request.body orelse "";
+                try response.addHeader("Content-Type", "text/plain");
             } else {
-                response.*.status_code = 404;
-                response.*.body = "Not Found";
+                response.status_code = 404;
+                response.body = "Not Found";
             }
         }
     }.onResponse;
 
-    const run = struct {
-        fn run(server_ptr: *TestServer) !void {
-            try server_ptr.start();
-        }
-    }.run;
-
-    var server = try TestServer.init(allocator, .{ .num_workers = 0 }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    var server = try TestServer.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, run, .{&server});
-
-    defer {
-        std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(1000) }, std.testing.io) catch {};
-        server.stop();
-        thread.join();
-    }
-
-    _ = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
     defer client.deinit();
@@ -1392,7 +1400,7 @@ test "testing server" {
     {
         var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
         defer allocating.deinit();
-        const uri = try std.Uri.parse("http://127.0.0.1:2500");
+        const uri = localUri(port, "");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri }, .response_writer = &allocating.writer });
 
         try testing.expectEqual(std.http.Status.ok, req.status);
@@ -1401,7 +1409,7 @@ test "testing server" {
 
     // GET request to error endpoint
     {
-        const uri = try std.Uri.parse("http://127.0.0.1:2500/error");
+        const uri = localUri(port, "/error");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
 
         try testing.expectEqual(std.http.Status.internal_server_error, req.status);
@@ -1409,7 +1417,7 @@ test "testing server" {
 
     // GET request to bad-request endpoint
     {
-        const uri = try std.Uri.parse("http://127.0.0.1:2500/bad-request");
+        const uri = localUri(port, "/bad-request");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
 
         try testing.expectEqual(std.http.Status.bad_request, req.status);
@@ -1417,7 +1425,7 @@ test "testing server" {
 
     // GET request to timeout endpoint
     {
-        const uri = try std.Uri.parse("http://127.0.0.1:2500/timeout");
+        const uri = localUri(port, "/timeout");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
 
         try testing.expectEqual(std.http.Status.request_timeout, req.status);
@@ -1428,7 +1436,7 @@ test "testing server" {
         var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
         defer allocating.deinit();
 
-        const uri = try std.Uri.parse("http://127.0.0.1:2500/custom-status");
+        const uri = localUri(port, "/custom-status");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri }, .response_writer = &allocating.writer });
 
         try testing.expectEqual(std.http.Status.created, req.status);
@@ -1440,7 +1448,7 @@ test "testing server" {
         var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
         defer allocating.deinit();
 
-        const uri = try std.Uri.parse("http://127.0.0.1:2500/not-found");
+        const uri = localUri(port, "/not-found");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri }, .response_writer = &allocating.writer });
 
         try testing.expectEqual(std.http.Status.not_found, req.status);
@@ -1454,8 +1462,8 @@ test "testing server" {
             buffer[i] = @intCast(i % 256);
         }
 
-        const uri = try std.Uri.parse("http://127.0.0.1:2500");
-        const req = try client.fetch(.{ .method = .POST, .location = .{ .uri = uri }, .extra_headers = &.{.{ .name = "content_length", .value = "131072" }}, .payload = &buffer });
+        const uri = localUri(port, "");
+        const req = try client.fetch(.{ .method = .POST, .location = .{ .uri = uri }, .payload = &buffer });
 
         try testing.expectEqual(std.http.Status.ok, req.status);
     }
@@ -1472,14 +1480,14 @@ test "testing server" {
         var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, payload.len);
         defer allocating.deinit();
 
-        const echo_uri = try std.Uri.parse("http://127.0.0.1:2500/chunked");
+        const echo_uri = localUri(port, "/chunked");
         const echo = try client.fetch(.{ .method = .POST, .location = .{ .uri = echo_uri }, .payload = payload, .response_writer = &allocating.writer });
         try testing.expectEqual(std.http.Status.ok, echo.status);
         try testing.expectEqualSlices(u8, payload, allocating.written());
 
         var small = try std.Io.Writer.Allocating.initCapacity(allocator, 64);
         defer small.deinit();
-        const root_uri = try std.Uri.parse("http://127.0.0.1:2500");
+        const root_uri = localUri(port, "");
         const root = try client.fetch(.{ .method = .GET, .location = .{ .uri = root_uri }, .response_writer = &small.writer });
         try testing.expectEqual(std.http.Status.ok, root.status);
         try testing.expectEqualStrings("Home Page", small.written());
@@ -1487,7 +1495,7 @@ test "testing server" {
 
     // POST explicit content-length = 0 and no body
     {
-        const uri = try std.Uri.parse("http://127.0.0.1:2500");
+        const uri = localUri(port, "");
         var req = try client.request(.POST, uri, .{});
         defer req.deinit();
 
@@ -1504,31 +1512,12 @@ test "testing server" {
         try testing.expectEqual(std.http.Status.ok, response.head.status);
     }
 
-    // POST content-length > 0 and stop sending data mid_request
-    // {
-    //     const uri = try std.Uri.parse("http://127.0.0.1:2500");
-    //     var req = try client.request(.POST, uri, .{});
-    //     defer req.deinit();
-    //
-    //     req.transfer_encoding = .{ .content_length = -20 };
-    //
-    //     var body = try req.sendBodyUnflushed(&.{});
-    //     try body.end();
-    //     try req.connection.?.flush();
-    //
-    //     const redirect_buffer: []u8 = try allocator.alloc(u8, 8 * 1024);
-    //     defer allocator.free(redirect_buffer);
-    //
-    //     var response = try req.receiveHead(redirect_buffer);
-    //     try testing.expectEqual(std.http.Status.ok, response.head.status);
-    // }
-
     // POST Transfer-Encoding: chunked
     {
         var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
         defer allocating.deinit();
 
-        const uri = try std.Uri.parse("http://127.0.0.1:2500/chunked");
+        const uri = localUri(port, "/chunked");
         var req = try client.request(.POST, uri, .{});
         defer req.deinit();
 
@@ -1557,9 +1546,7 @@ test "should handle mid-request timeout gracefully" {
     const TestServer = Server(void, void);
     const Request = GenericRequest(void);
 
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const onResponse = struct {
         fn onResponse(io: std.Io, _: *Request, _: *Response) !void {
@@ -1567,32 +1554,21 @@ test "should handle mid-request timeout gracefully" {
         }
     }.onResponse;
 
-    const run = struct {
-        fn run(server_ptr: *TestServer) !void {
-            try server_ptr.start();
-        }
-    }.run;
-
     var server = try TestServer.init(allocator, Config{
         .num_workers = 0,
+        .port = 0,
         .timeout = 100,
     }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, run, .{&server});
-
-    defer {
-        std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(1000) }, std.testing.io) catch {};
-        server.stop();
-        thread.join();
-    }
-
-    _ = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
     defer client.deinit();
 
     {
-        const uri = try std.Uri.parse("http://127.0.0.1:2500");
+        const uri = localUri(port, "");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
 
         try testing.expectEqual(std.http.Status.request_timeout, req.status);
@@ -1603,9 +1579,7 @@ test "should handle mid-request timeout gracefully, where afterProcess is called
     const TestServer = Server(void, void);
     const Request = GenericRequest(void);
 
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const onResponse = struct {
         fn onResponse(io: std.Io, _: *Request, _: *Response) !void {
@@ -1620,32 +1594,20 @@ test "should handle mid-request timeout gracefully, where afterProcess is called
         }
     }.onResponse;
 
-    const run = struct {
-        fn run(server_ptr: *TestServer) !void {
-            try server_ptr.start();
-        }
-    }.run;
-
     var server = try TestServer.init(allocator, Config{
         .num_workers = 0,
         .timeout = 100,
     }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, run, .{&server});
-
-    defer {
-        std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(1000) }, std.testing.io) catch {};
-        server.stop();
-        thread.join();
-    }
-
-    _ = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
     defer client.deinit();
 
     {
-        const uri = try std.Uri.parse("http://127.0.0.1:2500");
+        const uri = localUri(port, "");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
 
         try testing.expectEqual(std.http.Status.request_timeout, req.status);
@@ -1656,19 +1618,11 @@ test "should enforce max_payload_size limit" {
     const TestServer = Server(void, void);
     const Request = GenericRequest(void);
 
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const onResponse = struct {
         fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
     }.onResponse;
-
-    const run = struct {
-        fn run(server_ptr: *TestServer) !void {
-            try server_ptr.start();
-        }
-    }.run;
 
     const max_payload_size: u64 = comptime std.math.pow(u64, 2, 17);
     var server = try TestServer.init(allocator, Config{
@@ -1676,15 +1630,9 @@ test "should enforce max_payload_size limit" {
         .max_payload_size = max_payload_size,
     }, .{ .handlers = &.{.any("", onResponse)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, run, .{&server});
-
-    defer {
-        std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(1000) }, std.testing.io) catch {};
-        server.stop();
-        thread.join();
-    }
-
-    _ = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
     defer client.deinit();
@@ -1695,10 +1643,8 @@ test "should enforce max_payload_size limit" {
             buffer[i] = @intCast(i % 256);
         }
 
-        const uri = try std.Uri.parse("http://127.0.0.1:2500");
-        var buf: [20]u8 = undefined;
-        const size = try std.fmt.bufPrint(&buf, "{d}", .{buffer.len});
-        const req = try client.fetch(.{ .method = .POST, .location = .{ .uri = uri }, .extra_headers = &.{.{ .name = "content_length", .value = size }}, .payload = &buffer });
+        const uri = localUri(port, "");
+        const req = try client.fetch(.{ .method = .POST, .location = .{ .uri = uri }, .payload = &buffer });
 
         try testing.expectEqual(std.http.Status.payload_too_large, req.status);
     }
@@ -1712,9 +1658,7 @@ test "should call middlewares in order" {
     const Request = GenericRequest(RequestContext);
     const Action = GenericAction(void, RequestContext);
 
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const onResponse = struct {
         fn onResponse(_: std.Io, request: *Request, _: *Response) !void {
@@ -1752,32 +1696,20 @@ test "should call middlewares in order" {
         }
     }.mid;
 
-    const run = struct {
-        fn run(server_ptr: *TestServer) !void {
-            try server_ptr.start();
-        }
-    }.run;
-
-    var server = try TestServer.init(allocator, Config{ .num_workers = 0 }, .{
+    var server = try TestServer.init(allocator, Config{ .num_workers = 0, .port = 0 }, .{
         .middlewares = &.{ mid1, mid2, mid3 },
         .handlers = &.{.any("", onResponse)},
     }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, run, .{&server});
-
-    defer {
-        std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(100) }, std.testing.io) catch {};
-        server.stop();
-        thread.join();
-    }
-
-    _ = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
     defer client.deinit();
 
     {
-        const uri = try std.Uri.parse("http://127.0.0.1:2500");
+        const uri = localUri(port, "");
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
 
         try testing.expectEqual(std.http.Status.ok, req.status);
@@ -1823,23 +1755,14 @@ fn echoPathAndBody(_: std.Io, request: *GenericRequest(void), response: *Respons
     response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}:{s}", .{ request.path, request.body orelse "" });
 }
 
-fn runServer(server: *Server(void, void)) !void {
-    try server.start();
-}
-
 test "pipelined requests sent in a single write are answered in order" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const stream = try raw_client.connect(port);
     defer stream.close(raw_client.io);
@@ -1865,18 +1788,13 @@ test "pipelined requests sent in a single write are answered in order" {
 }
 
 test "pipelined requests split across reads, including a large body, are answered in order" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const stream = try raw_client.connect(port);
     defer stream.close(raw_client.io);
@@ -1917,18 +1835,13 @@ test "pipelined requests split across reads, including a large body, are answere
 }
 
 test "bytes sent after an inactivity timeout are ignored and the server keeps serving" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     {
         const stream = try raw_client.connect(port);
@@ -1976,9 +1889,7 @@ fn msSince(start: std.Io.Clock.Timestamp) i64 {
 }
 
 test "slow handlers do not stall the server" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const handler = struct {
         fn handler(io: std.Io, request: *GenericRequest(void), response: *Response) !void {
@@ -1990,12 +1901,9 @@ test "slow handlers do not stall the server" {
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     // Far more slow requests than libuv's thread pool (4 threads) used to handle at once.
     var slow_streams: [16]std.Io.net.Stream = undefined;
@@ -2031,9 +1939,7 @@ test "slow handlers do not stall the server" {
 }
 
 test "handlers can run io.async tasks concurrently" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const handler = struct {
         fn slowValue(io: std.Io, value: u32) std.Io.Cancelable!u32 {
@@ -2053,12 +1959,9 @@ test "handlers can run io.async tasks concurrently" {
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const start = std.Io.Clock.Timestamp.now(raw_client.io, .awake);
     const stream = try raw_client.connect(port);
@@ -2076,9 +1979,7 @@ test "handlers can run io.async tasks concurrently" {
 var timed_out_handler_canceled = std.atomic.Value(bool).init(false);
 
 test "a handler that exceeds the timeout is canceled" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const handler = struct {
         fn handler(io: std.Io, _: *GenericRequest(void), _: *Response) !void {
@@ -2091,12 +1992,9 @@ test "a handler that exceeds the timeout is canceled" {
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const stream = try raw_client.connect(port);
     defer stream.close(raw_client.io);
@@ -2111,9 +2009,7 @@ test "a handler that exceeds the timeout is canceled" {
 }
 
 test "stop cancels the handlers still running" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const handler = struct {
         fn handler(io: std.Io, _: *GenericRequest(void), _: *Response) !void {
@@ -2123,8 +2019,9 @@ test "stop cancels the handlers still running" {
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const stream = try raw_client.connect(port);
     defer stream.close(raw_client.io);
@@ -2133,8 +2030,7 @@ test "stop cancels the handlers still running" {
 
     // Without cancelation, start() would only return once the 60 s handler had finished.
     const start = std.Io.Clock.Timestamp.now(raw_client.io, .awake);
-    server.stop();
-    thread.join();
+    running.stop();
     try testing.expect(msSince(start) < 2000);
 }
 
@@ -2169,9 +2065,7 @@ const slow_backend = struct {
 };
 
 test "handlers query a TCP backend concurrently through io" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     const request_count = 8;
     var backend = try (try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(raw_client.io, .{});
@@ -2197,12 +2091,9 @@ test "handlers query a TCP backend concurrently through io" {
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const start = std.Io.Clock.Timestamp.now(raw_client.io, .awake);
     var streams: [request_count]std.Io.net.Stream = undefined;
@@ -2269,18 +2160,13 @@ fn routedRequest(allocator: mem.Allocator, port: u16, comptime request_line: []c
 }
 
 test "routes are chosen by path and method" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, routed_router, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     {
         const received = try routedRequest(allocator, port, "GET /users");
@@ -2369,19 +2255,14 @@ fn guardedRequest(allocator: mem.Allocator, port: u16, comptime request_line: []
 }
 
 test "404 and 405 run the middlewares of the routers the path is under" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     guarded_requests.store(0, .monotonic);
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, guarded_router, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         // Outside "/api": only the root middleware runs.
@@ -2444,10 +2325,6 @@ const WorkerTestApp = struct {
             app.thread_count += 1;
         }
     }
-
-    fn runServer(server: *Server(WorkerTestApp, void)) !void {
-        try server.start();
-    }
 };
 
 test "reuse_port spreads connections across threads" {
@@ -2458,9 +2335,7 @@ test "reuse_port spreads connections across threads" {
 }
 
 test "stop called before start makes start return with several threads" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     inline for (.{ true, false }) |reuse_port| {
         var server = try Server(void, void).init(allocator, .{ .port = 0, .reuse_port = reuse_port, .num_workers = 0, .threads = 3 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
@@ -2483,21 +2358,15 @@ test "num_workers and threads select the mode" {
 }
 
 fn expectSpreadAcrossWorkers(comptime config: Config) !void {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var app: WorkerTestApp = .{};
     const TestServer = Server(WorkerTestApp, void);
     var server = try TestServer.init(allocator, config, .{ .handlers = &.{.any("", WorkerTestApp.handle)} }, &app);
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, WorkerTestApp.runServer, .{&server});
-    var stopped = false;
-    defer if (!stopped) {
-        server.stop();
-        thread.join();
-    };
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const connection_count = 64;
     for (0..connection_count) |_| {
@@ -2512,9 +2381,7 @@ fn expectSpreadAcrossWorkers(comptime config: Config) !void {
     try testing.expectEqual(@as(usize, connection_count), app.requests.load(.monotonic));
     try testing.expect(app.thread_count >= 2);
 
-    server.stop();
-    thread.join();
-    stopped = true;
+    running.stop();
     try testing.expectEqual(@as(?u16, null), server.listeningPort());
 }
 
@@ -2528,18 +2395,13 @@ fn headerPerPath(_: std.Io, request: *GenericRequest(void), response: *Response)
 }
 
 test "a reused request and response carry nothing over to the next request" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var server = try Server(void, void).init(allocator, .{ .port = 0, .num_workers = 0, .pool_size = 1 }, .{ .handlers = &.{.any("", headerPerPath)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const stream = try raw_client.connect(port);
     defer stream.close(raw_client.io);
@@ -2553,18 +2415,13 @@ test "a reused request and response carry nothing over to the next request" {
 }
 
 test "connections past max_connections are closed and the slot is reused once freed" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var server = try Server(void, void).init(allocator, .{ .port = 0, .num_workers = 0, .max_connections = 1 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const first = try raw_client.connect(port);
     {
@@ -2625,18 +2482,13 @@ const negotiated_router: GenericRouter(void, void) = .{
 };
 
 test "produces negotiates the response type from Accept" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, negotiated_router, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     {
         // No Accept: the first type.
@@ -2717,18 +2569,13 @@ fn bodyRequest(allocator: mem.Allocator, port: u16, comptime request_line: []con
 }
 
 test "consumes checks the Content-Type of request bodies" {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
+    const allocator = testing.allocator;
 
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, consumes_router, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, runServer, .{&server});
-    defer {
-        server.stop();
-        thread.join();
-    }
-    const port = try waitUntilListening(&server);
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
 
     const Case = struct {
         line: []const u8,
@@ -2771,4 +2618,102 @@ test "consumes checks the Content-Type of request bodies" {
         if (c.expect.len > 0) try testing.expect(mem.indexOf(u8, received, c.expect) != null);
         if (c.absent.len > 0) try testing.expect(mem.indexOf(u8, received, c.absent) == null);
     }
+}
+
+test "an oversized request head gets a 431, whether it is complete or not" {
+    const allocator = testing.allocator;
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const filler = try allocator.alloc(u8, max_head_size);
+    defer allocator.free(filler);
+    @memset(filler, 'a');
+
+    for ([_][]const u8{ "\r\n\r\n", "" }) |end| {
+        const stream = try raw_client.connect(running.port);
+        defer stream.close(raw_client.io);
+        const head = try std.fmt.allocPrint(allocator, "GET / HTTP/1.1\r\nHost: localhost\r\nX-Filler: {s}{s}", .{ filler, end });
+        defer allocator.free(head);
+        try raw_client.send(stream, head);
+
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        try testing.expectEqualStrings("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n", received);
+    }
+}
+
+test "a chunked body larger than max_payload_size gets a 413, whether it is complete or not" {
+    const allocator = testing.allocator;
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0, .max_payload_size = 16 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const head = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const chunks = "10\r\n0123456789abcdef\r\n5\r\nhello\r\n";
+    for ([_][]const u8{ head ++ chunks, head ++ chunks ++ "0\r\n\r\n" }) |request| {
+        const stream = try raw_client.connect(running.port);
+        defer stream.close(raw_client.io);
+        try raw_client.send(stream, request);
+
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 413 "));
+    }
+
+    // Within the limit it is served.
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    const expected = try raw_client.okResponse(allocator, "/:hello");
+    defer allocator.free(expected);
+    try testing.expectEqualStrings(expected, received);
+}
+
+test "a rejected request's body is drained, so the error response is not lost to a reset" {
+    const allocator = testing.allocator;
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0, .max_payload_size = 1024 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const body = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(body);
+    @memset(body, 'x');
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    // Rejected from the head alone; the whole body still follows. Closing the connection with
+    // it unread would make the OS reset it, and the client could lose the 413.
+    try raw_client.send(stream, std.fmt.comptimePrint("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{256 * 1024}));
+    try raw_client.send(stream, body);
+
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    try testing.expectEqualStrings("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n", received);
+}
+
+fn invalidHeader(_: std.Io, _: *GenericRequest(void), response: *Response) !void {
+    // Bypasses addHeader's validation.
+    try response.headers.put("X-Bad", "a\r\nInjected: 1");
+    response.body = "partial";
+}
+
+test "a response with an invalid header is replaced by a plain 500" {
+    const allocator = testing.allocator;
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", invalidHeader)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    try testing.expectEqualStrings("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", received);
 }

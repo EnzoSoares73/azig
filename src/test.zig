@@ -14,6 +14,7 @@ test {
     _ = @import("libuv_io.zig");
     _ = @import("router.zig");
     _ = @import("middlewares/cors.zig");
+    _ = @import("supervisor.zig");
 
     std.testing.refAllDecls(@This());
 }

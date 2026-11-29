@@ -1,5 +1,4 @@
 const std = @import("std");
-const print = std.debug.print;
 const mem = std.mem;
 const ascii = std.ascii;
 const Fields = @import("fields.zig").Fields;
@@ -56,20 +55,6 @@ pub fn GenericRequest(comptime RequestContext: type) type {
             self.* = undefined;
         }
 
-        pub fn printSelf(self: Self) void {
-            print("{s} {s} {s}\n", .{ self.method, self.path, self.version });
-
-            for (self.headers.items()) |field| {
-                print("{s}: {s}\n", .{ field.name, field.value });
-            }
-
-            if (self.body) |body| {
-                print("\n{s}\n", .{body});
-            }
-
-            print("\n\n", .{});
-        }
-
         /// The first value of a header. `name` must be canonical (`Content-Length`, not
         /// `content-length`): the parser stores names that way.
         pub fn getHeader(self: *const Self, name: []const u8) ?[]const u8 {
@@ -110,8 +95,8 @@ pub fn GenericRequest(comptime RequestContext: type) type {
         /// body (for a chunked body, including its framing), or null if `data` does not hold the
         /// whole body yet. Bytes after that belong to the next (pipelined) request.
         pub fn bodyLength(self: *Self, data: []const u8) !?usize {
-            const content_length_header = self.*.getHeader("Content-Length");
-            const transfer_encoding_header = self.*.getHeader("Transfer-Encoding");
+            const content_length_header = self.getHeader("Content-Length");
+            const transfer_encoding_header = self.getHeader("Transfer-Encoding");
 
             if (transfer_encoding_header) |transfer_encoding| {
                 // A request must not have both (RFC 9112 §6.3); accepting it enables request smuggling.
@@ -215,50 +200,57 @@ pub fn GenericRequest(comptime RequestContext: type) type {
         }
 
         pub fn parseRequest(self: *Self, request_raw: []u8, allowed_methods: []const []const u8) !void {
-            var i: usize = 0;
+            const headers_start = try self.parseRequestLine(request_raw, allowed_methods);
+            const body_start = try self.parseHeaders(request_raw, headers_start);
+            if (body_start < request_raw.len) {
+                self.body = request_raw[body_start..];
+            }
+        }
 
-            const method_end = std.mem.indexOfScalar(u8, request_raw[i..], ' ') orelse return HttpError.BadRequest;
-            self.method = request_raw[i .. i + method_end];
-            i += method_end + 1;
-
+        /// Returns the offset of the first header line.
+        fn parseRequestLine(self: *Self, request_raw: []const u8, allowed_methods: []const []const u8) !usize {
+            const method_end = mem.indexOfScalar(u8, request_raw, ' ') orelse return HttpError.BadRequest;
+            self.method = request_raw[0..method_end];
             if (!isValidMethod(self.method, allowed_methods)) {
                 return HttpError.MethodNotAllowed;
             }
 
-            const path_end = std.mem.indexOfScalar(u8, request_raw[i..], ' ') orelse return HttpError.BadRequest;
-            self.path = request_raw[i .. i + path_end];
+            const path_start = method_end + 1;
+            const path_end = mem.indexOfScalarPos(u8, request_raw, path_start, ' ') orelse return HttpError.BadRequest;
+            try self.parseTarget(request_raw[path_start..path_end]);
 
-            if (std.mem.indexOfScalar(u8, self.path, '?')) |query_start| {
-                const path_part = self.path[0..query_start];
-                const query_part = self.path[query_start + 1 ..];
-
-                self.path = path_part;
-
-                var query_iter = std.mem.splitScalar(u8, query_part, '&');
-                while (query_iter.next()) |param| {
-                    if (std.mem.indexOf(u8, param, "=")) |equals_pos| {
-                        const name = param[0..equals_pos];
-                        const value = param[equals_pos + 1 ..];
-                        try self.query_params.append(name, value);
-                    } else if (param.len > 0) {
-                        try self.query_params.append(param, "");
-                    }
-                }
-            }
-
-            i += path_end + 1;
-
-            const version_end = std.mem.indexOfScalar(u8, request_raw[i..], '\r') orelse return HttpError.BadRequest;
-            self.version = request_raw[i .. i + version_end];
+            const version_start = path_end + 1;
+            const version_end = mem.indexOfScalarPos(u8, request_raw, version_start, '\r') orelse return HttpError.BadRequest;
+            self.version = request_raw[version_start..version_end];
             for (supported_versions) |supported_version| {
-                if (mem.eql(u8, self.version, supported_version)) {
-                    break;
-                }
+                if (mem.eql(u8, self.version, supported_version)) break;
             } else {
                 return HttpError.HttpVersionNotSupported;
             }
-            i += version_end + 2;
+            return version_end + 2;
+        }
 
+        /// Splits the request target into the path and the query parameters.
+        fn parseTarget(self: *Self, target: []const u8) !void {
+            const query_start = mem.indexOfScalar(u8, target, '?') orelse {
+                self.path = target;
+                return;
+            };
+            self.path = target[0..query_start];
+
+            var query_iter = mem.splitScalar(u8, target[query_start + 1 ..], '&');
+            while (query_iter.next()) |param| {
+                if (mem.indexOfScalar(u8, param, '=')) |equals_pos| {
+                    try self.query_params.append(param[0..equals_pos], param[equals_pos + 1 ..]);
+                } else if (param.len > 0) {
+                    try self.query_params.append(param, "");
+                }
+            }
+        }
+
+        /// Parses the header lines from `start` up to the empty line; returns the offset after it.
+        fn parseHeaders(self: *Self, request_raw: []u8, start: usize) !usize {
+            var i = start;
             var has_host_header = false;
             while (i < request_raw.len) {
                 if (i + 1 < request_raw.len and request_raw[i] == '\r' and request_raw[i + 1] == '\n') {
@@ -266,11 +258,11 @@ pub fn GenericRequest(comptime RequestContext: type) type {
                     break;
                 }
 
-                const line_end = std.mem.indexOfScalarPos(u8, request_raw, i, '\r') orelse return HttpError.BadRequest;
+                const line_end = mem.indexOfScalarPos(u8, request_raw, i, '\r') orelse return HttpError.BadRequest;
                 if (line_end + 1 >= request_raw.len or request_raw[line_end + 1] != '\n') {
                     return HttpError.BadRequest;
                 }
-                const colon_pos = std.mem.indexOfScalar(u8, request_raw[i..line_end], ':') orelse return HttpError.BadRequest;
+                const colon_pos = mem.indexOfScalar(u8, request_raw[i..line_end], ':') orelse return HttpError.BadRequest;
 
                 // No trimming of the name: whitespace before the colon must be rejected
                 // (RFC 9112 §5.1), otherwise proxies and this server may disagree on the headers.
@@ -278,9 +270,9 @@ pub fn GenericRequest(comptime RequestContext: type) type {
                 if (!http_header.isValidName(key)) {
                     return HttpError.BadRequest;
                 }
-                const value = std.mem.trim(u8, request_raw[i + colon_pos + 1 .. line_end], " \t");
+                const value = mem.trim(u8, request_raw[i + colon_pos + 1 .. line_end], " \t");
 
-                capitalizeHeaderName(@constCast(key));
+                capitalizeHeaderName(key);
 
                 // These decide how the request is routed and framed, so a repeated value is
                 // ambiguous (and a request smuggling vector).
@@ -289,7 +281,7 @@ pub fn GenericRequest(comptime RequestContext: type) type {
                 }
                 try self.headers.append(key, value);
 
-                if (std.mem.eql(u8, key, "Host")) {
+                if (mem.eql(u8, key, "Host")) {
                     has_host_header = isValidHost(value);
                 }
 
@@ -299,10 +291,7 @@ pub fn GenericRequest(comptime RequestContext: type) type {
             if (!has_host_header) {
                 return HttpError.BadRequest;
             }
-
-            if (i < request_raw.len) {
-                self.*.body = request_raw[i..];
-            }
+            return i;
         }
 
         fn isSingletonHeader(name: []const u8) bool {
@@ -376,7 +365,7 @@ pub fn GenericRequest(comptime RequestContext: type) type {
         }
 
         pub fn isKeepAlive(self: *Self) bool {
-            const connection_header = self.*.getHeader("Connection");
+            const connection_header = self.getHeader("Connection");
 
             if (connection_header) |header| {
                 if (!std.ascii.eqlIgnoreCase(header, "keep-alive")) {

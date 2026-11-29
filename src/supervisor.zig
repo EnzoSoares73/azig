@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const uv = @import("uv");
-const sync = @import("pools/sync.zig");
 const sockets_file = @import("sockets.zig");
 const logger = std.log.scoped(.server);
 
@@ -116,8 +115,8 @@ pub fn Supervisor(comptime internals: anytype) type {
             }
 
             {
-                self.mutex.lockUncancelable(sync.io());
-                defer self.mutex.unlock(sync.io());
+                internals.lock(self);
+                defer internals.unlock(self);
                 self.supervisor = sup;
                 sup.stop_signal = &stop_signal;
                 self.bound_port = port;
@@ -125,11 +124,11 @@ pub fn Supervisor(comptime internals: anytype) type {
                 if (self.stop_requested) _ = uv.uv_async_send(&stop_signal);
             }
             defer {
-                self.mutex.lockUncancelable(sync.io());
+                internals.lock(self);
                 self.supervisor = null;
                 sup.stop_signal = null;
                 sup.ready = false;
-                self.mutex.unlock(sync.io());
+                internals.unlock(self);
             }
 
             if (!internals.isStopping(self)) for (sup.slots) |*slot| spawn(slot);
@@ -223,7 +222,7 @@ pub fn Supervisor(comptime internals: anytype) type {
             }
             slot.next_delay = backoff(slot, !clean);
             uv.uv_close(@ptrCast(process), onSlotHandleClosed);
-            for (slot.channels) |*channel| closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
+            for (slot.channels) |*channel| internals.closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
         }
 
         fn onSlotHandleClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
@@ -241,11 +240,7 @@ pub fn Supervisor(comptime internals: anytype) type {
         /// A crash right after starting backs off; a clean exit (the worker got the terminal's
         /// Ctrl+C before the supervisor) waits long enough for the shutdown to begin.
         fn backoff(slot: *Slot, crashed: bool) u64 {
-            if (!crashed) return clean_exit_delay_ms;
-            if (uv.uv_now(&slot.sup.loop) -| slot.spawned_at >= min_lifetime_ms) slot.failures = 0;
-            const delay: u64 = if (slot.failures == 0) 0 else @min(@as(u64, 100) << @min(slot.failures - 1, 7), max_backoff_ms);
-            slot.failures +|= 1;
-            return delay;
+            return nextDelay(&slot.failures, crashed, uv.uv_now(&slot.sup.loop) -| slot.spawned_at);
         }
 
         fn onRespawnTimer(timer: [*c]uv.uv_timer_t) callconv(.c) void {
@@ -257,29 +252,35 @@ pub fn Supervisor(comptime internals: anytype) type {
             const sup: *Self = @ptrCast(@alignCast(handle.*.data));
             const self = sup.server;
             {
-                self.mutex.lockUncancelable(sync.io());
-                defer self.mutex.unlock(sync.io());
+                internals.lock(self);
+                defer internals.unlock(self);
                 sup.stop_signal = null;
                 sup.ready = false;
             }
             sup.stopping = true;
             uv.uv_close(@ptrCast(handle), null);
-            closeIfOpen(@ptrCast(&sup.interrupt_signal), null);
-            if (builtin.os.tag != .windows) closeIfOpen(@ptrCast(&sup.terminate_signal), null);
+            internals.closeIfOpen(@ptrCast(&sup.interrupt_signal), null);
+            if (builtin.os.tag != .windows) internals.closeIfOpen(@ptrCast(&sup.terminate_signal), null);
             for (sup.slots) |*slot| {
                 _ = uv.uv_timer_stop(&slot.timer);
                 // The workers read EOF and shut down; the exit closes the process handle.
                 if (slot.running) {
-                    for (slot.channels) |*channel| closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
+                    for (slot.channels) |*channel| internals.closeIfOpen(@ptrCast(channel), onSlotHandleClosed);
                 }
             }
             logger.info("Server stopping", .{});
         }
-
-        fn closeIfOpen(handle: [*c]uv.uv_handle_t, callback: uv.uv_close_cb) void {
-            if (uv.uv_is_closing(handle) == 0) uv.uv_close(handle, callback);
-        }
     };
+}
+
+/// The delay before restarting a worker process that ran for `lifetime_ms`. `failures` counts
+/// the crashes in a row, each soon after the previous restart.
+fn nextDelay(failures: *u6, crashed: bool, lifetime_ms: u64) u64 {
+    if (!crashed) return clean_exit_delay_ms;
+    if (lifetime_ms >= min_lifetime_ms) failures.* = 0;
+    const delay: u64 = if (failures.* == 0) 0 else @min(@as(u64, 100) << @min(failures.* - 1, 7), max_backoff_ms);
+    failures.* +|= 1;
+    return delay;
 }
 
 /// The arguments this process was started with, as a null-terminated list for uv_spawn.
@@ -346,4 +347,82 @@ fn readFile(arena: std.mem.Allocator, loop: *uv.uv_loop_t, path: [*:0]const u8) 
         if (n == 0) return out.items;
         out.items.len += @intCast(n);
     }
+}
+
+const testing = std.testing;
+
+test "crashes right after a restart back off exponentially, up to the maximum" {
+    var failures: u6 = 0;
+    const expected = [_]u64{ 0, 100, 200, 400, 800, 1600, 3200, 6400, max_backoff_ms, max_backoff_ms };
+    for (expected) |delay| try testing.expectEqual(delay, nextDelay(&failures, true, 10));
+}
+
+test "a worker that ran long enough restarts at once, and a clean exit waits" {
+    var failures: u6 = 0;
+    _ = nextDelay(&failures, true, 10);
+    _ = nextDelay(&failures, true, 10);
+    try testing.expectEqual(@as(u64, 0), nextDelay(&failures, true, min_lifetime_ms));
+    try testing.expectEqual(@as(u64, 100), nextDelay(&failures, true, 10));
+
+    const before = failures;
+    try testing.expectEqual(clean_exit_delay_ms, nextDelay(&failures, false, 10));
+    try testing.expectEqual(before, failures);
+}
+
+test "failures saturate instead of overflowing" {
+    var failures: u6 = std.math.maxInt(u6);
+    try testing.expectEqual(max_backoff_ms, nextDelay(&failures, true, 10));
+    try testing.expectEqual(@as(u6, std.math.maxInt(u6)), failures);
+}
+
+test "splitNul splits NUL-separated arguments and ignores trailing NULs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const args = try splitNul(arena, try arena.dupe(u8, "./azig\x00--flag\x00\x00value\x00\x00"));
+    try testing.expectEqual(@as(usize, 4), args.len);
+    const expected = [_][]const u8{ "./azig", "--flag", "", "value" };
+    for (expected, args) |e, arg| try testing.expectEqualStrings(e, std.mem.span(arg.?));
+    try testing.expectEqual(@as(?[*:0]u8, null), args.ptr[args.len]);
+
+    const single = try splitNul(arena, try arena.dupe(u8, "azig"));
+    try testing.expectEqual(@as(usize, 1), single.len);
+    try testing.expectEqualStrings("azig", std.mem.span(single[0].?));
+}
+
+test "processArgs reads back this process's arguments" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var loop: uv.uv_loop_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), uv.uv_loop_init(&loop));
+    defer _ = uv.uv_loop_close(&loop);
+
+    const args = try processArgs(arena_state.allocator(), &loop);
+    try testing.expect(args.len >= 1);
+    // On Windows the whole command line is one argument; it starts with the executable.
+    try testing.expect(std.mem.indexOf(u8, std.mem.span(args[0].?), "test") != null);
+}
+
+test "readFile reads a whole file through libuv" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var loop: uv.uv_loop_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), uv.uv_loop_init(&loop));
+    defer _ = uv.uv_loop_close(&loop);
+
+    // Bigger than one 4096-byte read.
+    const contents = try readFile(arena_state.allocator(), &loop, "/proc/self/maps");
+    try testing.expect(contents.len > 4096);
+    try testing.expectError(error.WorkerSpawnFailed, readFile(arena_state.allocator(), &loop, "/nonexistent/azig"));
+}
+
+test "isWorkerProcess reads and clears the worker flag" {
+    try testing.expect(!isWorkerProcess());
+    try testing.expectEqual(@as(c_int, 0), uv.uv_os_setenv(env_name, "1"));
+    try testing.expect(isWorkerProcess());
+    // Cleared, so processes this one starts are not workers by accident.
+    try testing.expect(!isWorkerProcess());
 }

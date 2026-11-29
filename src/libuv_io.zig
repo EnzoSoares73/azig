@@ -90,7 +90,7 @@ pub const Libuv = struct {
     /// The fiber that is running, or null while the loop's own context runs.
     current: ?*Fiber = null,
 
-    ready: FiberQueue = .{},
+    ready: std.DoublyLinkedList = .{},
     draining: bool = false,
     /// Active while fibers are ready to run, so the loop does not block in its poll phase.
     idle: uv.uv_idle_t = undefined,
@@ -103,7 +103,7 @@ pub const Libuv = struct {
     /// Tasks that have been started and have not finished yet.
     live: usize = 0,
 
-    idle_fibers: ?*Fiber = null,
+    idle_fibers: std.DoublyLinkedList = .{},
     idle_count: usize = 0,
     futex_buckets: [futex_bucket_count]WaitList = @splat(.{}),
     /// TCP sockets managed by libuv, by OS handle.
@@ -165,10 +165,7 @@ pub const Libuv = struct {
         }
         lio.sockets.deinit(lio.allocator);
 
-        while (lio.idle_fibers) |fiber| {
-            lio.idle_fibers = fiber.next;
-            fiber.destroy();
-        }
+        while (Fiber.fromQueueNode(lio.idle_fibers.popFirst())) |fiber| fiber.destroy();
         lio.idle_count = 0;
 
         lio.fallback.deinit();
@@ -233,10 +230,8 @@ pub const Libuv = struct {
     }
 
     fn acquireFiber(lio: *Libuv) error{OutOfMemory}!*Fiber {
-        if (lio.idle_fibers) |fiber| {
-            lio.idle_fibers = fiber.next;
+        if (Fiber.fromQueueNode(lio.idle_fibers.popFirst())) |fiber| {
             lio.idle_count -= 1;
-            fiber.next = null;
             return fiber;
         }
         return Fiber.create(lio);
@@ -249,8 +244,7 @@ pub const Libuv = struct {
         fiber.detached_finish = null;
         fiber.detached_arg = null;
         if (lio.idle_count < lio.options.max_idle_tasks) {
-            fiber.next = lio.idle_fibers;
-            lio.idle_fibers = fiber;
+            lio.idle_fibers.prepend(&fiber.queue_node);
             lio.idle_count += 1;
         } else {
             fiber.destroy();
@@ -269,7 +263,7 @@ pub const Libuv = struct {
 
     fn schedule(lio: *Libuv, fiber: *Fiber) void {
         fiber.state = .ready;
-        lio.ready.push(fiber);
+        lio.ready.append(&fiber.queue_node);
         if (!lio.idle_active) {
             _ = uv.uv_idle_start(&lio.idle, onIdle);
             lio.idle_active = true;
@@ -287,7 +281,7 @@ pub const Libuv = struct {
         lio.draining = true;
         defer lio.draining = false;
 
-        while (lio.ready.pop()) |fiber| {
+        while (Fiber.fromQueueNode(lio.ready.popFirst())) |fiber| {
             lio.current = fiber;
             fiber.state = .running;
             lio.switchTo(fiber);
@@ -545,7 +539,7 @@ pub const Libuv = struct {
             s.read_op = null;
             lio.wake(op.fiber, .closed);
         }
-        while (s.accept_waiters.head) |fiber| lio.wake(fiber, .closed);
+        while (s.accept_waiters.oldest()) |fiber| lio.wake(fiber, .closed);
         uv.uv_close(@ptrCast(&s.tcp), TcpSocket.onClosed);
     }
 
@@ -880,10 +874,11 @@ pub const Libuv = struct {
             lio.assertLoopThread();
             const address = @intFromPtr(ptr);
             var woken: u32 = 0;
-            var node = lio.futexBucket(address).head;
-            while (node) |fiber| {
+            var node = lio.futexBucket(address).list.first;
+            while (node) |n| {
                 if (woken == max_waiters) break;
-                node = fiber.wait_next;
+                node = n.next;
+                const fiber: *Fiber = @fieldParentPtr("wait_node", n);
                 if (fiber.futex_address == address) {
                     lio.wake(fiber, .normal);
                     woken += 1;
@@ -1454,52 +1449,26 @@ fn uvError(comptime E: type, code: c_int) E {
     return error.Unexpected;
 }
 
-/// An intrusive list of waiting fibers, from which `wake` removes a fiber.
+/// Fibers waiting for something (a futex, a connection), oldest first. `wake` removes a fiber.
 const WaitList = struct {
-    head: ?*Fiber = null,
+    list: std.DoublyLinkedList = .{},
 
-    fn insert(list: *WaitList, fiber: *Fiber) void {
+    fn insert(w: *WaitList, fiber: *Fiber) void {
         assert(fiber.wait_list == null);
-        fiber.wait_list = list;
-        fiber.wait_prev = null;
-        fiber.wait_next = list.head;
-        if (list.head) |head| head.wait_prev = fiber;
-        list.head = fiber;
+        fiber.wait_list = w;
+        w.list.append(&fiber.wait_node);
     }
 
-    fn remove(list: *WaitList, fiber: *Fiber) void {
-        assert(fiber.wait_list == list);
-        if (fiber.wait_prev) |prev| prev.wait_next = fiber.wait_next else list.head = fiber.wait_next;
-        if (fiber.wait_next) |next| next.wait_prev = fiber.wait_prev;
-        fiber.wait_prev = null;
-        fiber.wait_next = null;
+    fn remove(w: *WaitList, fiber: *Fiber) void {
+        assert(fiber.wait_list == w);
+        w.list.remove(&fiber.wait_node);
+        fiber.wait_node = .{};
         fiber.wait_list = null;
     }
 
-    /// The fiber that has waited longest.
-    fn oldest(list: *WaitList) ?*Fiber {
-        var node = list.head orelse return null;
-        while (node.wait_next) |next| node = next;
-        return node;
-    }
-};
-
-const FiberQueue = struct {
-    head: ?*Fiber = null,
-    tail: ?*Fiber = null,
-
-    fn push(q: *FiberQueue, fiber: *Fiber) void {
-        fiber.next = null;
-        if (q.tail) |tail| tail.next = fiber else q.head = fiber;
-        q.tail = fiber;
-    }
-
-    fn pop(q: *FiberQueue) ?*Fiber {
-        const fiber = q.head orelse return null;
-        q.head = fiber.next;
-        if (q.head == null) q.tail = null;
-        fiber.next = null;
-        return fiber;
+    fn oldest(w: *const WaitList) ?*Fiber {
+        const node = w.list.first orelse return null;
+        return @as(*Fiber, @fieldParentPtr("wait_node", node));
     }
 };
 
@@ -1538,11 +1507,10 @@ const Fiber = struct {
     futex_address: usize = 0,
     /// The list the fiber is waiting in (a futex bucket, a socket's accept queue), if any.
     wait_list: ?*WaitList = null,
-    wait_prev: ?*Fiber = null,
-    wait_next: ?*Fiber = null,
+    wait_node: std.DoublyLinkedList.Node = .{},
 
     /// Ready queue or idle list.
-    next: ?*Fiber = null,
+    queue_node: std.DoublyLinkedList.Node = .{},
     /// Completion stack filled by worker threads.
     remote_next: ?*Fiber = null,
 
@@ -1557,6 +1525,11 @@ const Fiber = struct {
         context: Io.fiber.Context,
         stack: []align(std.heap.page_size_min) u8,
     };
+
+    fn fromQueueNode(node: ?*std.DoublyLinkedList.Node) ?*Fiber {
+        const n = node orelse return null;
+        return @as(*Fiber, @fieldParentPtr("queue_node", n));
+    }
 
     fn create(lio: *Libuv) error{OutOfMemory}!*Fiber {
         const fiber = try lio.allocator.create(Fiber);

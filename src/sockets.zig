@@ -21,7 +21,7 @@ pub fn listen(comptime internals: anytype, allocator: std.mem.Allocator, config:
     for (handles) |*tcp| {
         try internals.uvCheck(uv.uv_tcp_init(&loop, tcp), "initialize the server handle", error.ServerInitFailed);
         // Bound through libuv only: uv_listen would also watch it on this loop.
-        port = try internals.bindAndListen(allocator, config, tcp, port, reuse_port, null);
+        port = try internals.bind(allocator, config, tcp, port, reuse_port);
         try listenRaw(tcp, config.backlog_size);
     }
 

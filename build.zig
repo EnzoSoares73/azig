@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
@@ -12,8 +11,6 @@ pub fn build(b: *std.Build) !void {
     });
     const libuv = libuv_dep.artifact("uv");
 
-    // Generate the libuv bindings for the target being built: libuv's structs differ
-    // between Windows and Unix, so a single pre-translated file can't serve every platform.
     const uv_translate = b.addTranslateC(.{
         .root_source_file = libuv.getEmittedIncludeTree().path(b, "uv.h"),
         .target = target,

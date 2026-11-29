@@ -67,7 +67,7 @@ pub const ResolvedRouteConfig = struct {
 
     fn resolve(comptime o: RouteConfig, comptime route: []const u8) ResolvedRouteConfig {
         const status: std.http.Status = o.status orelse .ok;
-        const code = @intFromEnum(status);
+        const code = @backingInt(status);
         if (code < 200 or code >= 400)
             @compileError(std.fmt.comptimePrint("route {s}: default status {d} is not a 2xx or 3xx", .{ route, code }));
         const produces = o.produces orelse &.{};

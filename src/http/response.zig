@@ -1,9 +1,7 @@
 const std = @import("std");
-const print = std.debug.print;
 const mem = std.mem;
 const Fields = @import("fields.zig").Fields;
 const testing = std.testing;
-const statusCodeToMessage = @import("http_error.zig").statusCodeToMessage;
 const http_header = @import("header.zig");
 
 pub const Response = struct {
@@ -97,7 +95,7 @@ pub const Response = struct {
     fn calculateSerializedSize(self: *Self) !usize {
         var size: usize = 0;
 
-        const status_text = statusCodeToMessage(self.status_code) orelse "Unknown";
+        const status_text = reasonPhrase(self.status_code);
         size += "HTTP/1.1 ".len;
         size += std.fmt.count("{d}", .{self.status_code});
         size += " ".len;
@@ -139,7 +137,7 @@ pub const Response = struct {
     fn writeToStream(self: *Self, writer: *std.Io.Writer) !void {
         try writer.print("HTTP/1.1 {d} {s}\r\n", .{
             self.status_code,
-            statusCodeToMessage(self.status_code) orelse "Unknown",
+            reasonPhrase(self.status_code),
         });
 
         for (self.headers.items()) |field| {
@@ -160,6 +158,11 @@ pub const Response = struct {
         }
     }
 
+    fn reasonPhrase(code: u16) []const u8 {
+        const status: std.http.Status = @fromBackingInt(std.math.cast(u10, code) orelse return "Unknown");
+        return status.phrase() orelse "Unknown";
+    }
+
     /// Should be sent when there is a body and no explicit header.
     fn implicitContentType(self: *const Self) ?[]const u8 {
         const ct = self.content_type orelse return null;
@@ -171,8 +174,8 @@ pub const Response = struct {
     }
 
     pub fn setResponseError(self: *Self, code: u16) void {
-        self.*.body = null;
-        self.*.status_code = code;
+        self.body = null;
+        self.status_code = code;
     }
 };
 
@@ -274,6 +277,12 @@ test "Response status code strings" {
     const unknown_str = try response.toString(allocator);
     defer allocator.free(unknown_str);
     try testing.expect(mem.startsWith(u8, unknown_str, "HTTP/1.1 999 Unknown\r\n"));
+
+    // Past std.http.Status's range.
+    response.status_code = 2000;
+    const out_of_range_str = try response.toString(allocator);
+    defer allocator.free(out_of_range_str);
+    try testing.expect(mem.startsWith(u8, out_of_range_str, "HTTP/1.1 2000 Unknown\r\n"));
 
     response.deinit();
 }
