@@ -2269,7 +2269,14 @@ const WorkerTestApp = struct {
 
     fn handle(app: *WorkerTestApp, _: std.Io, _: *GenericRequest(void), _: *Response) !void {
         _ = app.requests.fetchAdd(1, .monotonic);
-        const id = std.Thread.getCurrentId();
+        app.record(std.Thread.getCurrentId());
+        // Keeps this worker's thread (not just the task) busy for a moment, so connections
+        // waiting meanwhile must be accepted by the other workers. Without it, nothing makes
+        // a shared socket spread the load: on Windows one thread can accept them all.
+        std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(10) }, sync.io()) catch {};
+    }
+
+    fn record(app: *WorkerTestApp, id: std.Thread.Id) void {
         // Handlers of different workers contend here, so the lock must block the thread (see
         // `Config.num_workers`), not the task.
         app.mutex.lockUncancelable(sync.io());
@@ -2325,11 +2332,17 @@ fn expectSpreadAcrossWorkers(comptime config: Config) !void {
     defer running.stop();
     const port = running.port;
 
+    // All requests are sent before any response is read, so they are in flight together.
     const connection_count = 64;
-    for (0..connection_count) |_| {
-        const stream = try raw_client.connect(port);
-        defer stream.close(raw_client.io);
-        try raw_client.send(stream, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    var streams: [connection_count]std.Io.net.Stream = undefined;
+    var opened: usize = 0;
+    defer for (streams[0..opened]) |stream| stream.close(raw_client.io);
+    for (&streams) |*stream| {
+        stream.* = try raw_client.connect(port);
+        opened += 1;
+        try raw_client.send(stream.*, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    }
+    for (streams) |stream| {
         const received = try raw_client.receiveAll(stream, allocator);
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK"));

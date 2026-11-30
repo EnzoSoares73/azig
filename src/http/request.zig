@@ -512,11 +512,11 @@ test "invalid request format" {
 
     var request = GenericRequest(void).init(allocator);
 
-    try testing.expectError(HttpError.BadRequest, request.parseRequest(@constCast("GET HTTP/1.1\r\n\r\n"), test_allowed_methods));
+    try testing.expectError(HttpError.BadRequest, request.parseRequest(try allocator.dupe(u8, "GET HTTP/1.1\r\n\r\n"), test_allowed_methods));
 
-    try testing.expectError(HttpError.HttpVersionNotSupported, request.parseRequest(@constCast("GET /path HTTP/1\r\n\r\n"), test_allowed_methods));
+    try testing.expectError(HttpError.HttpVersionNotSupported, request.parseRequest(try allocator.dupe(u8, "GET /path HTTP/1\r\n\r\n"), test_allowed_methods));
 
-    try testing.expectError(HttpError.BadRequest, request.parseRequest(@constCast("GET /path HTTP/1.1\r\ninvalidheader\r\n\r\n"), test_allowed_methods));
+    try testing.expectError(HttpError.BadRequest, request.parseRequest(try allocator.dupe(u8, "GET /path HTTP/1.1\r\ninvalidheader\r\n\r\n"), test_allowed_methods));
 
     request.deinit();
 }

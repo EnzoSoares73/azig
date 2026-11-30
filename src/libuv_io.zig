@@ -1716,7 +1716,9 @@ fn runOnLoop(comptime func: fn (Io) anyerror!void) !void {
     try testing.expectEqual(@as(c_int, 0), uv.uv_loop_init(&loop));
 
     var lio: Libuv = undefined;
-    try lio.init(gpa.allocator(), &loop, .{ .stack_size = 256 * 1024 });
+    // Larger than the default: test helpers such as `testing.tmpDir` run directly on the
+    // task, and on Windows their debug builds need more than 256 KiB of stack.
+    try lio.init(gpa.allocator(), &loop, .{ .stack_size = 4 * 1024 * 1024 });
 
     const Root = struct {
         lio: *Libuv,

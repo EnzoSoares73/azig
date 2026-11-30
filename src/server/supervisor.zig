@@ -393,9 +393,17 @@ test "readFile reads a whole file through libuv" {
     try testing.expectEqual(@as(c_int, 0), uv.uv_loop_init(&loop));
     defer _ = uv.uv_loop_close(&loop);
 
-    // Bigger than one 4096-byte read.
-    const contents = try readFile(arena_state.allocator(), &loop, "/proc/self/maps");
-    try testing.expect(contents.len > 4096);
+    // The test executable: far bigger than one 4096-byte read. (`/proc/self/maps` is not: the
+    // statically linked test binary can have under 4096 bytes of mappings.)
+    const path = "/proc/self/exe";
+    var stat_req: uv.uv_fs_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), uv.uv_fs_stat(&loop, &stat_req, path, null));
+    const size = stat_req.statbuf.st_size;
+    uv.uv_fs_req_cleanup(&stat_req);
+    try testing.expect(size > 4096);
+    const contents = try readFile(arena_state.allocator(), &loop, path);
+    try testing.expectEqual(size, contents.len);
+    try testing.expect(std.mem.startsWith(u8, contents, "\x7fELF"));
     try testing.expectError(error.WorkerSpawnFailed, readFile(arena_state.allocator(), &loop, "/nonexistent/azig"));
 }
 
