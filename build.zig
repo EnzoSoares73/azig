@@ -29,15 +29,13 @@ pub fn build(b: *std.Build) !void {
     }) });
     exe.root_module.linkLibrary(libuv);
 
-    {
-        const module = b.addModule("azig", .{
-            .root_source_file = b.path("src/azig.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{ .{ .name = "uv", .module = uv_module }, .{ .name = "schema_validator", .module = schema_validator } },
-        });
-        module.linkLibrary(libuv);
-    }
+    const azig_module = b.addModule("azig", .{
+        .root_source_file = b.path("src/azig.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "uv", .module = uv_module }, .{ .name = "schema_validator", .module = schema_validator } },
+    });
+    azig_module.linkLibrary(libuv);
 
     b.installArtifact(exe);
 
@@ -62,6 +60,27 @@ pub fn build(b: *std.Build) !void {
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
+    // End-to-end tests of worker processes: they run a small server built on the side.
+    const isolation_app = b.addExecutable(.{ .name = "process_isolation_app", .root_module = b.createModule(.{
+        .root_source_file = b.path("test/process_isolation_app.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "azig", .module = azig_module }, .{ .name = "uv", .module = uv_module } },
+    }) });
+    const isolation_options = b.addOptions();
+    isolation_options.addOptionPath("app_path", isolation_app.getEmittedBin());
+    const isolation_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/process_isolation.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "uv", .module = uv_module }, .{ .name = "options", .module = isolation_options.createModule() } },
+        }),
+    });
+    isolation_tests.root_module.linkLibrary(libuv);
+    const run_isolation_tests = b.addRunArtifact(isolation_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_isolation_tests.step);
 }
