@@ -7,6 +7,7 @@ const invoke = @import("handler.zig").invoke;
 const negotiation = @import("http/negotiation.zig");
 const HttpError = @import("http/http_error.zig").HttpError;
 const ResolvedRouteConfig = @import("router.zig").ResolvedRouteConfig;
+const libuv_io = @import("libuv_io.zig");
 
 pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) type {
     const Request = GenericRequest(RequestContext);
@@ -32,7 +33,11 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
                     if (self.config.consumes.len > 0) try self.checkContentType();
                     if (self.config.produces.len > 0) try self.negotiate();
                 }
-                try invoke(AppContext, self.callback, self.app_context, .{ self.io, self.request, self.response });
+                if (self.config.offload) {
+                    try libuv_io.offload(self.io, invokeCallback, .{ self, libuv_io.threadedIo(self.io) });
+                } else {
+                    try self.invokeCallback(self.io);
+                }
             } else {
                 const middleware = self.middleware_list[self.index];
                 const action: Self = .{
@@ -48,6 +53,10 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
                 };
                 try invoke(AppContext, middleware, self.app_context, .{ self.io, self.request, self.response, action });
             }
+        }
+
+        fn invokeCallback(self: Self, io: std.Io) anyerror!void {
+            return invoke(AppContext, self.callback, self.app_context, .{ io, self.request, self.response });
         }
 
         fn negotiate(self: Self) !void {

@@ -19,6 +19,7 @@ const util = @import("../util.zig");
 
 const sync = @import("../pools/sync.zig");
 const Libuv = @import("../libuv_io.zig").Libuv;
+const OffloadPool = @import("../pools/offload_pool.zig").OffloadPool;
 const Task = @import("../libuv_io.zig").Task;
 const GenericWorker = @import("worker.zig").Worker;
 const supervisor_file = @import("supervisor.zig");
@@ -91,6 +92,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         supervisor: ?*Supervisor = null,
         /// The port actually bound while the server is listening
         bound_port: u16 = 0,
+        /// Where offloaded handlers and `offload` calls run, while `start()` runs.
+        offload_pool: ?*OffloadPool = null,
 
         const Self = @This();
 
@@ -245,6 +248,13 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 self.stop_requested = false;
                 self.unlock();
             }
+
+            // Shared by this process's workers; its threads start when work first arrives. Its
+            // deinit (deferred) runs once every worker has finished.
+            var offload_pool: OffloadPool = .init(self.allocator, self.config.offload_threads orelse cpuCount());
+            defer offload_pool.deinit();
+            self.offload_pool = &offload_pool;
+            defer self.offload_pool = null;
 
             const result = switch (plan.mode) {
                 .processes => if (comptime supervisor_file.supported) supervisor.run() else unreachable,
@@ -622,7 +632,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             if (owner) |arg| {
                 const state: *State = @ptrCast(@alignCast(arg));
                 if (state.request) |request| {
-                    logger.warn("{s} {s} blocked the event loop for {d}ms without waiting through its Io; every other request of this worker waited", .{ request.method, request.path, ms });
+                    logger.warn("{s} {s} blocked the event loop for {d}ms without waiting through its Io (every other request of this worker waited); consider azig.yield, azig.offload or `.offload = true`", .{ request.method, request.path, ms });
                     return;
                 }
             }
@@ -1906,6 +1916,66 @@ test "slow handlers do not stall the server" {
         defer allocator.free(received);
         try testing.expectEqualStrings(expected, received);
     }
+}
+
+test "offloaded handlers block a pool thread, not the event loop" {
+    const allocator = testing.allocator;
+
+    const handlers = struct {
+        fn busy(io: std.Io, _: *GenericRequest(void), response: *Response) !void {
+            // Holds its thread without going through the Io, like a CPU-heavy computation.
+            const start = uv.uv_hrtime();
+            while (uv.uv_hrtime() - start < 500 * std.time.ns_per_ms) std.atomic.spinLoopHint();
+            // The Io it gets works on this thread.
+            try sleepMs(io, 1);
+            response.body = "busy";
+        }
+
+        fn fast(_: std.Io, _: *GenericRequest(void), response: *Response) !void {
+            response.body = "fast";
+        }
+
+        fn middleware(_: std.Io, _: *GenericRequest(void), response: *Response, action: GenericAction(void, void)) !void {
+            try response.addHeader("X-Middleware", "ran");
+            try action.next();
+        }
+    };
+
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, .{
+        .middlewares = &.{handlers.middleware},
+        .handlers = &.{
+            .{ .path = "/busy", .method = .GET, .callback = handlers.busy, .config = .{ .offload = true } },
+            .get("/fast", handlers.fast),
+        },
+    }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    const busy = try raw_client.connect(port);
+    defer busy.close(raw_client.io);
+    try raw_client.send(busy, "GET /busy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    raw_client.sleep(50);
+
+    // Answered while the busy handler still holds its thread.
+    {
+        const start = std.Io.Clock.Timestamp.now(raw_client.io, .awake);
+        const stream = try raw_client.connect(port);
+        defer stream.close(raw_client.io);
+        try raw_client.send(stream, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\nfast"));
+        try testing.expect(msSince(start) < 300);
+    }
+
+    const received = try raw_client.receiveAll(busy, allocator);
+    defer allocator.free(received);
+    try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 "));
+    // The middleware ran (on the loop) before the handler.
+    try testing.expect(mem.indexOf(u8, received, "X-Middleware: ran\r\n") != null);
+    try testing.expect(mem.endsWith(u8, received, "\r\n\r\nbusy"));
 }
 
 test "handlers can run io.async tasks concurrently" {

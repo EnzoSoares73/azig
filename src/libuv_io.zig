@@ -25,7 +25,7 @@
 //! - The `Io` must only be used from the tasks it runs (all of them run on the loop thread).
 //! - Code that blocks the thread without going through the `Io` (a C library calling `recv`,
 //!   `std.Thread.sleep`, a long CPU-bound loop) blocks the whole loop. `Options.on_stall`
-//!   reports the tasks that do.
+//!   reports the tasks that do; `offload` moves such code to a pool of threads.
 //! - Operations on a thread pool are not interrupted by cancelation once they have started
 //!   (one still queued on libuv's pool is removed from the queue): a cancel request then
 //!   takes effect at the task's next cancelation point. TCP reads, accepts and connects, DNS
@@ -47,6 +47,7 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const assert = std.debug.assert;
 const logger = std.log.scoped(.libuv_io);
+const OffloadPool = @import("pools/offload_pool.zig").OffloadPool;
 
 const is_windows = builtin.os.tag == .windows;
 
@@ -73,7 +74,100 @@ pub const Options = struct {
     /// Called on the loop's own context right after such a run, before the task's finish
     /// callback, with the owner of the task (see `spawnDetached`) and how long it ran.
     on_stall: ?*const fn (owner: ?*anyopaque, duration_ns: u64) void = null,
+    /// Where `offload` runs its functions. Without one they run on the calling task.
+    offload_pool: ?*OffloadPool = null,
 };
+
+/// Lets the loop handle pending I/O and run the other tasks before the calling task goes on;
+pub fn yield(io: Io) Io.Cancelable!void {
+    if (io.vtable != &Libuv.vtable) return io.checkCancel();
+    const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
+    const fiber = lio.current orelse return;
+    try fiber.checkCancel();
+
+    lio.yielded.insert(fiber);
+    if (!lio.idle_active) {
+        _ = uv.uv_idle_start(&lio.idle, Libuv.onIdle);
+        lio.idle_active = true;
+    }
+    if (!lio.check_active) {
+        _ = uv.uv_check_start(&lio.check, Libuv.onCheck);
+        lio.check_active = true;
+    }
+    if (lio.suspendCurrent(.yield, true) == .canceled) return error.Canceled;
+}
+
+/// An `Io` that works from any thread, for code `offload` runs: the instance's own
+/// `std.Io.Threaded` when `io` is this module's, `io` itself otherwise.
+pub fn threadedIo(io: Io) Io {
+    if (io.vtable != &Libuv.vtable) return io;
+    const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
+    return lio.fallback.io();
+}
+
+/// What `offload(io, func, args)` returns: `func`'s result, or `error.Canceled`.
+pub fn Offloaded(comptime Func: type) type {
+    const R = @typeInfo(Func).@"fn".return_type.?;
+    return switch (@typeInfo(R)) {
+        .error_union => |eu| (eu.error_set || Io.Cancelable)!eu.payload,
+        else => Io.Cancelable!R,
+    };
+}
+
+/// Runs `func(args)` on the offload pool's threads instead of the event loop, and suspends
+/// the calling task until it returns: the other tasks of the loop keep running meanwhile. For
+/// CPU-heavy work, and for code that blocks without going through the `Io`.
+///
+/// `func` runs on another thread, in parallel with the loop: it must not use `io` (which only
+/// works on the loop thread), and whatever it shares with other tasks must be thread-safe.
+///
+/// Cancelation takes `func` back if no thread has started it yet (and `error.Canceled` is
+/// returned); once started, it runs to completion, and the cancelation takes effect at the
+/// task's next cancelation point.
+///
+/// When `io` is not this module's `Io` (`func` is already off any loop), or no pool was
+/// configured, `func` simply runs on the calling thread.
+pub fn offload(io: Io, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) Offloaded(@TypeOf(func)) {
+    if (io.vtable != &Libuv.vtable) return @call(.auto, func, args);
+    const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
+    const pool = lio.options.offload_pool orelse return @call(.auto, func, args);
+    const fiber = lio.current orelse return @call(.auto, func, args);
+    try fiber.checkCancel();
+
+    const Job = struct {
+        job: OffloadPool.Job = .{ .run = run },
+        lio: *Libuv,
+        fiber: *Fiber,
+        args: std.meta.ArgsTuple(@TypeOf(func)),
+        result: @typeInfo(@TypeOf(func)).@"fn".return_type.? = undefined,
+
+        fn run(job: *OffloadPool.Job) void {
+            const self: *@This() = @fieldParentPtr("job", job);
+            const l = self.lio;
+            const f = self.fiber;
+            self.result = @call(.auto, func, self.args);
+            // `self` lives on the fiber's stack: it may be gone once the fiber resumes.
+            l.postRemote(f);
+            l.offloadDone();
+        }
+    };
+    var job: Job = .{ .lio = lio, .fiber = fiber, .args = args };
+    _ = @atomicRmw(usize, &lio.offloads_in_flight, .Add, 1, .monotonic);
+    pool.submit(&job.job) catch {
+        lio.offloadDone();
+        logger.warn("No offload thread could be started; running the function on the event loop", .{});
+        return @call(.auto, func, args);
+    };
+
+    fiber.offload_job = &job.job;
+    defer fiber.offload_job = null;
+    // Not cancelable as such: `requestCancel` wakes it only if it takes the job back.
+    if (lio.suspendCurrent(.offload_pool, false) == .canceled) {
+        lio.offloadDone();
+        return error.Canceled;
+    }
+    return job.result;
+}
 
 pub const InitError = error{ IoInitFailed, OutOfMemory };
 
@@ -109,6 +203,14 @@ pub const Libuv = struct {
     remote_head: ?*Fiber = null,
     /// Tasks that have been started and have not finished yet.
     live: usize = 0,
+    /// Functions handed to the offload pool whose thread has not finished waking the loop
+    /// yet. Atomic.
+    offloads_in_flight: usize = 0,
+    /// Tasks that called `yield`. They resume in the loop's check phase, after it has polled
+    /// for I/O; `idle` stays active meanwhile, so that poll does not block.
+    yielded: WaitList = .{},
+    check: uv.uv_check_t = undefined,
+    check_active: bool = false,
 
     idle_fibers: std.DoublyLinkedList = .{},
     idle_count: usize = 0,
@@ -135,6 +237,10 @@ pub const Libuv = struct {
         lio.idle.data = lio;
         errdefer uv.uv_close(@ptrCast(&lio.idle), null);
 
+        if (uv.uv_check_init(loop, &lio.check) != 0) return error.IoInitFailed;
+        lio.check.data = lio;
+        errdefer uv.uv_close(@ptrCast(&lio.check), null);
+
         if (uv.uv_async_init(loop, &lio.wake_signal, onWake) != 0) return error.IoInitFailed;
         lio.wake_signal.data = lio;
         uv.uv_unref(@ptrCast(&lio.wake_signal));
@@ -160,8 +266,11 @@ pub const Libuv = struct {
         // Waits until every worker is done with this instance (the last thing a worker does
         // is wake the loop through `wake_signal`, so it must stay open until then).
         lio.offload_group.await(lio.fallback.io()) catch {};
+        // Likewise for the offload pool's threads, which may still be in `postRemote`.
+        while (@atomicLoad(usize, &lio.offloads_in_flight, .acquire) != 0) std.Thread.yield() catch {};
 
         uv.uv_close(@ptrCast(&lio.idle), null);
+        uv.uv_close(@ptrCast(&lio.check), null);
         uv.uv_close(@ptrCast(&lio.wake_signal), null);
 
         // Sockets the application left open.
@@ -311,9 +420,18 @@ pub const Libuv = struct {
             if (fiber.state == .finished) lio.onFinished(fiber);
         }
 
-        if (lio.idle_active) {
-            _ = uv.uv_idle_stop(&lio.idle);
-            lio.idle_active = false;
+        // Yielded tasks keep the poll from blocking until the check phase resumes them.
+        if (lio.yielded.oldest() == null) {
+            if (lio.idle_active) {
+                _ = uv.uv_idle_stop(&lio.idle);
+                lio.idle_active = false;
+            }
+            // Nothing left to resume (a yielded task may have been canceled instead): an
+            // active check handle would keep the loop alive, blocked in its poll.
+            if (lio.check_active) {
+                _ = uv.uv_check_stop(&lio.check);
+                lio.check_active = false;
+            }
         }
     }
 
@@ -402,9 +520,20 @@ pub const Libuv = struct {
         }
         if (fiber.cancel != .none) return;
         fiber.cancel = .requested;
+        if (fiber.state == .waiting and fiber.wait == .offload_pool and fiber.protection == .unblocked) {
+            // Only a job no thread has started can be abandoned; a started one wakes the fiber
+            // once it is done, and the cancelation stays pending until then.
+            if (lio.options.offload_pool.?.remove(fiber.offload_job.?)) lio.wake(fiber, .canceled);
+            return;
+        }
         if (fiber.state == .waiting and fiber.wait_cancelable and fiber.protection == .unblocked) {
             lio.wake(fiber, .canceled);
         }
+    }
+
+    /// Called by an offload pool thread once it no longer touches the instance.
+    fn offloadDone(lio: *Libuv) void {
+        _ = @atomicRmw(usize, &lio.offloads_in_flight, .Sub, 1, .release);
     }
 
     /// Called from worker threads once an offloaded operation has completed.
@@ -415,6 +544,17 @@ pub const Libuv = struct {
             head = @cmpxchgWeak(?*Fiber, &lio.remote_head, head, fiber, .release, .monotonic) orelse break;
         }
         _ = uv.uv_async_send(&lio.wake_signal);
+    }
+
+    /// Runs after the loop has polled for I/O: resumes the tasks that yielded before it, in
+    /// order. Tasks that yield again while they run wait for the next iteration.
+    fn onCheck(handle: [*c]uv.uv_check_t) callconv(.c) void {
+        const lio: *Libuv = @ptrCast(@alignCast(handle.*.data));
+        // `wake` only schedules: nothing runs (and yields again) until `drain`.
+        while (lio.yielded.oldest()) |fiber| lio.wake(fiber, .normal);
+        _ = uv.uv_check_stop(&lio.check);
+        lio.check_active = false;
+        lio.drain();
     }
 
     fn onIdle(handle: [*c]uv.uv_idle_t) callconv(.c) void {
@@ -1516,6 +1656,8 @@ const Fiber = struct {
     /// The `arg` of the detached task this task descends from; null for tasks started
     /// outside of any task.
     owner: ?*anyopaque = null,
+    /// The job `offload` is waiting for, while it waits.
+    offload_job: ?*OffloadPool.Job = null,
 
     /// The fiber waiting for this future to finish.
     awaiter: ?*Fiber = null,
@@ -1542,7 +1684,7 @@ const Fiber = struct {
     const State = enum { idle, ready, running, waiting, finished };
     const Kind = enum { future, group, detached };
     const CancelStatus = enum { none, requested, acknowledged };
-    const Wait = enum { none, futex, sleep, await, group_await, offload, socket, dns };
+    const Wait = enum { none, futex, sleep, await, group_await, offload, offload_pool, yield, socket, dns };
     /// `closed`: the socket the fiber was waiting on was closed.
     const Woke = enum { normal, timeout, canceled, closed };
 
@@ -1741,6 +1883,7 @@ fn runOnLoop(comptime func: fn (Io) anyerror!void) !void {
 const TestOptions = struct {
     stall_threshold_ns: u64 = 0,
     on_stall: ?*const fn (owner: ?*anyopaque, duration_ns: u64) void = null,
+    offload_pool: ?*OffloadPool = null,
 };
 
 fn runOnLoopWith(test_options: TestOptions, comptime func: fn (Io) anyerror!void) !void {
@@ -1757,6 +1900,7 @@ fn runOnLoopWith(test_options: TestOptions, comptime func: fn (Io) anyerror!void
         .stack_size = 4 * 1024 * 1024,
         .stall_threshold_ns = test_options.stall_threshold_ns,
         .on_stall = test_options.on_stall,
+        .offload_pool = test_options.offload_pool,
     });
 
     const Root = struct {
@@ -1873,6 +2017,214 @@ test "a zero threshold turns the stall check off" {
         }
     }.run);
     try testing.expectEqual(@as(usize, 0), StallLog.count);
+}
+
+/// Spins for `ms` milliseconds, yielding about every millisecond.
+fn spinYieldingMs(io: Io, ms: u64) Io.Cancelable!void {
+    const start = uv.uv_hrtime();
+    while (uv.uv_hrtime() - start < ms * std.time.ns_per_ms) {
+        spinMs(1);
+        try yield(io);
+    }
+}
+
+test "yield lets the other tasks run in the middle of a computation" {
+    try runOnLoop(struct {
+        fn tick(io: Io, ticks: *usize) Io.Cancelable!void {
+            while (true) {
+                try sleepMs(io, 10);
+                ticks.* += 1;
+            }
+        }
+
+        fn run(io: Io) anyerror!void {
+            var ticks: usize = 0;
+            var ticker = io.async(tick, .{ io, &ticks });
+            defer ticker.cancel(io) catch {};
+            try spinYieldingMs(io, 100);
+            try testing.expect(ticks >= 3);
+        }
+    }.run);
+}
+
+test "yield lets the loop serve I/O in the middle of a computation" {
+    try runOnLoop(struct {
+        fn serve(io: Io, server: *net.Server) !void {
+            const stream = try server.accept(io);
+            defer stream.close(io);
+            var buf: [1]u8 = undefined;
+            var reader = stream.reader(io, &buf);
+            _ = try reader.interface.takeByte();
+        }
+
+        fn client(io: Io, address: net.IpAddress, done: *bool) !void {
+            const stream = try address.connect(io, .{ .mode = .stream });
+            defer stream.close(io);
+            var buf: [8]u8 = undefined;
+            var writer = stream.writer(io, &buf);
+            try writer.interface.writeAll("x");
+            try writer.interface.flush();
+            done.* = true;
+        }
+
+        fn run(io: Io) anyerror!void {
+            var server = try listenLocal(io);
+            defer server.deinit(io);
+
+            var done = false;
+            var server_task = io.async(serve, .{ io, &server });
+            defer server_task.cancel(io) catch {};
+            var client_task = io.async(client, .{ io, server.socket.address, &done });
+            defer client_task.cancel(io) catch {};
+
+            // Connecting and sending need the loop to poll: they complete during the spin.
+            const start = uv.uv_hrtime();
+            while (!done and uv.uv_hrtime() - start < 2 * std.time.ns_per_s) {
+                spinMs(1);
+                try yield(io);
+            }
+            try testing.expect(done);
+            try server_task.await(io);
+        }
+    }.run);
+}
+
+test "yield is a cancelation point" {
+    try runOnLoop(struct {
+        fn compute(io: Io) Io.Cancelable!void {
+            while (true) {
+                spinMs(1);
+                try yield(io);
+            }
+        }
+
+        fn run(io: Io) anyerror!void {
+            var task = io.async(compute, .{io});
+            try sleepMs(io, 20);
+            try testing.expectError(error.Canceled, task.cancel(io));
+        }
+    }.run);
+}
+
+test "a computation that yields is not a stall" {
+    StallLog.reset();
+    try runOnLoopWith(.{ .stall_threshold_ns = 20 * std.time.ns_per_ms, .on_stall = StallLog.record }, struct {
+        fn run(io: Io) anyerror!void {
+            try spinYieldingMs(io, 100);
+        }
+    }.run);
+    try testing.expectEqual(@as(usize, 0), StallLog.count);
+}
+
+test "outside of this Io, yield only checks for cancelation" {
+    try yield(testing.io);
+}
+
+/// Runs `func` with an offload pool of `threads` threads.
+fn runWithPool(threads: usize, comptime func: fn (Io) anyerror!void) !void {
+    var pool: OffloadPool = .init(testing.allocator, threads);
+    defer pool.deinit();
+    try runOnLoopWith(.{ .offload_pool = &pool }, func);
+}
+
+test "offload runs the function on another thread while the loop keeps running" {
+    try runWithPool(2, struct {
+        fn busy(loop_thread: std.Thread.Id, ms: u64) u64 {
+            // Not the loop's thread.
+            std.debug.assert(std.Thread.getCurrentId() != loop_thread);
+            spinMs(ms);
+            return ms * 2;
+        }
+
+        fn tick(io: Io, ticks: *usize) Io.Cancelable!void {
+            while (true) {
+                try sleepMs(io, 10);
+                ticks.* += 1;
+            }
+        }
+
+        fn run(io: Io) anyerror!void {
+            var ticks: usize = 0;
+            var ticker = io.async(tick, .{ io, &ticks });
+            defer ticker.cancel(io) catch {};
+
+            try testing.expectEqual(@as(u64, 200), try offload(io, busy, .{ std.Thread.getCurrentId(), 100 }));
+            // The ticker ran while the function did: the loop was not blocked.
+            try testing.expect(ticks >= 3);
+        }
+    }.run);
+}
+
+test "offload returns the function's errors" {
+    try runWithPool(1, struct {
+        fn fail(value: u32) error{Odd}!u32 {
+            return if (value % 2 == 1) error.Odd else value;
+        }
+
+        fn run(io: Io) anyerror!void {
+            try testing.expectEqual(@as(u32, 4), try offload(io, fail, .{4}));
+            try testing.expectError(error.Odd, offload(io, fail, .{3}));
+        }
+    }.run);
+}
+
+test "canceling takes back an offloaded function no thread has started" {
+    const Shared = struct {
+        var release: std.atomic.Value(bool) = .init(false);
+        var started: std.atomic.Value(bool) = .init(false);
+        var queued_ran: std.atomic.Value(bool) = .init(false);
+    };
+    Shared.release.store(false, .monotonic);
+    Shared.started.store(false, .monotonic);
+    Shared.queued_ran.store(false, .monotonic);
+
+    try runWithPool(1, struct {
+        fn block() void {
+            Shared.started.store(true, .release);
+            while (!Shared.release.load(.acquire)) std.atomic.spinLoopHint();
+        }
+
+        fn queued() void {
+            Shared.queued_ran.store(true, .release);
+        }
+
+        fn offloadBlock(io: Io) Io.Cancelable!void {
+            return offload(io, block, .{});
+        }
+
+        fn offloadQueued(io: Io) Io.Cancelable!void {
+            return offload(io, queued, .{});
+        }
+
+        fn run(io: Io) anyerror!void {
+            // Occupies the pool's only thread.
+            var first = io.async(offloadBlock, .{io});
+            while (!Shared.started.load(.acquire)) try sleepMs(io, 1);
+
+            var second = io.async(offloadQueued, .{io});
+            try sleepMs(io, 10); // `second` is now waiting in the pool's queue.
+            try testing.expectError(error.Canceled, second.cancel(io));
+
+            // A running function is not interrupted: canceling waits for it.
+            Shared.release.store(true, .release);
+            first.cancel(io) catch {};
+        }
+    }.run);
+    try testing.expect(!Shared.queued_ran.load(.acquire));
+}
+
+test "without a pool, or outside of this Io, offload runs the function in place" {
+    const Add = struct {
+        fn add(a: u32, b: u32) u32 {
+            return a + b;
+        }
+
+        fn run(io: Io) anyerror!void {
+            try testing.expectEqual(@as(u32, 7), try offload(io, add, .{ 3, 4 }));
+        }
+    };
+    try testing.expectEqual(@as(u32, 5), try offload(testing.io, Add.add, .{ 2, 3 }));
+    try runOnLoop(Add.run);
 }
 
 test "natively implemented functions are the ones in the vtable" {

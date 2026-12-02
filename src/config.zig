@@ -13,6 +13,9 @@ pub const Config = struct {
     /// Milliseconds a handler may run without waiting (through its Io) before a warning names
     /// it: meanwhile every other request of its worker waits. null turns the check off.
     stall_threshold: ?u64 = constants.default_stall_threshold,
+    /// Threads, per process, that run offloaded handlers (`RouteConfig.offload`) and
+    /// `offload` calls. They start as work arrives. null is the number of CPU cores.
+    offload_threads: ?u16 = null,
     /// Per worker. Connections accepted past it are closed right away.
     max_connections: u32 = constants.default_max_connections,
     /// Linux only: each worker thread gets its own listener on the port (SO_REUSEPORT)

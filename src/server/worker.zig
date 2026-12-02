@@ -80,6 +80,7 @@ pub fn Worker(comptime internals: anytype) type {
                 .stack_size = config.task_stack_size,
                 .stall_threshold_ns = (config.stall_threshold orelse 0) * std.time.ns_per_ms,
                 .on_stall = internals.onStall,
+                .offload_pool = self.offload_pool,
             }) catch |err| {
                 logger.warn("Failed to initialize the Io: {}", .{err});
                 return error.IoInitFailed;

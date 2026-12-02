@@ -46,6 +46,8 @@ pub const RouteConfig = struct {
     /// Media ranges a request body may have ("application/json", "image/*", "*/*"). A body
     /// outside them, or without `Content-Type`, gets a 415; requests without a body pass.
     consumes: ?[]const []const u8 = null,
+    /// Runs the handler on the offload pool's threads instead of the event loop. Defaults to false.
+    offload: ?bool = null,
 
     pub fn merge(self: RouteConfig, over: RouteConfig) RouteConfig {
         var out = self;
@@ -64,6 +66,7 @@ pub const ResolvedRouteConfig = struct {
     consumes: []const []const u8 = &.{},
     /// `consumes` joined with ", ", for `Accept-Post` / `Accept-Patch` on a 415.
     consumes_header: []const u8 = "",
+    offload: bool = false,
 
     pub const default: ResolvedRouteConfig = .{};
 
@@ -84,7 +87,13 @@ pub const ResolvedRouteConfig = struct {
                 @compileError("route " ++ route ++ ": \"" ++ range ++ "\" in consumes is not a type/subtype, type/* or */* without parameters");
         }
         checkDuplicates(consumes, route, "consumes");
-        return .{ .status = status, .produces = produces, .consumes = consumes, .consumes_header = comptimeJoin(consumes, ", ") };
+        return .{
+            .status = status,
+            .produces = produces,
+            .consumes = consumes,
+            .consumes_header = comptimeJoin(consumes, ", "),
+            .offload = o.offload orelse false,
+        };
     }
 
     fn checkDuplicates(comptime list: []const []const u8, comptime route: []const u8, comptime field: []const u8) void {

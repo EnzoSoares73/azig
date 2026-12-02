@@ -14,6 +14,10 @@ pub fn Azig(comptime AppContext: type, comptime RequestContext: type) type {
         /// Errors that handlers and middlewares can return to send the matching status code.
         pub const HttpError = @import("http/http_error.zig").HttpError;
         pub const CorsOptions = @import("middlewares/cors.zig").CorsOptions;
+        /// Runs a function on the offload pool's threads, off the event loop. See `offload`.
+        pub const offload = @import("libuv_io.zig").offload;
+        /// Lets the event loop serve other requests in the middle of a long computation. See `yield`.
+        pub const yield = @import("libuv_io.zig").yield;
 
         /// CORS middleware; register it first on the root router. See `CorsOptions`.
         pub fn cors(comptime opts: CorsOptions) @import("handler.zig").Middleware(AppContext, RequestContext) {

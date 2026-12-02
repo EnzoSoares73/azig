@@ -88,8 +88,59 @@ You must:
 
 A handler that runs longer than `stall_threshold` (100 ms by default) without waiting through
 `io` is logged as a warning naming its route, for example
-`GET /report blocked the event loop for 230ms without waiting through its Io; ...`. The time
+`GET /report blocked the event loop for 230ms without waiting through its Io (...)`; see [Offloading](#offloading-blocking-and-cpu-heavy-work) for the fix. The time
 counted is one uninterrupted run: a handler that waits on `io` between chunks of work is fine.
+
+### Yielding in long computations
+
+A computation that stays on the loop can let it breathe: `azig.yield(io)` lets the loop handle
+pending I/O and the other requests before going on, and returns `error.Canceled` once the
+handler has been canceled (for example when its `timeout` expires), which a plain loop never
+notices. Calling it every few milliseconds of work is enough:
+
+```zig
+fn checksum(io: std.Io, request: *azig.Request, response: *azig.Response) !void {
+    var sum: u64 = 0;
+    for (request.body.?, 0..) |byte, i| {
+        sum +%= byte;
+        if (i % 65536 == 0) try azig.yield(io);
+    }
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}", .{sum});
+}
+```
+
+The computation still takes the loop's time, just in turns. For work that should not, see below.
+
+### Offloading blocking and CPU-heavy work
+
+Code that cannot wait through `io` (heavy computation, a C library, a blocking database driver)
+can be moved off the event loop to a pool of threads (`offload_threads` per process, the number
+of CPU cores by default, started as work arrives). The loop keeps serving other requests
+meanwhile. There are two ways to use it.
+
+**A part of a handler:** `azig.offload(io, func, args)` runs `func(args)` on the pool and
+returns its result once it is done:
+
+```zig
+fn report(io: std.Io, request: *azig.Request, response: *azig.Response) !void {
+    const rows = try db.fetchRows(io, request.query_params.get("month")); // waits through io
+    const summary = try azig.offload(io, summarize, .{ response.arena.allocator(), rows }); // CPU-heavy
+    response.body = summary;
+}
+```
+
+**A whole handler:** with `.offload = true` in its [route config](#route-config), the handler
+runs on the pool. It receives a `std.Io.Threaded` instead of the loop's `io`, so blocking calls
+are fine there. Middlewares still run on the loop first.
+
+```zig
+.{ .path = "/legacy", .method = .GET, .callback = callsBlockingDriver, .config = .{ .offload = true } },
+```
+
+Offloaded code runs in parallel with the loop and with other offloaded code:
+
+* **Anything it shares must be thread-safe**, like the `AppContext` (as with `threads > 1`).
+  The request and response are its own until it returns.
 
 ## Routing
 
@@ -168,6 +219,7 @@ const router: azig.Router = .{ .routes = &.{.{
 | `status`   | `200`   | Status the response starts with, before middlewares and the handler run; they may still change it. Must be 2xx or 3xx. |
 | `produces` | none    | Media types the route can send, most preferred first. See [Content negotiation](#content-negotiation).                  |
 | `consumes` | none    | Media ranges a request body may have. See [Content negotiation](#content-negotiation).                                  |
+| `offload`  | `false` | Runs the handler on the offload pool instead of the event loop. See [Offloading](#offloading-blocking-and-cpu-heavy-work). |
 
 ### Content negotiation
 
@@ -259,6 +311,7 @@ fn upload(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
 | `allowed_methods`  | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`  | Requests with any other method get a `405`.                                                             |
 | `task_stack_size`  | `4194304`                                        | Stack size of each handler task, in bytes. On Linux and macOS it is only committed as it is used.       |
 | `stall_threshold`  | `100`                                            | Milliseconds a handler may run without waiting through its `io` before a warning names its route (see [Handlers and std.Io](#handlers-and-stdio)). `null` turns it off. |
+| `offload_threads`  | CPU cores                                        | Threads per process that run [offloaded](#offloading-blocking-and-cpu-heavy-work) work. They start as work arrives. |
 
 ```zig
 var server = try azig.Server.init(allocator, .{

@@ -11,6 +11,7 @@ test {
     _ = @import("http/negotiation.zig");
     _ = @import("http/http_error.zig");
     _ = @import("pools/sync.zig");
+    _ = @import("pools/offload_pool.zig");
     _ = @import("libuv_io.zig");
     _ = @import("router.zig");
     _ = @import("middlewares/cors.zig");
