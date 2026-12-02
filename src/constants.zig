@@ -2,7 +2,7 @@ pub const default_port: u16 = 2500;
 pub const default_pool_size: u16 = 256;
 pub const default_inactivity_timeout: u64 = 15_000;
 pub const default_backlog_size: u16 = 256;
-pub const default_listen_address = "0.0.0.0";
+pub const default_listen_address = if (@import("builtin").is_test) "127.0.0.1" else "0.0.0.0";
 pub const default_max_payload_size: u64 = 1_048_576;
 /// Stack size of each request handler (handlers run as fibers on the event loop).
 pub const default_task_stack_size: usize = 256 * 1024;
