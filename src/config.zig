@@ -10,6 +10,9 @@ pub const Config = struct {
     allowed_methods: []const []const u8 = constants.default_allowed_methods,
     /// Stack size of each request handler. Handlers run as fibers on the event loop
     task_stack_size: usize = constants.default_task_stack_size,
+    /// Milliseconds a handler may run without waiting (through its Io) before a warning names
+    /// it: meanwhile every other request of its worker waits. null turns the check off.
+    stall_threshold: ?u64 = constants.default_stall_threshold,
     /// Per worker. Connections accepted past it are closed right away.
     max_connections: u32 = constants.default_max_connections,
     /// Linux only: each worker thread gets its own listener on the port (SO_REUSEPORT)

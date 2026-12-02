@@ -191,6 +191,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             .logRoutes = logRoutes,
             .closeConnectionHandle = closeConnectionHandle,
             .onConnection = onConnection,
+            .onStall = onStall,
             .isStopping = isStopping,
             .lock = lock,
             .unlock = unlock,
@@ -614,6 +615,18 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             logger.debug("{s} {s}", .{ request.method, request.path });
 
             handleCallback(ctx, request, response);
+        }
+
+        fn onStall(owner: ?*anyopaque, duration_ns: u64) void {
+            const ms = duration_ns / std.time.ns_per_ms;
+            if (owner) |arg| {
+                const state: *State = @ptrCast(@alignCast(arg));
+                if (state.request) |request| {
+                    logger.warn("{s} {s} blocked the event loop for {d}ms without waiting through its Io; every other request of this worker waited", .{ request.method, request.path, ms });
+                    return;
+                }
+            }
+            logger.warn("A task blocked the event loop for {d}ms without waiting through its Io", .{ms});
         }
 
         fn logRoutes(allocator: mem.Allocator, list: []const Router.RouteInfo) void {

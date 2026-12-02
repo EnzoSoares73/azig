@@ -86,6 +86,11 @@ You must:
   the `io` the handler received.
 * **Use `io` only inside handlers**, not from other threads.
 
+A handler that runs longer than `stall_threshold` (100 ms by default) without waiting through
+`io` is logged as a warning naming its route, for example
+`GET /report blocked the event loop for 230ms without waiting through its Io; ...`. The time
+counted is one uninterrupted run: a handler that waits on `io` between chunks of work is fine.
+
 ## Routing
 
 Routes are declared as a tree of `azig.Router` values. A router has a `path`, `middlewares`, its
@@ -253,6 +258,7 @@ fn upload(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
 | `max_payload_size` | `1048576`                                        | Largest accepted request body, in bytes. Larger bodies get a `413`.                                     |
 | `allowed_methods`  | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`  | Requests with any other method get a `405`.                                                             |
 | `task_stack_size`  | `4194304`                                        | Stack size of each handler task, in bytes. On Linux and macOS it is only committed as it is used.       |
+| `stall_threshold`  | `100`                                            | Milliseconds a handler may run without waiting through its `io` before a warning names its route (see [Handlers and std.Io](#handlers-and-stdio)). `null` turns it off. |
 
 ```zig
 var server = try azig.Server.init(allocator, .{

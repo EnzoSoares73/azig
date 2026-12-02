@@ -24,7 +24,8 @@
 //! Rules:
 //! - The `Io` must only be used from the tasks it runs (all of them run on the loop thread).
 //! - Code that blocks the thread without going through the `Io` (a C library calling `recv`,
-//!   `std.Thread.sleep`, a long CPU-bound loop) blocks the whole loop.
+//!   `std.Thread.sleep`, a long CPU-bound loop) blocks the whole loop. `Options.on_stall`
+//!   reports the tasks that do.
 //! - Operations on a thread pool are not interrupted by cancelation once they have started
 //!   (one still queued on libuv's pool is removed from the queue): a cancel request then
 //!   takes effect at the task's next cancelation point. TCP reads, accepts and connects, DNS
@@ -66,6 +67,12 @@ pub const Options = struct {
     stack_size: usize,
     /// Finished tasks keep their stack for reuse, up to this many.
     max_idle_tasks: usize = 256,
+    /// A task that runs this long without switching back to the loop (without waiting) has
+    /// blocked every other task: `on_stall` is called. 0 turns the check off.
+    stall_threshold_ns: u64 = 0,
+    /// Called on the loop's own context right after such a run, before the task's finish
+    /// callback, with the owner of the task (see `spawnDetached`) and how long it ran.
+    on_stall: ?*const fn (owner: ?*anyopaque, duration_ns: u64) void = null,
 };
 
 pub const InitError = error{ IoInitFailed, OutOfMemory };
@@ -181,6 +188,9 @@ pub const Libuv = struct {
 
     /// Starts `start(arg)` as a task. Once it returns, `finish(arg)` runs on the loop's own
     /// context (not on the task's stack). Must be called on the loop thread.
+    ///
+    /// `arg` is the task's owner, and the owner of every task it starts (`io.async`, groups,
+    /// ...), as `on_stall` reports it.
     pub fn spawnDetached(
         lio: *Libuv,
         start: *const fn (arg: *anyopaque) void,
@@ -191,6 +201,7 @@ pub const Libuv = struct {
         fiber.detached_start = start;
         fiber.detached_finish = finish;
         fiber.detached_arg = arg;
+        fiber.owner = arg;
         lio.schedule(fiber);
         return fiber;
     }
@@ -225,6 +236,8 @@ pub const Libuv = struct {
         fiber.cancel = .none;
         fiber.protection = .unblocked;
         fiber.awaiter = null;
+        // Tasks started by a task belong to the same owner.
+        fiber.owner = if (lio.current) |parent| parent.owner else null;
         lio.liveInc();
         return fiber;
     }
@@ -243,6 +256,7 @@ pub const Libuv = struct {
         fiber.detached_start = null;
         fiber.detached_finish = null;
         fiber.detached_arg = null;
+        fiber.owner = null;
         if (lio.idle_count < lio.options.max_idle_tasks) {
             lio.idle_fibers.prepend(&fiber.queue_node);
             lio.idle_count += 1;
@@ -281,11 +295,19 @@ pub const Libuv = struct {
         lio.draining = true;
         defer lio.draining = false;
 
+        const check_stalls = lio.options.stall_threshold_ns != 0 and lio.options.on_stall != null;
         while (Fiber.fromQueueNode(lio.ready.popFirst())) |fiber| {
             lio.current = fiber;
             fiber.state = .running;
+            const started = if (check_stalls) uv.uv_hrtime() else 0;
             lio.switchTo(fiber);
             lio.current = null;
+            // Before onFinished: it releases the fiber (and its owner may be freed by the
+            // finish callback).
+            if (check_stalls) {
+                const ran = uv.uv_hrtime() -| started;
+                if (ran >= lio.options.stall_threshold_ns) lio.options.on_stall.?(fiber.owner, ran);
+            }
             if (fiber.state == .finished) lio.onFinished(fiber);
         }
 
@@ -1491,6 +1513,9 @@ const Fiber = struct {
     detached_start: ?*const fn (arg: *anyopaque) void = null,
     detached_finish: ?*const fn (arg: *anyopaque) void = null,
     detached_arg: ?*anyopaque = null,
+    /// The `arg` of the detached task this task descends from; null for tasks started
+    /// outside of any task.
+    owner: ?*anyopaque = null,
 
     /// The fiber waiting for this future to finish.
     awaiter: ?*Fiber = null,
@@ -1709,6 +1734,16 @@ const testing = std.testing;
 
 /// Runs `func(io)` as a task on a fresh loop, and returns once the loop has stopped.
 fn runOnLoop(comptime func: fn (Io) anyerror!void) !void {
+    return runOnLoopWith(.{}, func);
+}
+
+/// Options for `runOnLoopWith`, besides the stack size.
+const TestOptions = struct {
+    stall_threshold_ns: u64 = 0,
+    on_stall: ?*const fn (owner: ?*anyopaque, duration_ns: u64) void = null,
+};
+
+fn runOnLoopWith(test_options: TestOptions, comptime func: fn (Io) anyerror!void) !void {
     var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
     defer _ = gpa.deinit();
 
@@ -1718,7 +1753,11 @@ fn runOnLoop(comptime func: fn (Io) anyerror!void) !void {
     var lio: Libuv = undefined;
     // Larger than the default: test helpers such as `testing.tmpDir` run directly on the
     // task, and on Windows their debug builds need more than 256 KiB of stack.
-    try lio.init(gpa.allocator(), &loop, .{ .stack_size = 4 * 1024 * 1024 });
+    try lio.init(gpa.allocator(), &loop, .{
+        .stack_size = 4 * 1024 * 1024,
+        .stall_threshold_ns = test_options.stall_threshold_ns,
+        .on_stall = test_options.on_stall,
+    });
 
     const Root = struct {
         lio: *Libuv,
@@ -1758,6 +1797,82 @@ fn sleepMs(io: Io, ms: i64) Io.Cancelable!void {
 
 fn elapsedMs(io: Io, since: Io.Clock.Timestamp) i64 {
     return since.untilNow(io).raw.toMilliseconds();
+}
+
+/// Keeps the thread busy for `ms` milliseconds without going through the Io.
+fn spinMs(ms: u64) void {
+    const start = uv.uv_hrtime();
+    while (uv.uv_hrtime() - start < ms * std.time.ns_per_ms) std.atomic.spinLoopHint();
+}
+
+/// What `on_stall` was told during a test.
+const StallLog = struct {
+    var count: usize = 0;
+    var owners: [8]?*anyopaque = @splat(null);
+    var durations: [8]u64 = @splat(0);
+
+    fn reset() void {
+        count = 0;
+        owners = @splat(null);
+        durations = @splat(0);
+    }
+
+    fn record(owner: ?*anyopaque, duration_ns: u64) void {
+        if (count < owners.len) {
+            owners[count] = owner;
+            durations[count] = duration_ns;
+        }
+        count += 1;
+    }
+};
+
+test "a task that runs too long without waiting is reported, with its owner" {
+    StallLog.reset();
+    try runOnLoopWith(.{ .stall_threshold_ns = 20 * std.time.ns_per_ms, .on_stall = StallLog.record }, struct {
+        fn busy(io: Io) Io.Cancelable!void {
+            // Waits first, so the stall is its own run, not its parent's.
+            try sleepMs(io, 1);
+            spinMs(40);
+        }
+
+        fn run(io: Io) anyerror!void {
+            var child = io.async(busy, .{io});
+            try child.await(io);
+            spinMs(40);
+        }
+    }.run);
+
+    // The child's run and the root's last run; nothing else ran that long.
+    try testing.expectEqual(@as(usize, 2), StallLog.count);
+    for (StallLog.owners[0..2], StallLog.durations[0..2]) |owner, duration| {
+        // A child task is reported with its parent's owner (the root's arg).
+        try testing.expect(owner != null);
+        try testing.expectEqual(StallLog.owners[0], owner);
+        try testing.expect(duration >= 40 * std.time.ns_per_ms);
+    }
+}
+
+test "waiting through the Io is not a stall" {
+    StallLog.reset();
+    try runOnLoopWith(.{ .stall_threshold_ns = 20 * std.time.ns_per_ms, .on_stall = StallLog.record }, struct {
+        fn run(io: Io) anyerror!void {
+            for (0..3) |_| {
+                spinMs(5);
+                try sleepMs(io, 40);
+            }
+        }
+    }.run);
+    try testing.expectEqual(@as(usize, 0), StallLog.count);
+}
+
+test "a zero threshold turns the stall check off" {
+    StallLog.reset();
+    try runOnLoopWith(.{ .on_stall = StallLog.record }, struct {
+        fn run(_: Io) anyerror!void {
+            spinMs(30);
+        }
+    }.run);
+    try testing.expectEqual(@as(usize, 0), StallLog.count);
 }
 
 test "natively implemented functions are the ones in the vtable" {

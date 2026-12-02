@@ -76,7 +76,11 @@ pub fn Worker(comptime internals: anytype) type {
             // The Io the handlers run on. Its deinit runs before closeLoop (defers run in
             // reverse), once uv_run has returned, i.e. once every handler task has finished.
             var lio: Libuv = undefined;
-            lio.init(allocator, &loop, .{ .stack_size = config.task_stack_size }) catch |err| {
+            lio.init(allocator, &loop, .{
+                .stack_size = config.task_stack_size,
+                .stall_threshold_ns = (config.stall_threshold orelse 0) * std.time.ns_per_ms,
+                .on_stall = internals.onStall,
+            }) catch |err| {
                 logger.warn("Failed to initialize the Io: {}", .{err});
                 return error.IoInitFailed;
             };
