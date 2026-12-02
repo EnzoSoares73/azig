@@ -2247,6 +2247,58 @@ test "404 and 405 run the middlewares of the routers the path is under" {
     try testing.expectEqual(@as(u32, cases.len), guarded_requests.load(.monotonic));
 }
 
+const validate_mod = @import("../middlewares/validate.zig");
+const sv = @import("schema_validator");
+const RenameSchemas: validate_mod.Schemas = .{
+    .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
+    .body = sv.Schema(.{ .name = sv.String(.{ .min = 1 }) }, .{}),
+};
+
+fn renameUser(_: std.Io, request: *GenericRequest(void), response: *Response) !void {
+    const input = request.getInput(validate_mod.Input(RenameSchemas));
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}:{s}", .{ input.path_params.id, input.body.name });
+}
+
+const validated_router: GenericRouter(void, void) = .{
+    .handlers = &.{.{
+        .path = "/users/:id",
+        .method = .PUT,
+        .callback = renameUser,
+        .middlewares = &.{validate_mod.ValidateMiddleware(void, void, RenameSchemas)},
+    }},
+};
+
+test "validate answers 400 with the issues, or passes the input to the handler" {
+    const allocator = testing.allocator;
+    var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, validated_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "/users/7", "{\"name\":\"Ana\"}", "HTTP/1.1 200 OK\r\n" },
+        .{ "/users/0", "{\"name\":\"\"}", "HTTP/1.1 400 Bad Request\r\n" },
+    };
+    const bodies = [_][]const u8{
+        "\r\n\r\n7:Ana",
+        "\r\n\r\n{\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"},{\"location\":\"body\",\"path\":\"name\",\"message\":\"must be at least 1 character\"}]}",
+    };
+    inline for (cases, bodies) |case, body| {
+        const stream = try raw_client.connect(running.port);
+        defer stream.close(raw_client.io);
+        try raw_client.send(stream, std.fmt.comptimePrint(
+            "PUT {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ case[0], case[1].len, case[1] },
+        ));
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        testing.expect(mem.startsWith(u8, received, case[2]) and mem.endsWith(u8, received, body)) catch |err| {
+            std.debug.print("{s} got:\n{s}\n", .{ case[0], received });
+            return err;
+        };
+    }
+}
+
 test "routes are formatted as one message, without a trailing newline" {
     const Router = GenericRouter(void, void);
     var buf: std.ArrayList(u8) = .empty;

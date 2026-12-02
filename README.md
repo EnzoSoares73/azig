@@ -16,6 +16,7 @@ It requires Zig 0.17.1
 * [Global Context](#global-context)
 * [Request Context](#request-context)
 * [Middlewares](#middlewares)
+* [Validation](#validation)
 
 ## Installation
 
@@ -432,3 +433,48 @@ fn middleware2(_: std.Io, _: *azig.Request, _: *azig.Response, action: azig.Acti
 The `action.next()` call runs the next middleware, or the route's handler when there are none
 left. Middlewares of nested routers come after their parents' ones. A middleware that doesn't call it stops the chain, and the response it set
 is sent as is.
+
+## Validation
+
+The `validate` middleware checks a route's path params, query params and JSON body against
+[schema-validator](https://github.com/EnzoSoares73/schema-validator) schemas. azig re-exports the
+library, so there is nothing else to install:
+
+```zig
+const std = @import("std");
+const azig = @import("azig").Azig(void, void);
+const sv = @import("azig").schema_validator;
+
+const rename: azig.Schemas = .{
+    .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
+    .query_params = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{}),
+    .body = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 50 }) }, .{}),
+};
+
+const router: azig.Router = .{
+    .handlers = &.{.{
+        .path = "/users/:id",
+        .method = .PUT,
+        .callback = renameUser,
+        .middlewares = &.{azig.validate(rename)},
+    }},
+};
+
+fn renameUser(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
+    const input = request.getInput(azig.Input(rename));
+    const id: u32 = input.path_params.id;
+    const notify: ?bool = input.query_params.notify;
+    const name: []const u8 = input.body.name;
+    ...
+}
+```
+
+Middlewares after `validate` can read the input too. `request.maybeInput(T)` returns null
+  instead of panicking when there is no input of type `T`, for middlewares shared by several routes.
+
+  ```json
+  {"errors":[{"location":"path_params","path":"id","message":"must be at least 1"}]}
+  ```
+
+See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for every validator and
+its options.

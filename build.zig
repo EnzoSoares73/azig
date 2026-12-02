@@ -19,11 +19,13 @@ pub fn build(b: *std.Build) !void {
     uv_translate.addIncludePath(libuv.getEmittedIncludeTree());
     const uv_module = uv_translate.createModule();
 
+    const schema_validator = b.dependency("schema_validator", .{ .target = target, .optimize = optimize }).module("schema_validator");
+
     const exe = b.addExecutable(.{ .name = "azig", .root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "uv", .module = uv_module }},
+        .imports = &.{ .{ .name = "uv", .module = uv_module }, .{ .name = "schema_validator", .module = schema_validator } },
     }) });
     exe.root_module.linkLibrary(libuv);
 
@@ -32,7 +34,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/azig.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "uv", .module = uv_module }},
+            .imports = &.{ .{ .name = "uv", .module = uv_module }, .{ .name = "schema_validator", .module = schema_validator } },
         });
         module.linkLibrary(libuv);
     }
@@ -53,7 +55,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/test.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "uv", .module = uv_module }},
+            .imports = &.{ .{ .name = "uv", .module = uv_module }, .{ .name = "schema_validator", .module = schema_validator } },
         }),
     });
     unit_tests.root_module.linkLibrary(libuv);

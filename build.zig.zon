@@ -1,12 +1,16 @@
 .{
     .name = .azig,
-    .version = "1.0.0",
+    .version = "1.0.1",
     .fingerprint = 0x9c5186e98ff1b9bc,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .libuv = .{
             .url = "git+https://github.com/allyourcodebase/libuv.git?ref=v1.53.0#20d7e88ae35abcd0256dcbbe081064cbd4794bb3",
             .hash = "libuv-1.53.0-htqqv09uAAARV-6ZqCVoCzfQ9y0UnGaUXEnkcmgbWgCW",
+        },
+        .schema_validator = .{
+            .url = "git+https://github.com/EnzoSoares73/schema-validator#4fd1573b9aede0ee577c85935b968a95ab9adeb1",
+            .hash = "schema_validator-0.0.3-Zwl3KmEdAgABY_B4gVcJx4UWL8Os05msoNfoe12BDtBw",
         },
     },
     .paths = .{
