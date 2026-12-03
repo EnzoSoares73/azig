@@ -9,14 +9,6 @@ const HttpError = @import("http_error.zig").HttpError;
 const http_header = @import("header.zig");
 const Params = @import("../router.zig").Params;
 
-/// An address unique to `T`, to check `Request.input` casts at runtime.
-pub fn typeId(comptime T: type) *const anyopaque {
-    return &struct {
-        const Of = T;
-        var id: u8 = 0;
-    }.id;
-}
-
 pub fn GenericRequest(comptime RequestContext: type) type {
     return struct {
         method: []const u8,
@@ -29,9 +21,6 @@ pub fn GenericRequest(comptime RequestContext: type) type {
         context: RequestContext,
         /// The body's media type without parameters, set when the route has `consumes`.
         content_type: ?[]const u8 = null,
-        /// Set by the `validate` middleware for the rest of the chain. Read it with `getInput`.
-        input: ?*const anyopaque = null,
-        input_type: ?*const anyopaque = null,
 
         const Self = @This();
 
@@ -53,8 +42,6 @@ pub fn GenericRequest(comptime RequestContext: type) type {
             self.query_params.reset();
             self.body = null;
             self.content_type = null;
-            self.input = null;
-            self.input_type = null;
             self.path_params = .{};
             self.method = undefined;
             self.path = undefined;
@@ -77,16 +64,6 @@ pub fn GenericRequest(comptime RequestContext: type) type {
         /// Every value of a header, in order. `name` must be canonical, as in `getHeader`.
         pub fn getHeaders(self: *const Self, name: []const u8) ValueIterator {
             return self.headers.getAll(name);
-        }
-
-        /// What a `validate` middleware earlier in the chain parsed.
-        pub fn getInput(self: *const Self, comptime T: type) *const T {
-            return self.maybeInput(T) orelse @panic("the request has no input of type " ++ @typeName(T));
-        }
-
-        pub fn maybeInput(self: *const Self, comptime T: type) ?*const T {
-            if (self.input_type != typeId(T)) return null;
-            return @ptrCast(@alignCast(self.input.?));
         }
 
         /// Decodes a chunked body in place. `self.body` must hold exactly one complete chunked
@@ -1335,27 +1312,3 @@ test "validate method function with invalid method" {
     try testing.expectError(HttpError.MethodNotAllowed, request.parseRequest(mutable_request, test_allowed_methods));
 }
 
-test "typeId is unique per type" {
-    const A = struct { a: u8 };
-    const B = struct { a: u8 };
-    try testing.expect(typeId(A) == typeId(A));
-    try testing.expect(typeId(A) != typeId(B));
-    try testing.expect(typeId(u8) != typeId(u16));
-}
-
-test "getInput casts only to the type that was set" {
-    const A = struct { a: u8 };
-    const B = struct { a: u8 };
-    var request = GenericRequest(void).init(testing.allocator);
-    defer request.deinit();
-    try testing.expectEqual(@as(?*const A, null), request.maybeInput(A));
-
-    const a: A = .{ .a = 7 };
-    request.input = &a;
-    request.input_type = typeId(A);
-    try testing.expectEqual(@as(u8, 7), request.getInput(A).a);
-    try testing.expectEqual(@as(?*const B, null), request.maybeInput(B));
-
-    request.reset();
-    try testing.expectEqual(@as(?*const A, null), request.maybeInput(A));
-}

@@ -667,13 +667,13 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 .middleware_list = undefined,
                 .request = request,
                 .response = response,
-                .callback = undefined,
+                .endpoint = undefined,
             };
             var allow: []const u8 = "";
 
             if (routes.match(method, request.path, &request.path_params)) |entry| {
                 action.middleware_list = entry.middlewares;
-                action.callback = entry.handler.callback;
+                action.endpoint = entry.endpoint;
                 action.allow = entry.allow;
                 response.status_code = @backingInt(entry.config.status);
                 action.config = &entry.config;
@@ -682,7 +682,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 const miss = routes.miss(request.path);
                 action.middleware_list = miss.middlewares;
                 action.allow = miss.allow;
-                action.callback = Router.failWith(err);
+                action.endpoint = Router.failWith(err);
                 if (err == error.MethodNotAllowed) allow = miss.allow;
             }
 
@@ -2330,28 +2330,36 @@ test "404 and 405 run the middlewares of the routers the path is under" {
     try testing.expectEqual(@as(u32, cases.len), guarded_requests.load(.monotonic));
 }
 
-const validate_mod = @import("../middlewares/validate.zig");
+const route_mod = @import("../route.zig");
 const sv = @import("schema_validator");
-const RenameSchemas: validate_mod.Schemas = .{
+const Rename = route_mod.Route(void, void, .{
     .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
     .body = sv.Schema(.{ .name = sv.String(.{ .min = 1 }) }, .{}),
-};
+});
 
-fn renameUser(_: std.Io, request: *GenericRequest(void), response: *Response) !void {
-    const input = request.getInput(validate_mod.Input(RenameSchemas));
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}:{s}", .{ input.path_params.id, input.body.name });
+/// A typed middleware: refuses id 13 before the handler runs.
+fn notThirteen(_: std.Io, request: *Rename.Request, response: *Response, action: Rename.Action) !void {
+    if (request.path_params.id == 13) {
+        response.status_code = 403;
+        return;
+    }
+    try action.next();
+}
+
+fn renameUser(_: std.Io, request: *Rename.Request, response: *Response) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}:{s}", .{ request.path_params.id, request.body.name });
 }
 
 const validated_router: GenericRouter(void, void) = .{
-    .handlers = &.{.{
+    .handlers = &.{Rename.handler(.{
         .path = "/users/:id",
         .method = .PUT,
         .callback = renameUser,
-        .middlewares = &.{validate_mod.ValidateMiddleware(void, void, RenameSchemas)},
-    }},
+        .middlewares = &.{notThirteen},
+    })},
 };
 
-test "validate answers 400 with the issues, or passes the input to the handler" {
+test "typed routes answer 400 with the issues, or pass the input to their middlewares and handler" {
     const allocator = testing.allocator;
     var server = try Server(void, void).init(allocator, .{ .num_workers = 0, .port = 0 }, validated_router, {});
     defer server.deinit();
@@ -2361,10 +2369,12 @@ test "validate answers 400 with the issues, or passes the input to the handler" 
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "/users/7", "{\"name\":\"Ana\"}", "HTTP/1.1 200 OK\r\n" },
         .{ "/users/0", "{\"name\":\"\"}", "HTTP/1.1 400 Bad Request\r\n" },
+        .{ "/users/13", "{\"name\":\"Ana\"}", "HTTP/1.1 403 Forbidden\r\n" },
     };
     const bodies = [_][]const u8{
         "\r\n\r\n7:Ana",
         "\r\n\r\n{\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"},{\"location\":\"body\",\"path\":\"name\",\"message\":\"must be at least 1 character\"}]}",
+        "\r\n\r\n",
     };
     inline for (cases, bodies) |case, body| {
         const stream = try raw_client.connect(running.port);

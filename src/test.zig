@@ -15,7 +15,7 @@ test {
     _ = @import("libuv_io.zig");
     _ = @import("router.zig");
     _ = @import("middlewares/cors.zig");
-    _ = @import("middlewares/validate.zig");
+    _ = @import("route.zig");
     _ = @import("server/supervisor.zig");
     _ = @import("util.zig");
     _ = @import("handler.zig");

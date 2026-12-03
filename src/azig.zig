@@ -1,4 +1,4 @@
-/// The schema-validator library, used by `validate`: https://github.com/EnzoSoares73/schema-validator
+/// The schema-validator library, used by `Route`: https://github.com/EnzoSoares73/schema-validator
 pub const schema_validator = @import("schema_validator");
 
 pub fn Azig(comptime AppContext: type, comptime RequestContext: type) type {
@@ -24,14 +24,11 @@ pub fn Azig(comptime AppContext: type, comptime RequestContext: type) type {
             return @import("middlewares/cors.zig").CorsMiddleware(AppContext, RequestContext, opts);
         }
 
-        pub const Schemas = @import("middlewares/validate.zig").Schemas;
+        /// A schema-validator schema for each part of a request a `Route` validates.
+        pub const Schemas = @import("route.zig").Schemas;
 
-        pub fn Input(comptime schemas: Schemas) type {
-            return @import("middlewares/validate.zig").Input(schemas);
-        }
-
-        pub fn validate(comptime schemas: Schemas) @import("handler.zig").Middleware(AppContext, RequestContext) {
-            return @import("middlewares/validate.zig").ValidateMiddleware(AppContext, RequestContext, schemas);
+        pub fn Route(comptime schemas: Schemas) type {
+            return @import("route.zig").Route(AppContext, RequestContext, schemas);
         }
 
         /// Adapts a middleware that does not use the app context, so it can be registered whatever `AppContext` is.

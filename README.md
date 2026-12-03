@@ -495,41 +495,57 @@ is sent as is.
 
 ## Validation
 
-The `validate` middleware checks a route's path params, query params and JSON body against
-[schema-validator](https://github.com/EnzoSoares73/schema-validator) schemas. azig re-exports the
-library, so there is nothing else to install:
+A typed route checks its path params, query params and JSON body against
+[schema-validator](https://github.com/EnzoSoares73/schema-validator) schemas, and hands its
+middlewares and handler a request whose `path_params`, `query_params` and `body` have the
+schemas' types. azig re-exports the library, so there is nothing else to install:
 
 ```zig
 const std = @import("std");
 const azig = @import("azig").Azig(void, void);
 const sv = @import("azig").schema_validator;
 
-const rename: azig.Schemas = .{
+const Rename = azig.Route(.{
     .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
     .query_params = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{}),
     .body = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 50 }) }, .{}),
-};
+});
 
 const router: azig.Router = .{
-    .handlers = &.{.{
-        .path = "/users/:id",
-        .method = .PUT,
-        .callback = renameUser,
-        .middlewares = &.{azig.validate(rename)},
-    }},
+    .middlewares = &.{authenticate},
+    .handlers = &.{
+        Rename.handler(.{
+            .path = "/users/:id",
+            .method = .PUT,
+            .callback = renameUser,
+            .middlewares = &.{ownAccountOnly},
+        }),
+        // Or, without middlewares or config: Rename.put("/users/:id", renameUser)
+    },
 };
 
-fn renameUser(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const input = request.getInput(azig.Input(rename));
-    const id: u32 = input.path_params.id;
-    const notify: ?bool = input.query_params.notify;
-    const name: []const u8 = input.body.name;
+fn ownAccountOnly(_: std.Io, request: *Rename.Request, _: *azig.Response, action: Rename.Action) !void {
+    if (request.path_params.id != currentUser(request)) return error.Forbidden;
+    try action.next();
+}
+
+fn renameUser(_: std.Io, request: *Rename.Request, response: *azig.Response) !void {
+    const id: u32 = request.path_params.id;
+    const notify: ?bool = request.query_params.notify;
+    const name: []const u8 = request.body.name;
     ...
 }
 ```
 
-Middlewares after `validate` can read the input too. `request.maybeInput(T)` returns null
-  instead of panicking when there is no input of type `T`, for middlewares shared by several routes.
+* Parts without a schema keep their raw types: `query_params` is then a `*const Fields` and
+  `path_params` a `*const Params` (both with `get`), `body` a `?[]const u8`.
+* `request.context` points to the context the router middlewares see. `headers`, `getHeader`,
+  `getHeaders`, `method`, `path` and `version` work as on `azig.Request`.
+* Values the schemas do not declare, such as extra query params, are not reachable: a part
+  with a schema is only ever its validated value.
+* The input is validated after the routers' middlewares and before the route's own. When it is
+  invalid, none of them run and the response is a `400` (`422` when the body is not JSON) listing
+  every issue:
 
   ```json
   {"errors":[{"location":"path_params","path":"id","message":"must be at least 1"}]}

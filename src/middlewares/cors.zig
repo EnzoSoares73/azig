@@ -123,7 +123,7 @@ const Harness = struct {
             .index = 0,
             .app_context = undefined,
             .middleware_list = &.{middleware},
-            .callback = callback,
+            .endpoint = TestAction.fromCallback(callback),
             .allow = allow,
         };
         try action.next();

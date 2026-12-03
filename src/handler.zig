@@ -22,6 +22,10 @@ pub fn Middleware(comptime AppContext: type, comptime RequestContext: type) type
         return *const fn (*AppContext, std.Io, *Request, *Response, Action) anyerror!void;
 }
 
+pub fn Endpoint(comptime AppContext: type, comptime RequestContext: type) type {
+    return *const fn (GenericAction(AppContext, RequestContext)) anyerror!void;
+}
+
 pub inline fn invoke(comptime AppContext: type, f: anytype, app_context: *AppContext, args: anytype) anyerror!void {
     return if (AppContext == void) @call(.auto, f, args) else @call(.auto, f, .{app_context} ++ args);
 }
@@ -76,7 +80,7 @@ test "wrapped middlewares and handlers work with an app context" {
         .index = 0,
         .app_context = &app,
         .middleware_list = &.{@import("azig.zig").Azig(App, void).wrapMiddleware(plain.middleware)},
-        .callback = wrapCallback(App, void, plain.handler),
+        .endpoint = Action.fromCallback(wrapCallback(App, void, plain.handler)),
     };
     try action.next();
     try testing.expectEqual(@as(u16, 201), response.status_code);

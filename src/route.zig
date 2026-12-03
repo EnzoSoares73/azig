@@ -1,0 +1,541 @@
+const std = @import("std");
+const sv = @import("schema_validator");
+const Response = @import("http/response.zig").Response;
+const GenericRequest = @import("http/request.zig").GenericRequest;
+const GenericAction = @import("action.zig").GenericAction;
+const GenericRouter = @import("router.zig").GenericRouter;
+const RouteConfig = @import("router.zig").RouteConfig;
+const Params = @import("router.zig").Params;
+const Fields = @import("http/fields.zig").Fields;
+const ValueIterator = @import("http/fields.zig").ValueIterator;
+const HttpError = @import("http/http_error.zig").HttpError;
+const negotiation = @import("http/negotiation.zig");
+const invoke = @import("handler.zig").invoke;
+const Endpoint = @import("handler.zig").Endpoint;
+const libuv_io = @import("libuv_io.zig");
+
+/// A schema-validator schema for each part of the request to validate. Parts without one keep
+/// their raw type in `Request`.
+pub const Schemas = struct {
+    query_params: ?type = null,
+    path_params: ?type = null,
+    body: ?type = null,
+};
+
+fn QueryType(comptime schemas: Schemas) type {
+    const Q = schemas.query_params orelse return *const Fields;
+    if (!@hasDecl(Q, "parseFieldsLeaky"))
+        @compileError("query_params must be a schema-validator Schema, got " ++ @typeName(Q));
+    return Q.Type;
+}
+
+fn PathType(comptime schemas: Schemas) type {
+    const P = schemas.path_params orelse return *const Params;
+    if (!@hasDecl(P, "parseFieldsLeaky"))
+        @compileError("path_params must be a schema-validator Schema, got " ++ @typeName(P));
+    return P.Type;
+}
+
+fn BodyType(comptime schemas: Schemas) type {
+    const B = schemas.body orelse return ?[]const u8;
+    if (!@hasDecl(B, "parseJsonLeaky"))
+        @compileError("body must be a schema-validator validator, got " ++ @typeName(B));
+    const required = !@hasDecl(B, "required") or B.required;
+    const nullable = @hasDecl(B, "nullable") and B.nullable;
+    return if (required and !nullable) B.Type else ?B.Type;
+}
+
+/// The request a typed route's middlewares and callback receive. `query_params`, `path_params`
+/// and `body` have the types of their schemas; without a schema they are the raw values.
+pub fn TypedRequest(comptime RequestContext: type, comptime schemas: Schemas) type {
+    return struct {
+        const Self = @This();
+
+        method: []const u8,
+        path: []const u8,
+        version: []const u8,
+        query_params: QueryType(schemas),
+        path_params: PathType(schemas),
+        body: BodyType(schemas),
+        /// Shared with the router middlewares: what they set is here, what is set here they see
+        /// once `next` returns.
+        context: *RequestContext,
+        /// The body's media type without parameters, set when the route has `consumes`. Like
+        /// there, it is only set once the middlewares have run.
+        content_type: ?[]const u8 = null,
+        headers: *const Fields,
+
+        /// The first value of a header. `name` must be canonical (`Content-Length`).
+        pub fn getHeader(self: *const Self, name: []const u8) ?[]const u8 {
+            return self.headers.get(name);
+        }
+
+        /// Every value of a header, in order. `name` must be canonical.
+        pub fn getHeaders(self: *const Self, name: []const u8) ValueIterator {
+            return self.headers.getAll(name);
+        }
+    };
+}
+
+pub fn TypedMiddleware(comptime AppContext: type, comptime RequestContext: type, comptime schemas: Schemas) type {
+    const Req = TypedRequest(RequestContext, schemas);
+    const Act = TypedAction(AppContext, RequestContext, schemas);
+    if (AppContext == void)
+        return *const fn (std.Io, *Req, *Response, Act) anyerror!void
+    else
+        return *const fn (*AppContext, std.Io, *Req, *Response, Act) anyerror!void;
+}
+
+pub fn TypedCallback(comptime AppContext: type, comptime RequestContext: type, comptime schemas: Schemas) type {
+    const Req = TypedRequest(RequestContext, schemas);
+    if (AppContext == void)
+        return *const fn (std.Io, *Req, *Response) anyerror!void
+    else
+        return *const fn (*AppContext, std.Io, *Req, *Response) anyerror!void;
+}
+
+/// Runs a typed route's middlewares, then its callback. Like the router's `Action`, a
+/// middleware that does not call `next` ends the chain.
+pub fn TypedAction(comptime AppContext: type, comptime RequestContext: type, comptime schemas: Schemas) type {
+    return struct {
+        const Self = @This();
+        const Outer = GenericAction(AppContext, RequestContext);
+
+        io: std.Io,
+        request: *TypedRequest(RequestContext, schemas),
+        response: *Response,
+        app_context: *AppContext,
+        index: u8 = 0,
+        middleware_list: []const TypedMiddleware(AppContext, RequestContext, schemas),
+        callback: TypedCallback(AppContext, RequestContext, schemas),
+        /// The router's action that reached this route, for its config and checks.
+        outer: *const Outer,
+
+        pub fn next(self: Self) !void {
+            if (self.index == self.middleware_list.len) {
+                try self.outer.checkRoute();
+                self.request.content_type = self.outer.request.content_type;
+                if (self.outer.config.offload) {
+                    try libuv_io.offload(self.io, call, .{ self, libuv_io.threadedIo(self.io) });
+                } else {
+                    try call(self, self.io);
+                }
+                return;
+            }
+            const middleware = self.middleware_list[self.index];
+            var action = self;
+            action.index += 1;
+            try invoke(AppContext, middleware, self.app_context, .{ self.io, self.request, self.response, action });
+        }
+
+        fn call(self: Self, io: std.Io) anyerror!void {
+            return invoke(AppContext, self.callback, self.app_context, .{ io, self.request, self.response });
+        }
+    };
+}
+
+/// The types of a typed route, and constructors for its `Router.Handler`.
+pub fn Route(comptime AppContext: type, comptime RequestContext: type, comptime schemas: Schemas) type {
+    return struct {
+        pub const Request = TypedRequest(RequestContext, schemas);
+        pub const Action = TypedAction(AppContext, RequestContext, schemas);
+        pub const Middleware = TypedMiddleware(AppContext, RequestContext, schemas);
+        pub const Callback = TypedCallback(AppContext, RequestContext, schemas);
+        const RouterHandler = GenericRouter(AppContext, RequestContext).Handler;
+        const Outer = GenericAction(AppContext, RequestContext);
+
+        /// Like `Router.Handler`, with typed middlewares and callback.
+        pub const Handler = struct {
+            path: []const u8 = "",
+            method: ?std.http.Method = .GET,
+            callback: TypedCallback(AppContext, RequestContext, schemas),
+            /// Run after the routers' middlewares and the validation, for this handler only.
+            middlewares: []const TypedMiddleware(AppContext, RequestContext, schemas) = &.{},
+            config: RouteConfig = .{},
+        };
+
+        pub fn handler(comptime h: Handler) RouterHandler {
+            return .{ .path = h.path, .method = h.method, .endpoint = endpoint(h), .config = h.config };
+        }
+
+        pub fn get(comptime path: []const u8, comptime callback: TypedCallback(AppContext, RequestContext, schemas)) RouterHandler {
+            return handler(.{ .path = path, .method = .GET, .callback = callback });
+        }
+        pub fn post(comptime path: []const u8, comptime callback: TypedCallback(AppContext, RequestContext, schemas)) RouterHandler {
+            return handler(.{ .path = path, .method = .POST, .callback = callback });
+        }
+        pub fn put(comptime path: []const u8, comptime callback: TypedCallback(AppContext, RequestContext, schemas)) RouterHandler {
+            return handler(.{ .path = path, .method = .PUT, .callback = callback });
+        }
+        pub fn patch(comptime path: []const u8, comptime callback: TypedCallback(AppContext, RequestContext, schemas)) RouterHandler {
+            return handler(.{ .path = path, .method = .PATCH, .callback = callback });
+        }
+        pub fn delete(comptime path: []const u8, comptime callback: TypedCallback(AppContext, RequestContext, schemas)) RouterHandler {
+            return handler(.{ .path = path, .method = .DELETE, .callback = callback });
+        }
+
+        fn endpoint(comptime h: Handler) Endpoint(AppContext, RequestContext) {
+            return struct {
+                fn run(outer: Outer) anyerror!void {
+                    var request: TypedRequest(RequestContext, schemas) = undefined;
+                    if (!try parse(RequestContext, schemas, outer.request, outer.response, &request)) return;
+                    const action: TypedAction(AppContext, RequestContext, schemas) = .{
+                        .io = outer.io,
+                        .request = &request,
+                        .response = outer.response,
+                        .app_context = outer.app_context,
+                        .middleware_list = h.middlewares,
+                        .callback = h.callback,
+                        .outer = &outer,
+                    };
+                    try action.next();
+                }
+            }.run;
+        }
+    };
+}
+
+const Issue = struct {
+    location: []const u8,
+    path: []const u8,
+    message: []const u8,
+};
+
+fn parse(
+    comptime RequestContext: type,
+    comptime schemas: Schemas,
+    raw: *GenericRequest(RequestContext),
+    response: *Response,
+    out: *TypedRequest(RequestContext, schemas),
+) !bool {
+    const arena = response.arena.allocator();
+    var issues: std.ArrayList(Issue) = .empty;
+    var malformed = false;
+
+    out.* = .{
+        .method = raw.method,
+        .path = raw.path,
+        .version = raw.version,
+        .context = &raw.context,
+        .headers = &raw.headers,
+        .query_params = undefined,
+        .path_params = undefined,
+        .body = undefined,
+    };
+
+    if (schemas.query_params) |Q| {
+        const result = try Q.parseFieldsLeaky(arena, raw.query_params.list.items);
+        if (result.value) |v| out.query_params = v else try collect(arena, &issues, "query_params", result.issues());
+    } else out.query_params = &raw.query_params;
+
+    if (schemas.path_params) |P| {
+        const result = try P.parseFieldsLeaky(arena, raw.path_params.items());
+        if (result.value) |v| out.path_params = v else try collect(arena, &issues, "path_params", result.issues());
+    } else out.path_params = &raw.path_params;
+
+    if (schemas.body) |B| {
+        const body = raw.body orelse "";
+        if (body.len == 0) {
+            if (comptime @hasDecl(B, "required") and !B.required)
+                out.body = null
+            else
+                try issues.append(arena, .{ .location = "body", .path = "", .message = "is required" });
+        } else {
+            try checkJson(RequestContext, raw, response);
+            const result = try B.parseJsonLeaky(arena, body);
+            if (result.isValid()) {
+                out.body = if (@typeInfo(BodyType(schemas)) == .optional) result.value else result.value.?;
+            } else {
+                malformed = std.mem.eql(u8, result.issues()[0].message, invalid_json_message);
+                try collect(arena, &issues, "body", result.issues());
+            }
+        }
+    } else out.body = raw.body;
+
+    if (issues.items.len == 0) return true;
+    try reject(arena, response, if (malformed) 422 else 400, issues.items);
+    return false;
+}
+
+fn checkJson(comptime RequestContext: type, request: *GenericRequest(RequestContext), response: *Response) !void {
+    const value = request.getHeader("Content-Type") orelse "application/octet-stream";
+    _ = negotiation.matchContentType(&.{"application/json"}, value) catch |err| switch (err) {
+        error.Malformed => return HttpError.BadRequest,
+        error.Unsupported => {
+            if (std.mem.eql(u8, request.method, "POST")) try response.addHeader("Accept-Post", "application/json");
+            if (std.mem.eql(u8, request.method, "PATCH")) try response.addHeader("Accept-Patch", "application/json");
+            return HttpError.UnsupportedMediaType;
+        },
+    };
+}
+
+fn collect(arena: std.mem.Allocator, out: *std.ArrayList(Issue), location: []const u8, issues: anytype) !void {
+    for (issues) |issue| try out.append(arena, .{ .location = location, .path = issue.path, .message = issue.message });
+}
+
+const invalid_json_message = "must be valid JSON";
+
+/// 422 when the body is not valid JSON, 400 for every other issue.
+fn reject(arena: std.mem.Allocator, response: *Response, status: u16, issues: []const Issue) !void {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(.{ .errors = issues }, .{}, &out.writer);
+    response.status_code = status;
+    response.content_type = "application/json";
+    response.body = out.written();
+}
+
+const testing = std.testing;
+const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
+const TestRequestContext = struct { user: u32 = 0 };
+const RawRequest = GenericRequest(TestRequestContext);
+const OuterAction = GenericAction(void, TestRequestContext);
+
+const Search = sv.Schema(.{
+    .q = sv.String(.{ .min = 1 }),
+    .page = sv.Number(u32, .{ .required = false, .min = 1 }),
+}, .{});
+const UserPath = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
+const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 5 }) }, .{});
+
+const All = Route(void, TestRequestContext, .{ .query_params = Search, .path_params = UserPath, .body = NewName });
+
+const Seen = struct { page: ?u32, id: u32, name: [5]u8, name_len: usize, user: u32 };
+
+const Harness = struct {
+    arena: std.heap.ArenaAllocator,
+    request: RawRequest,
+    response: Response,
+
+    var seen: ?Seen = null;
+    var seen_by_middleware = false;
+
+    fn middleware(_: std.Io, request: *All.Request, _: *Response, action: All.Action) anyerror!void {
+        // Typed, with no cast: the id is a u32 here already.
+        seen_by_middleware = request.path_params.id > 0;
+        request.context.user = request.path_params.id * 10;
+        try action.next();
+    }
+
+    fn callback(_: std.Io, request: *All.Request, _: *Response) anyerror!void {
+        var s: Seen = .{ .page = request.query_params.page, .id = request.path_params.id, .name = undefined, .name_len = request.body.name.len, .user = request.context.user };
+        @memcpy(s.name[0..s.name_len], request.body.name);
+        seen = s;
+        try testing.expectEqualStrings("zig", request.query_params.q);
+        try testing.expectEqualStrings("application/json", request.getHeader("Content-Type").?);
+    }
+
+    const endpoint = All.handler(.{ .method = .PUT, .callback = callback, .middlewares = &.{middleware} }).endpoint.?;
+
+    fn run(self: *Harness, raw: []const u8, id: []const u8, body: ?[]const u8) !void {
+        self.arena = .init(testing.allocator);
+        const allocator = self.arena.allocator();
+        self.response = Response.init(allocator);
+        self.request = RawRequest.init(allocator);
+        self.request.context = .{};
+        try self.request.parseRequest(try allocator.dupe(u8, raw), test_allowed_methods);
+        self.request.path_params.fields[0] = .{ .name = "id", .value = id };
+        self.request.path_params.len = 1;
+        self.request.body = body;
+
+        seen = null;
+        seen_by_middleware = false;
+        const action: OuterAction = .{
+            .io = testing.io,
+            .request = &self.request,
+            .response = &self.response,
+            .index = 0,
+            .app_context = undefined,
+            .middleware_list = &.{},
+            .endpoint = endpoint,
+        };
+        try action.next();
+    }
+
+    fn deinit(self: *Harness) void {
+        self.arena.deinit();
+    }
+};
+
+const json_put = "PUT /users/7?q=zig&page=2 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n";
+
+test "Request has the schemas' types, and the raw ones without a schema" {
+    try testing.expectEqual(Search.Type, @FieldType(All.Request, "query_params"));
+    try testing.expectEqual(UserPath.Type, @FieldType(All.Request, "path_params"));
+    try testing.expectEqual(NewName.Type, @FieldType(All.Request, "body"));
+    const Plain = TypedRequest(void, .{});
+    try testing.expectEqual(*const Fields, @FieldType(Plain, "query_params"));
+    try testing.expectEqual(*const Params, @FieldType(Plain, "path_params"));
+    try testing.expectEqual(?[]const u8, @FieldType(Plain, "body"));
+    try testing.expectEqual(?NewName.Type, @FieldType(TypedRequest(void, .{ .body = sv.Schema(NewName, .{ .required = false }) }), "body"));
+    try testing.expect(TypedRequest(void, .{ .body = NewName }) == TypedRequest(void, .{ .body = NewName }));
+}
+
+test "valid input reaches the typed middlewares and the handler" {
+    var h: Harness = undefined;
+    try h.run(json_put, "7", "{\"name\": \"Ana\"}");
+    defer h.deinit();
+    try testing.expect(Harness.seen_by_middleware);
+    const seen = Harness.seen.?;
+    try testing.expectEqual(@as(?u32, 2), seen.page);
+    try testing.expectEqual(@as(u32, 7), seen.id);
+    try testing.expectEqualStrings("Ana", seen.name[0..seen.name_len]);
+    try testing.expectEqual(@as(u16, 200), h.response.status_code);
+    // The context is the pooled request's: router middlewares see what typed ones set.
+    try testing.expectEqual(@as(u32, 70), seen.user);
+    try testing.expectEqual(@as(u32, 70), h.request.context.user);
+}
+
+test "every invalid part is reported in one 400" {
+    var h: Harness = undefined;
+    try h.run("PUT /users/0?page=x HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "0", "{\"name\": \"too long\"}");
+    defer h.deinit();
+    try testing.expect(Harness.seen == null);
+    try testing.expect(!Harness.seen_by_middleware);
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqualStrings("application/json", h.response.content_type.?);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"query_params","path":"q","message":"is required"},{"location":"query_params","path":"page","message":"must be a number"},{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at most 5 characters"}]}
+    , h.response.body.?);
+}
+
+test "malformed JSON is a 422" {
+    var h: Harness = undefined;
+    try h.run(json_put, "7", "{\"name\": ");
+    defer h.deinit();
+    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"must be valid JSON"}]}
+    , h.response.body.?);
+}
+
+test "malformed JSON is a 422 even with other issues" {
+    var h: Harness = undefined;
+    try h.run("PUT /users/0 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "0", "{");
+    defer h.deinit();
+    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, h.response.body.?, "\"location\""));
+}
+
+test "valid JSON of the wrong shape is a 400" {
+    var h: Harness = undefined;
+    try h.run(json_put, "7", "[1]");
+    defer h.deinit();
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"must be an object"}]}
+    , h.response.body.?);
+}
+
+test "a missing required body is reported" {
+    var h: Harness = undefined;
+    try h.run(json_put, "7", null);
+    defer h.deinit();
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"is required"}]}
+    , h.response.body.?);
+}
+
+test "a body that is not JSON is a 415" {
+    var h: Harness = undefined;
+    try testing.expectError(HttpError.UnsupportedMediaType, h.run(
+        "PUT /users/7?q=zig HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\n",
+        "7",
+        "{\"name\": \"Ana\"}",
+    ));
+    h.deinit();
+}
+
+test "an optional body may be missing; parts without a schema stay raw" {
+    const Opt = Route(void, void, .{ .body = sv.Schema(NewName, .{ .required = false }) });
+    const S = struct {
+        var body: ?NewName.Type = undefined;
+        var page: ?[]const u8 = null;
+        fn callback(_: std.Io, request: *Opt.Request, _: *Response) anyerror!void {
+            body = request.body;
+            page = request.query_params.get("page");
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    var request = GenericRequest(void).init(arena.allocator());
+    try request.parseRequest(try arena.allocator().dupe(u8, "GET /x?page=3 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    const action: GenericAction(void, void) = .{
+        .io = testing.io,
+        .request = &request,
+        .response = &response,
+        .index = 0,
+        .app_context = undefined,
+        .middleware_list = &.{},
+        .endpoint = Opt.get("/x", S.callback).endpoint.?,
+    };
+    try action.next();
+    try testing.expectEqual(@as(?NewName.Type, null), S.body);
+    try testing.expectEqualStrings("3", S.page.?);
+}
+
+test "a typed middleware that does not call next ends the chain" {
+    const R = Route(void, void, .{ .path_params = UserPath });
+    const S = struct {
+        var called = false;
+        fn stop(_: std.Io, _: *R.Request, response: *Response, _: R.Action) anyerror!void {
+            response.status_code = 403;
+        }
+        fn callback(_: std.Io, _: *R.Request, _: *Response) anyerror!void {
+            called = true;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    var request = GenericRequest(void).init(arena.allocator());
+    try request.parseRequest(try arena.allocator().dupe(u8, "GET /u/1 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    request.path_params.fields[0] = .{ .name = "id", .value = "1" };
+    request.path_params.len = 1;
+    const action: GenericAction(void, void) = .{
+        .io = testing.io,
+        .request = &request,
+        .response = &response,
+        .index = 0,
+        .app_context = undefined,
+        .middleware_list = &.{},
+        .endpoint = R.handler(.{ .callback = S.callback, .middlewares = &.{S.stop} }).endpoint.?,
+    };
+    try action.next();
+    try testing.expect(!S.called);
+    try testing.expectEqual(@as(u16, 403), response.status_code);
+}
+
+test "typed routes with an app context" {
+    const App = struct { hits: u32 = 0 };
+    const R = Route(App, void, .{ .path_params = UserPath });
+    const S = struct {
+        fn mw(app: *App, _: std.Io, request: *R.Request, _: *Response, action: R.Action) anyerror!void {
+            app.hits += request.path_params.id;
+            try action.next();
+        }
+        fn callback(app: *App, _: std.Io, request: *R.Request, _: *Response) anyerror!void {
+            app.hits += request.path_params.id;
+        }
+    };
+    var app: App = .{};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    var request = GenericRequest(void).init(arena.allocator());
+    try request.parseRequest(try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    request.path_params.fields[0] = .{ .name = "id", .value = "4" };
+    request.path_params.len = 1;
+    const action: GenericAction(App, void) = .{
+        .io = testing.io,
+        .request = &request,
+        .response = &response,
+        .index = 0,
+        .app_context = &app,
+        .middleware_list = &.{},
+        .endpoint = R.handler(.{ .callback = S.callback, .middlewares = &.{S.mw} }).endpoint.?,
+    };
+    try action.next();
+    try testing.expectEqual(@as(u32, 8), app.hits);
+}

@@ -3,6 +3,7 @@ const GenericRequest = @import("http/request.zig").GenericRequest;
 const Response = @import("http/response.zig").Response;
 const Middleware = @import("handler.zig").Middleware;
 const Callback = @import("handler.zig").Callback;
+const Endpoint = @import("handler.zig").Endpoint;
 const invoke = @import("handler.zig").invoke;
 const negotiation = @import("http/negotiation.zig");
 const HttpError = @import("http/http_error.zig").HttpError;
@@ -23,40 +24,40 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
         allow: []const u8 = "",
         app_context: *AppContext,
         middleware_list: []const Middleware(AppContext, RequestContext),
-        callback: CallbackFn,
+        /// Runs once every middleware has called `next`.
+        endpoint: Endpoint(AppContext, RequestContext),
         /// The matched route's config; `consumes` and `produces` are checked once the middlewares have run.
         config: *const ResolvedRouteConfig = &ResolvedRouteConfig.default,
 
         pub fn next(self: Self) !void {
-            if (self.index == self.middleware_list.len) {
-                {
-                    if (self.config.consumes.len > 0) try self.checkContentType();
-                    if (self.config.produces.len > 0) try self.negotiate();
-                }
-                if (self.config.offload) {
-                    try libuv_io.offload(self.io, invokeCallback, .{ self, libuv_io.threadedIo(self.io) });
-                } else {
-                    try self.invokeCallback(self.io);
-                }
-            } else {
-                const middleware = self.middleware_list[self.index];
-                const action: Self = .{
-                    .io = self.io,
-                    .index = self.index + 1,
-                    .request = self.request,
-                    .response = self.response,
-                    .app_context = self.app_context,
-                    .middleware_list = self.middleware_list,
-                    .callback = self.callback,
-                    .allow = self.allow,
-                    .config = self.config,
-                };
-                try invoke(AppContext, middleware, self.app_context, .{ self.io, self.request, self.response, action });
-            }
+            if (self.index == self.middleware_list.len) return self.endpoint(self);
+            const middleware = self.middleware_list[self.index];
+            var action = self;
+            action.index += 1;
+            try invoke(AppContext, middleware, self.app_context, .{ self.io, self.request, self.response, action });
         }
 
-        fn invokeCallback(self: Self, io: std.Io) anyerror!void {
-            return invoke(AppContext, self.callback, self.app_context, .{ io, self.request, self.response });
+        pub fn fromCallback(comptime callback: CallbackFn) Endpoint(AppContext, RequestContext) {
+            return struct {
+                fn run(self: Self) anyerror!void {
+                    try self.checkRoute();
+                    if (self.config.offload) {
+                        try libuv_io.offload(self.io, call, .{ self, libuv_io.threadedIo(self.io) });
+                    } else {
+                        try call(self, self.io);
+                    }
+                }
+
+                fn call(self: Self, io: std.Io) anyerror!void {
+                    return invoke(AppContext, callback, self.app_context, .{ io, self.request, self.response });
+                }
+            }.run;
+        }
+
+        /// The route's `consumes` and `produces` checks, run right before its handler.
+        pub fn checkRoute(self: Self) !void {
+            if (self.config.consumes.len > 0) try self.checkContentType();
+            if (self.config.produces.len > 0) try self.negotiate();
         }
 
         fn negotiate(self: Self) !void {
@@ -132,7 +133,7 @@ test "GenericAction with void AppContext calls callback when no middlewares" {
         .index = 0,
         .app_context = undefined,
         .middleware_list = &.{},
-        .callback = callback,
+        .endpoint = GenericAction(AppContext, TestRequestContext).fromCallback(callback),
     };
 
     try action.next();
@@ -188,7 +189,7 @@ test "should return early if middleware does not call next()" {
         .index = 0,
         .app_context = undefined,
         .middleware_list = &middlewares,
-        .callback = callback,
+        .endpoint = Action.fromCallback(callback),
     };
 
     try action.next();
@@ -257,7 +258,7 @@ test "should call middlewares in order" {
         .index = 0,
         .app_context = undefined,
         .middleware_list = &middlewares,
-        .callback = callback,
+        .endpoint = Action.fromCallback(callback),
     };
 
     try action.next();
@@ -291,7 +292,7 @@ test "error raised by callback is captured" {
         .index = 0,
         .app_context = undefined,
         .middleware_list = &.{},
-        .callback = callback,
+        .endpoint = GenericAction(AppContext, TestRequestContext).fromCallback(callback),
     };
 
     try testing.expectError(error.TestError, action.next());
