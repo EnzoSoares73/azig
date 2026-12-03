@@ -538,12 +538,12 @@ const router: azig.Router = .{
     },
 };
 
-fn ownAccountOnly(_: std.Io, request: *Rename.Request, _: *azig.Response, action: Rename.Action) !void {
+fn ownAccountOnly(_: std.Io, request: *Rename.Request, _: *Rename.Response, action: Rename.Action) !void {
     if (request.path_params.id != currentUser(request)) return error.Forbidden;
     try action.next();
 }
 
-fn renameUser(_: std.Io, request: *Rename.Request, response: *azig.Response) !void {
+fn renameUser(_: std.Io, request: *Rename.Request, response: *Rename.Response) !void {
     const id: u32 = request.path_params.id;
     const notify: ?bool = request.query_params.notify;
     const name: []const u8 = request.body.name;
@@ -564,6 +564,39 @@ fn renameUser(_: std.Io, request: *Rename.Request, response: *azig.Response) !vo
   ```json
   {"errors":[{"location":"path_params","path":"id","message":"must be at least 1"}]}
   ```
+
+### Typed responses
+
+A typed route's middlewares and handler always take a `*Route.Response`. Without a `response`
+schema it is `azig.Response`; with one, its `body` has the schema's type and is sent as JSON:
+
+```zig
+const GetUser = azig.Route(.{
+    .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
+    .response = sv.Schema(.{
+        .id = sv.Number(u32, .{}),
+        .name = sv.String(.{}),
+        .nickname = sv.String(.{ .required = false }),
+    }, .{}),
+});
+
+fn getUser(_: std.Io, request: *GetUser.Request, response: *GetUser.Response) !void {
+    response.body = .{ .id = request.path_params.id, .name = "Ana" };
+}
+```
+
+* `body` is the only body the route can send. `status_code`, `addHeader`, `setHeader`, `headers`
+  and `arena` work as on `azig.Response`.
+* The body is sent once the route's middlewares and handler return, so a middleware that ends the
+  chain can set it too. Returning an error sends the error response instead, without a body.
+* A body the schema requires but that is never set is a `500`, and a warning is logged. When the
+  schema is not `required`, or is `nullable`, leaving it `null` sends no body (e.g. with a `204`).
+* The route's `produces` defaults to `application/json`, so a request whose `Accept` rules
+  JSON out gets a `406`. Setting `produces` to anything other than JSON does not compile; an
+  empty list turns negotiation off.
+* Fields that are `null` are sent as `null`.
+* Debug builds also check the body against the schema's constraints (`min`, `max`, `regex`, ...).
+  A body that breaks them is a `500`, and each issue is logged. Other builds only rely on its type.
 
 See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for every validator and
 its options.

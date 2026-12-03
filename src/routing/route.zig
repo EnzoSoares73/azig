@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sv = @import("schema_validator");
 const Response = @import("../http/response.zig").Response;
 const GenericRequest = @import("../http/request.zig").GenericRequest;
@@ -20,7 +21,90 @@ pub const Schemas = struct {
     query_params: ?type = null,
     path_params: ?type = null,
     body: ?type = null,
+    response: ?type = null,
 };
+
+const logger = std.log.scoped(.route);
+
+fn ResponseType(comptime schemas: Schemas) type {
+    return if (schemas.response) |R| TypedResponse(R) else Response;
+}
+
+pub fn TypedResponse(comptime R: type) type {
+    if (!@hasDecl(R, "Type"))
+        @compileError("response must be a schema-validator validator, got " ++ @typeName(R));
+    const required = (!@hasDecl(R, "required") or R.required) and !(@hasDecl(R, "nullable") and R.nullable);
+
+    return struct {
+        const Self = @This();
+
+        pub const body_required = required;
+
+        status_code: u16,
+        /// Must be set when `body_required`, or the response is a 500.
+        body: ?R.Type = null,
+        headers: *Fields,
+        arena: *std.heap.ArenaAllocator,
+
+        fn init(raw: *Response) Self {
+            return .{ .status_code = raw.status_code, .headers = &raw.headers, .arena = &raw.arena };
+        }
+
+        pub fn addHeader(self: *Self, name: []const u8, value: []const u8) !void {
+            try Response.validateHeader(name, value);
+            try self.headers.append(name, value);
+        }
+
+        pub fn setHeader(self: *Self, name: []const u8, value: []const u8) !void {
+            try Response.validateHeader(name, value);
+            try self.headers.put(name, value);
+        }
+
+        fn finish(self: *const Self, raw: *Response, method: []const u8, path: []const u8) !void {
+            raw.status_code = self.status_code;
+            const value = self.body orelse {
+                if (required) {
+                    logger.warn("{s} {s}: no response body was set, though the response schema requires one", .{ method, path });
+                    return HttpError.InternalServerError;
+                }
+                raw.body = null;
+                return;
+            };
+            if (comptime check_constraints) try checkConstraints(raw.arena.allocator(), value, method, path);
+            var out: std.Io.Writer.Allocating = .init(raw.arena.allocator());
+            try R.stringify(value, .{}, &out.writer);
+            raw.body = out.written();
+            raw.content_type = json_media_type;
+        }
+
+        const check_constraints = builtin.mode == .debug;
+
+        fn checkConstraints(arena: std.mem.Allocator, value: R.Type, method: []const u8, path: []const u8) !void {
+            const result = try R.validateLeaky(arena, value);
+            if (result.isValid()) return;
+            for (result.issues()) |issue| {
+                logger.warn("{s} {s}: the response body does not match its schema: {s}{s}{s}", .{
+                    method, path, issue.path, if (issue.path.len > 0) " " else "", issue.message,
+                });
+            }
+            return HttpError.InternalServerError;
+        }
+    };
+}
+
+const json_media_type = "application/json";
+
+fn responseConfig(comptime schemas: Schemas, comptime config: RouteConfig, comptime path: []const u8) RouteConfig {
+    if (schemas.response == null) return config;
+    var out = config;
+    if (config.produces) |produces| {
+        for (produces) |media_type| {
+            if (!std.ascii.eqlIgnoreCase(media_type, json_media_type))
+                @compileError("route " ++ path ++ ": a response schema is sent as " ++ json_media_type ++ ", so produces cannot offer \"" ++ media_type ++ "\"");
+        }
+    } else out.produces = &.{json_media_type};
+    return out;
+}
 
 fn QueryType(comptime schemas: Schemas) type {
     const Q = schemas.query_params orelse return *const Fields;
@@ -77,19 +161,21 @@ pub fn TypedRequest(comptime RequestContext: type, comptime schemas: Schemas) ty
 
 pub fn TypedMiddleware(comptime AppContext: type, comptime RequestContext: type, comptime schemas: Schemas) type {
     const Req = TypedRequest(RequestContext, schemas);
+    const Res = ResponseType(schemas);
     const Act = TypedAction(AppContext, RequestContext, schemas);
     if (AppContext == void)
-        return *const fn (std.Io, *Req, *Response, Act) anyerror!void
+        return *const fn (std.Io, *Req, *Res, Act) anyerror!void
     else
-        return *const fn (*AppContext, std.Io, *Req, *Response, Act) anyerror!void;
+        return *const fn (*AppContext, std.Io, *Req, *Res, Act) anyerror!void;
 }
 
 pub fn TypedCallback(comptime AppContext: type, comptime RequestContext: type, comptime schemas: Schemas) type {
     const Req = TypedRequest(RequestContext, schemas);
+    const Res = ResponseType(schemas);
     if (AppContext == void)
-        return *const fn (std.Io, *Req, *Response) anyerror!void
+        return *const fn (std.Io, *Req, *Res) anyerror!void
     else
-        return *const fn (*AppContext, std.Io, *Req, *Response) anyerror!void;
+        return *const fn (*AppContext, std.Io, *Req, *Res) anyerror!void;
 }
 
 /// Runs a typed route's middlewares, then its callback. Like the router's `Action`, a
@@ -101,7 +187,7 @@ pub fn TypedAction(comptime AppContext: type, comptime RequestContext: type, com
 
         io: std.Io,
         request: *TypedRequest(RequestContext, schemas),
-        response: *Response,
+        response: *ResponseType(schemas),
         app_context: *AppContext,
         index: u8 = 0,
         middleware_list: []const TypedMiddleware(AppContext, RequestContext, schemas),
@@ -139,6 +225,8 @@ pub fn Route(comptime AppContext: type, comptime RequestContext: type, comptime 
         pub const Action = TypedAction(AppContext, RequestContext, schemas);
         pub const Middleware = TypedMiddleware(AppContext, RequestContext, schemas);
         pub const Callback = TypedCallback(AppContext, RequestContext, schemas);
+        pub const Response = ResponseType(schemas);
+        pub const route_schemas = schemas;
         const RouterHandler = GenericRouter(AppContext, RequestContext).Handler;
         const Outer = GenericAction(AppContext, RequestContext);
 
@@ -153,7 +241,7 @@ pub fn Route(comptime AppContext: type, comptime RequestContext: type, comptime 
         };
 
         pub fn handler(comptime h: Handler) RouterHandler {
-            return .{ .path = h.path, .method = h.method, .endpoint = endpoint(h), .config = h.config };
+            return .{ .path = h.path, .method = h.method, .endpoint = endpoint(h), .config = responseConfig(schemas, h.config, h.path) };
         }
 
         pub fn get(comptime path: []const u8, comptime callback: TypedCallback(AppContext, RequestContext, schemas)) RouterHandler {
@@ -177,16 +265,18 @@ pub fn Route(comptime AppContext: type, comptime RequestContext: type, comptime 
                 fn run(outer: Outer) anyerror!void {
                     var request: TypedRequest(RequestContext, schemas) = undefined;
                     if (!try parse(RequestContext, schemas, outer.request, outer.response, &request)) return;
+                    var typed = if (comptime schemas.response != null) ResponseType(schemas).init(outer.response) else {};
                     const action: TypedAction(AppContext, RequestContext, schemas) = .{
                         .io = outer.io,
                         .request = &request,
-                        .response = outer.response,
+                        .response = if (comptime schemas.response != null) &typed else outer.response,
                         .app_context = outer.app_context,
                         .middleware_list = h.middlewares,
                         .callback = h.callback,
                         .outer = &outer,
                     };
                     try action.next();
+                    if (comptime schemas.response != null) try typed.finish(outer.response, outer.request.method, outer.request.path);
                 }
             }.run;
         }
@@ -534,4 +624,138 @@ test "typed routes with an app context" {
     };
     try action.next();
     try testing.expectEqual(@as(u32, 8), app.hits);
+}
+
+const UserOut = sv.Schema(.{
+    .id = sv.Number(u32, .{}),
+    .name = sv.String(.{}),
+    .nickname = sv.String(.{ .required = false }),
+    .tags = sv.Array(sv.String(.{}), .{}),
+}, .{});
+
+fn runTyped(endpoint: Endpoint(void, void), raw: []const u8, arena: std.mem.Allocator, response: *Response) !void {
+    var request = GenericRequest(void).init(arena);
+    try request.parseRequest(try arena.dupe(u8, raw), test_allowed_methods);
+    const action: GenericAction(void, void) = .{
+        .io = testing.io,
+        .request = &request,
+        .response = response,
+        .index = 0,
+        .app_context = undefined,
+        .middleware_list = &.{},
+        .endpoint = endpoint,
+    };
+    try action.next();
+}
+
+test "a response schema gives the route a typed response, sent as JSON" {
+    const R = Route(void, void, .{ .response = UserOut });
+    try testing.expectEqual(?UserOut.Type, @FieldType(R.Response, "body"));
+    try testing.expect(R.Response.body_required);
+    try testing.expectEqual(Response, Route(void, void, .{}).Response);
+    try testing.expect(!Route(void, void, .{ .response = sv.Schema(UserOut, .{ .nullable = true }) }).Response.body_required);
+
+    const S = struct {
+        fn callback(_: std.Io, _: *R.Request, response: *R.Response) anyerror!void {
+            response.status_code = 201;
+            try response.addHeader("Location", "/u/7");
+            response.body = .{ .id = 7, .name = "Ana", .tags = &.{ "a", "b" } };
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    try runTyped(R.get("/u", S.callback).endpoint.?, "GET /u HTTP/1.1\r\nHost: x\r\n\r\n", arena.allocator(), &response);
+    try testing.expectEqual(@as(u16, 201), response.status_code);
+    try testing.expectEqualStrings("/u/7", response.headers.get("Location").?);
+    try testing.expectEqualStrings("application/json", response.content_type.?);
+    try testing.expectEqualStrings(
+        \\{"id":7,"name":"Ana","nickname":null,"tags":["a","b"]}
+    , response.body.?);
+}
+
+test "a typed middleware can set the body and end the chain" {
+    const R = Route(void, void, .{ .response = UserOut });
+    const S = struct {
+        var called = false;
+        fn cached(_: std.Io, _: *R.Request, response: *R.Response, _: R.Action) anyerror!void {
+            response.body = .{ .id = 1, .name = "cached", .tags = &.{} };
+        }
+        fn callback(_: std.Io, _: *R.Request, _: *R.Response) anyerror!void {
+            called = true;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    const endpoint = R.handler(.{ .callback = S.callback, .middlewares = &.{S.cached} }).endpoint.?;
+    try runTyped(endpoint, "GET /u HTTP/1.1\r\nHost: x\r\n\r\n", arena.allocator(), &response);
+    try testing.expect(!S.called);
+    try testing.expectEqualStrings(
+        \\{"id":1,"name":"cached","nickname":null,"tags":[]}
+    , response.body.?);
+}
+
+test "a required response body that is never set is a 500" {
+    const R = Route(void, void, .{ .response = UserOut });
+    const S = struct {
+        fn callback(_: std.Io, _: *R.Request, _: *R.Response) anyerror!void {}
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    try testing.expectError(HttpError.InternalServerError, runTyped(R.get("/u", S.callback).endpoint.?, "GET /u HTTP/1.1\r\nHost: x\r\n\r\n", arena.allocator(), &response));
+}
+
+test "an optional response body left null sends no body" {
+    const R = Route(void, void, .{ .response = sv.Schema(UserOut, .{ .required = false }) });
+    const S = struct {
+        fn callback(_: std.Io, _: *R.Request, response: *R.Response) anyerror!void {
+            response.status_code = 204;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    try runTyped(R.get("/u", S.callback).endpoint.?, "GET /u HTTP/1.1\r\nHost: x\r\n\r\n", arena.allocator(), &response);
+    try testing.expectEqual(@as(u16, 204), response.status_code);
+    try testing.expect(response.body == null);
+}
+
+test "debug builds check the response body against the schema's constraints" {
+    if (builtin.mode != .debug) return error.SkipZigTest;
+    const R = Route(void, void, .{ .response = sv.Schema(.{
+        .name = sv.String(.{ .min = 1 }),
+        .items = sv.Array(sv.Number(u8, .{ .max = 9 }), .{}),
+    }, .{}) });
+    const S = struct {
+        var name: []const u8 = "";
+        fn callback(_: std.Io, _: *R.Request, response: *R.Response) anyerror!void {
+            response.body = .{ .name = name, .items = &.{ 1, 2 } };
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    const endpoint = R.get("/u", S.callback).endpoint.?;
+    const raw = "GET /u HTTP/1.1\r\nHost: x\r\n\r\n";
+    S.name = "";
+    try testing.expectError(HttpError.InternalServerError, runTyped(endpoint, raw, arena.allocator(), &response));
+    S.name = "ok";
+    try runTyped(endpoint, raw, arena.allocator(), &response);
+    try testing.expectEqualStrings(
+        \\{"name":"ok","items":[1,2]}
+    , response.body.?);
+}
+
+test "a response schema makes the route produce JSON" {
+    const R = Route(void, void, .{ .response = UserOut });
+    const S = struct {
+        fn callback(_: std.Io, _: *R.Request, _: *R.Response) anyerror!void {}
+    };
+    const produces = R.get("/u", S.callback).config.produces.?;
+    try testing.expectEqual(@as(usize, 1), produces.len);
+    try testing.expectEqualStrings("application/json", produces[0]);
+    const off = R.handler(.{ .callback = S.callback, .config = .{ .produces = &.{} } });
+    try testing.expectEqual(@as(usize, 0), off.config.produces.?.len);
 }

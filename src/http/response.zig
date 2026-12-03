@@ -60,7 +60,7 @@ pub const Response = struct {
         try self.headers.put(name, value);
     }
 
-    fn validateHeader(name: []const u8, value: []const u8) Error!void {
+    pub fn validateHeader(name: []const u8, value: []const u8) Error!void {
         if (!http_header.isValidName(name) or !http_header.isValidValue(value)) {
             return Error.InvalidHeader;
         }
