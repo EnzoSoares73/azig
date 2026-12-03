@@ -1,14 +1,14 @@
 const std = @import("std");
-const GenericRequest = @import("http/request.zig").GenericRequest;
-const Response = @import("http/response.zig").Response;
+const GenericRequest = @import("../http/request.zig").GenericRequest;
+const Response = @import("../http/response.zig").Response;
 const Middleware = @import("handler.zig").Middleware;
 const Callback = @import("handler.zig").Callback;
 const Endpoint = @import("handler.zig").Endpoint;
 const invoke = @import("handler.zig").invoke;
-const negotiation = @import("http/negotiation.zig");
-const HttpError = @import("http/http_error.zig").HttpError;
+const negotiation = @import("../http/negotiation.zig");
+const HttpError = @import("../http/http_error.zig").HttpError;
 const ResolvedRouteConfig = @import("router.zig").ResolvedRouteConfig;
-const libuv_io = @import("libuv_io.zig");
+const libuv_io = @import("../io/libuv.zig");
 
 pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) type {
     const Request = GenericRequest(RequestContext);
@@ -26,7 +26,7 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
         middleware_list: []const Middleware(AppContext, RequestContext),
         /// Runs once every middleware has called `next`.
         endpoint: Endpoint(AppContext, RequestContext),
-        /// The matched route's config; `consumes` and `produces` are checked once the middlewares have run.
+        /// `consumes` and `produces` are checked after the middlewares run.
         config: *const ResolvedRouteConfig = &ResolvedRouteConfig.default,
 
         pub fn next(self: Self) !void {
@@ -82,7 +82,6 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
             self.request.content_type = negotiation.matchContentType(self.config.consumes, value) catch |err| switch (err) {
                 error.Malformed => return HttpError.BadRequest,
                 error.Unsupported => {
-                    // Tell the client what it may send instead.
                     const method = self.request.method;
                     if (std.mem.eql(u8, method, "POST")) try self.response.addHeader("Accept-Post", self.config.consumes_header);
                     if (std.mem.eql(u8, method, "PATCH")) try self.response.addHeader("Accept-Patch", self.config.consumes_header);

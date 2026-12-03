@@ -1,24 +1,41 @@
+//! Unit test root: every source file must be listed here. End-to-end tests are in `test/`.
+
 const std = @import("std");
 
 test {
-    _ = @import("server/server.zig");
-    _ = @import("http/response.zig");
-    _ = @import("http/request.zig");
-    _ = @import("action.zig");
-    _ = @import("pools/reuse_pool.zig");
+    _ = @import("azig.zig");
+    _ = @import("config.zig");
+    _ = @import("constants.zig");
+    _ = @import("util.zig");
+
     _ = @import("http/fields.zig");
     _ = @import("http/header.zig");
-    _ = @import("http/negotiation.zig");
     _ = @import("http/http_error.zig");
-    _ = @import("pools/sync.zig");
-    _ = @import("pools/offload_pool.zig");
-    _ = @import("libuv_io.zig");
-    _ = @import("router.zig");
+    _ = @import("http/negotiation.zig");
+    _ = @import("http/request.zig");
+    _ = @import("http/request_test.zig");
+    _ = @import("http/response.zig");
+
+    _ = @import("io/fiber.zig");
+    _ = @import("io/libuv.zig");
+    _ = @import("io/libuv_test.zig");
+    _ = @import("io/offload_pool.zig");
+    _ = @import("io/sync.zig");
+    _ = @import("io/tcp.zig");
+
     _ = @import("middlewares/cors.zig");
-    _ = @import("route.zig");
+
+    _ = @import("pools/reuse_pool.zig");
+
+    _ = @import("routing/action.zig");
+    _ = @import("routing/handler.zig");
+    _ = @import("routing/route.zig");
+    _ = @import("routing/router.zig");
+
+    _ = @import("server/server.zig");
+    _ = @import("server/sockets.zig");
     _ = @import("server/supervisor.zig");
-    _ = @import("util.zig");
-    _ = @import("handler.zig");
+    _ = @import("server/worker.zig");
 
     std.testing.refAllDecls(@This());
 }

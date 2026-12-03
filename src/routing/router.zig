@@ -3,12 +3,12 @@ const Middleware = @import("handler.zig").Middleware;
 const Callback = @import("handler.zig").Callback;
 const Endpoint = @import("handler.zig").Endpoint;
 const GenericAction = @import("action.zig").GenericAction;
-const comptimeJoin = @import("util.zig").comptimeJoin;
-const Response = @import("http/response.zig").Response;
-const GenericRequest = @import("http/request.zig").GenericRequest;
-const negotiation = @import("http/negotiation.zig");
-const Field = @import("http/fields.zig").Field;
-const ValueIterator = @import("http/fields.zig").ValueIterator;
+const comptimeJoin = @import("../util.zig").comptimeJoin;
+const Response = @import("../http/response.zig").Response;
+const GenericRequest = @import("../http/request.zig").GenericRequest;
+const negotiation = @import("../http/negotiation.zig");
+const Field = @import("../http/fields.zig").Field;
+const ValueIterator = @import("../http/fields.zig").ValueIterator;
 
 /// Maximum number of `:param` segments a single route may capture.
 pub const max_params = 8;
@@ -38,7 +38,7 @@ pub const Params = struct {
     }
 };
 
-/// Per-route settings
+/// Per-route settings; set on a router or handler, inherited and overridden down the tree.
 pub const RouteConfig = struct {
     /// The status a response starts with, before middlewares and the handler run. Defaults to 200.
     status: ?std.http.Status = null,
@@ -131,8 +131,7 @@ pub fn GenericRouter(comptime AppContext: type, comptime RequestContext: type) t
             method: ?std.http.Method = .GET,
             /// Set this, or build the handler with `Route(schemas)` for typed input.
             callback: ?CallbackFn = null,
-            /// Set by `Route(schemas)`: validates the input, then runs its typed middlewares
-            /// and callback. Not meant to be set by hand.
+            /// Set by `Route(schemas)`; not meant to be set by hand.
             endpoint: ?EndpointFn = null,
             /// Run after the routers' middlewares, for this handler only.
             middlewares: []const MiddlewareFn = &.{},
@@ -348,7 +347,6 @@ pub fn GenericRouter(comptime AppContext: type, comptime RequestContext: type) t
             param: ?struct { name: []const u8, child: u16 },
             /// One per method, or a single one with a `null` method.
             entries: []const Entry,
-            /// `Allow` header value for this path.
             allow: []const u8,
             /// Middlewares (from the root down) that every router mounted on this node shares, if any.
             mount: ?[]const MiddlewareFn,
@@ -482,9 +480,8 @@ pub fn GenericRouter(comptime AppContext: type, comptime RequestContext: type) t
             return cur;
         }
 
-        /// Records that a router whose middlewares are `mws` covers the paths below `n`. When
-        /// several routers cover the same node (a router without a path, or "/a/b" next to "/a"
-        /// then "/b"), misses there run only the middlewares they all share.
+        /// When several routers cover the same node, misses there run only the middlewares
+        /// they all share.
         fn mount(comptime n: *BuildNode, comptime mws: []const MiddlewareFn) void {
             const existing = n.mount orelse {
                 n.mount = mws;
@@ -575,7 +572,7 @@ pub fn GenericRouter(comptime AppContext: type, comptime RequestContext: type) t
 
 const testing = std.testing;
 const TestRouter = GenericRouter(void, void);
-const TestRequest = @import("http/request.zig").GenericRequest(void);
+const TestRequest = @import("../http/request.zig").GenericRequest(void);
 const TestAction = @import("action.zig").GenericAction(void, void);
 
 fn cb(comptime tag: u8) Callback(void, void) {
@@ -669,7 +666,6 @@ test "router: unknown paths are not found" {
 }
 
 test "router: a miss runs the middlewares of the deepest router the path is under" {
-    // Root: [testMiddleware]; "/api/v1": [testMiddleware, testMiddleware2].
     try testing.expectEqual(@as(usize, 1), TestCompiled.miss("/nope").middlewares.len);
     // "/api" is only a step of the "/api/v1" router: no router is mounted there.
     try testing.expectEqual(@as(usize, 1), TestCompiled.miss("/api").middlewares.len);
@@ -678,7 +674,6 @@ test "router: a miss runs the middlewares of the deepest router the path is unde
     try testing.expectEqual(nested.middlewares[1], &testMiddleware2);
     try testing.expectEqual(@as(usize, 2), TestCompiled.miss("/api/v1/users/1/posts").middlewares.len);
 
-    // A 405 runs the middlewares of the router the handlers belong to.
     var params: Params = .{};
     try testing.expectError(error.MethodNotAllowed, TestCompiled.match(.PUT, "/api/v1/users", &params));
     const not_allowed = TestCompiled.miss("/api/v1/users");
@@ -743,7 +738,6 @@ test "router: handler middlewares run last, and only for that handler" {
     const delete = try Admin.match(.DELETE, "/admin", &params);
     try testing.expectEqual(@as(usize, 2), delete.middlewares.len);
     try testing.expectEqual(delete.middlewares[1], &testMiddleware2);
-    // A 405 on that path runs the router's middlewares, not the handlers' own.
     try testing.expectError(error.MethodNotAllowed, Admin.match(.PUT, "/admin", &params));
     try testing.expectEqual(@as(usize, 1), Admin.miss("/admin").middlewares.len);
 }

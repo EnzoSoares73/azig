@@ -2,7 +2,7 @@ const std = @import("std");
 const uv = @import("uv");
 const util = @import("../util.zig");
 const sockets = @import("sockets.zig");
-const Libuv = @import("../libuv_io.zig").Libuv;
+const Libuv = @import("../io/libuv.zig").Libuv;
 const logger = std.log.scoped(.server);
 
 /// One event loop with its own Io, pools and handles, accepting on one listening socket. The
@@ -12,12 +12,10 @@ pub fn Worker(comptime internals: anytype) type {
     return struct {
         const Self = @This();
 
-        /// Where a worker gets its listening socket from.
         pub const Source = union(enum) {
             /// Already listening; the worker owns it.
             socket: uv.uv_os_sock_t,
-            /// Sent by the supervisor over the IPC channel open on this file descriptor. The
-            /// channel closing means stop.
+            /// IPC channel fd the supervisor sends the socket on. Its closing means stop.
             supervisor: c_int,
         };
 
@@ -63,18 +61,15 @@ pub fn Worker(comptime internals: anytype) type {
 
             var loop: uv.uv_loop_t = undefined;
             try util.initLoop(&loop);
-            // Runs before the pools are cleaned up: closes whatever is still open (e.g. on a
-            // listen error), lets every close callback and in-flight request finish, then
-            // closes the loop.
+            // Runs before the pools' cleanup: closes what is still open and lets close callbacks
+            // and in-flight requests finish.
             defer util.closeLoop(&loop);
 
-            // Closed by closeLoop like any other handle left open; it never keeps the loop
-            // running by itself, since it is stopped whenever no connection has a deadline.
+            // Never keeps the loop alive: it is stopped whenever no connection has a deadline.
             try util.uvCheck(uv.uv_timer_init(&loop, &ctx.deadline_timer), "initialize the deadline timer", error.LoopInitFailed);
             ctx.deadline_timer.data = ctx;
 
-            // The Io the handlers run on. Its deinit runs before closeLoop (defers run in
-            // reverse), once uv_run has returned, i.e. once every handler task has finished.
+            // Deinit runs before closeLoop, once uv_run returned, i.e. every handler task finished.
             var lio: Libuv = undefined;
             lio.init(allocator, &loop, .{
                 .stack_size = config.task_stack_size,
@@ -131,7 +126,7 @@ pub fn Worker(comptime internals: anytype) type {
             };
         }
 
-        /// Starts listening on the socket, or opens the channel the supervisor sends it on.
+        /// Listens on the socket, or opens the channel the supervisor sends it on.
         fn openSource(worker: *Self, loop: *uv.uv_loop_t, handles: *Handles, ctx: *internals.Context, source: Source, owned_socket: *?uv.uv_os_sock_t) internals.Error!void {
             const server = &handles.server;
             try util.uvCheck(uv.uv_tcp_init(loop, server), "initialize the server handle", error.ServerInitFailed);
@@ -154,8 +149,8 @@ pub fn Worker(comptime internals: anytype) type {
             }
         }
 
-        /// One watcher per process is enough: stop() reaches every worker. A worker process
-        /// gets the terminal's Ctrl+C too, and stops quietly: the supervisor reports it.
+        /// One watcher per process: stop() reaches every worker. A worker process gets the
+        /// terminal's Ctrl+C too, and stops quietly (the supervisor reports it).
         fn watchSignals(worker: *Self, loop: *uv.uv_loop_t, handles: *Handles, source: Source) internals.Error!void {
             if (worker.index != 0) return;
             const self = worker.server;
@@ -187,10 +182,8 @@ pub fn Worker(comptime internals: anytype) type {
             worker.server.stop();
         }
 
-        // Runs on a worker's loop thread when stop() is called. Stops accepting connections and
-        // closes every open connection, which cancels the handlers still running. uv_run then
-        // returns once all close callbacks have run and every handler task has finished
-        // (afterProcess frees their state).
+        // Loop thread, on stop(): closes the listener and every connection, canceling running
+        // handlers. uv_run returns once all close callbacks and handler tasks have finished.
         fn onStopSignal(handle: [*c]uv.uv_async_t) callconv(.c) void {
             const worker: *Self = @ptrCast(@alignCast(handle.*.data));
             const self = worker.server;
@@ -201,8 +194,7 @@ pub fn Worker(comptime internals: anytype) type {
             if (worker.listener) |listener| uv.uv_close(@ptrCast(listener), null);
             if (worker.pending_listener) |pending| uv.uv_close(@ptrCast(pending), null);
             if (worker.channel) |channel| util.closeIfOpen(@ptrCast(channel), null);
-            // Closing it also restores the default SIGINT behaviour once no other server or
-            // loop in the process watches it.
+            // Also restores default SIGINT handling once nothing else in the process watches it.
             if (worker.interrupt_signal) |signal| util.closeIfOpen(@ptrCast(signal), null);
             if (worker.terminate_signal) |signal| util.closeIfOpen(@ptrCast(signal), null);
 

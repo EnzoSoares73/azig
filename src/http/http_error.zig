@@ -87,8 +87,7 @@ pub fn errorToStatusCode(err: HttpError) u16 {
 }
 
 pub fn toHttpError(err: anyerror, default_err: HttpError) HttpError {
-    // Compares error values directly (no string comparison): the loop is unrolled at
-    // compile time over the members of HttpError.
+    // Compares error values, not names: unrolled at comptime over HttpError.
     inline for (@typeInfo(HttpError).error_set.error_names.?) |name| {
         if (err == @field(anyerror, name)) {
             return @field(HttpError, name);

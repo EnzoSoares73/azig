@@ -1,42 +1,35 @@
-//! An `std.Io` implementation whose tasks run as fibers on a libuv event loop.
+//! An `std.Io` whose tasks run as fibers on a libuv event loop.
 //!
-//! Every task (`io.async`, `io.concurrent`, `Group.async`, ...) gets its own stack and runs on
-//! the loop thread. When a task waits (`await`, `sleep`, a futex used by `Io.Mutex`,
-//! `Io.Condition`, `Io.Queue`, ...), it switches back to the loop instead of blocking the
-//! thread, so thousands of waiting tasks cost memory, not threads.
+//! Every task (`io.async`, `io.concurrent`, `Group.async`, ...) has its own stack and runs on
+//! the loop thread. Waiting (`await`, `sleep`, the futex behind `Io.Mutex`, `Io.Condition`,
+//! `Io.Queue`, ...) switches back to the loop, so waiting tasks cost memory, not threads.
 //!
-//! How each kind of operation is performed:
+//! Where operations run:
 //! - Tasks, groups, cancelation, futexes, sleeping: on the loop.
-//! - TCP sockets (listen, accept, connect, read, write, close): on the loop, with `uv_tcp_t`.
-//!   Waiting for a connection or for data costs no thread.
-//! - DNS (`HostName.lookup`, and so `HostName.connect`): `uv_getaddrinfo`.
-//! - Files and directories: on libuv's thread pool, like libuv's own `uv_fs_*` (which cannot
-//!   be used directly: it takes C runtime descriptors on Windows, where std uses OS handles,
-//!   and has no directory-relative operations). The operation itself is std's
-//!   (`Io.Threaded`'s), so its behavior and errors are exactly std's.
-//! - Everything else (UDP and Unix domain sockets, child processes, reading pipes and
-//!   terminals, ...): on `Io.Threaded`'s pool, which grows as needed, so operations that may
-//!   block indefinitely cannot use up libuv's small pool. Quick operations (clocks, random
-//!   numbers, closing files) run directly.
-//! In every case the task is suspended until the operation completes; the loop thread never
-//! blocks.
+//! - TCP (listen, accept, connect, read, write, close): on the loop, with `uv_tcp_t`.
+//! - DNS (`HostName.lookup`, so also `HostName.connect`): `uv_getaddrinfo`.
+//! - Files and directories: std's own (`Io.Threaded`) implementation, run on libuv's thread
+//!   pool. `uv_fs_*` is unusable: it takes C runtime descriptors on Windows and has no
+//!   directory-relative operations.
+//! - Everything else (UDP, Unix sockets, child processes, pipes, terminals, ...): on
+//!   `Io.Threaded`'s growable pool, so operations that may block indefinitely cannot exhaust
+//!   libuv's small pool. Quick ones (clocks, random, closing files) run inline.
+//! The task is suspended until the operation completes; the loop thread never blocks.
 //!
 //! Rules:
-//! - The `Io` must only be used from the tasks it runs (all of them run on the loop thread).
-//! - Code that blocks the thread without going through the `Io` (a C library calling `recv`,
+//! - Use the `Io` only from its own tasks (all on the loop thread).
+//! - Code that blocks without going through the `Io` (a C library calling `recv`,
 //!   `std.Thread.sleep`, a long CPU-bound loop) blocks the whole loop. `Options.on_stall`
-//!   reports the tasks that do; `offload` moves such code to a pool of threads.
-//! - Operations on a thread pool are not interrupted by cancelation once they have started
-//!   (one still queued on libuv's pool is removed from the queue): a cancel request then
-//!   takes effect at the task's next cancelation point. TCP reads, accepts and connects, DNS
-//!   lookups that have not started, sleeps and waits are interrupted right away. TCP writes
-//!   are not: libuv uses the caller's buffers until the write completes.
-//! - libuv's thread pool has 4 threads unless the `UV_THREADPOOL_SIZE` environment variable
-//!   says otherwise (read when the pool first starts; at most 1024). File operations and DNS
-//!   lookups share it.
+//!   reports it; `offload` moves it to other threads.
+//! - Cancelation does not interrupt an operation already running on a thread pool (a queued
+//!   one is dequeued); it takes effect at the task's next cancelation point. TCP reads,
+//!   accepts, connects, unstarted DNS lookups, sleeps and waits are interrupted immediately;
+//!   TCP writes are not (libuv uses the caller's buffers until they complete).
+//! - libuv's pool, shared by file operations and DNS, has 4 threads unless
+//!   `UV_THREADPOOL_SIZE` says otherwise (read when the pool starts; at most 1024).
 //!
-//! Fibers use std's context switch (`std.Io.fiber`) on POSIX systems, and Win32 fibers on
-//! Windows, where switching stacks also needs the thread information block to be updated.
+//! Fibers use `std.Io.fiber` context switches on POSIX and Win32 fibers on Windows, where
+//! switching stacks also requires updating the thread information block.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -47,7 +40,20 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const assert = std.debug.assert;
 const logger = std.log.scoped(.libuv_io);
-const OffloadPool = @import("pools/offload_pool.zig").OffloadPool;
+const OffloadPool = @import("offload_pool.zig").OffloadPool;
+const fiber_file = @import("fiber.zig");
+const Fiber = fiber_file.Fiber;
+const WaitList = fiber_file.WaitList;
+const win = fiber_file.win;
+const tcp = @import("tcp.zig");
+const TcpSocket = tcp.TcpSocket;
+const LookupOp = tcp.LookupOp;
+const max_write_buffers = tcp.max_write_buffers;
+const socketKey = tcp.socketKey;
+const socketHandleFromUv = tcp.socketHandleFromUv;
+const uvAddress = tcp.uvAddress;
+const addressFamily = tcp.addressFamily;
+const uvError = tcp.uvError;
 
 const is_windows = builtin.os.tag == .windows;
 
@@ -58,27 +64,26 @@ comptime {
 }
 
 /// Largest alignment supported for task arguments and results.
-const max_task_align: Alignment = .@"64";
-/// Number of buckets futex waiters are spread over (by address).
+pub const max_task_align: Alignment = .@"64";
 const futex_bucket_count = 64;
 
 pub const Options = struct {
-    /// Stack size of each task. On POSIX systems the memory is reserved up front but only
-    /// committed as it is used; on Windows it is the fiber's reserved stack size.
+    /// Stack size of each task. On POSIX it is reserved up front and committed as used; on
+    /// Windows it is the fiber's reserved size.
     stack_size: usize,
     /// Finished tasks keep their stack for reuse, up to this many.
     max_idle_tasks: usize = 256,
-    /// A task that runs this long without switching back to the loop (without waiting) has
-    /// blocked every other task: `on_stall` is called. 0 turns the check off.
+    /// A task running this long without waiting (blocking every other task) triggers
+    /// `on_stall`. 0 disables the check.
     stall_threshold_ns: u64 = 0,
-    /// Called on the loop's own context right after such a run, before the task's finish
-    /// callback, with the owner of the task (see `spawnDetached`) and how long it ran.
+    /// Called on the loop's own context after the stalling run, before the task's finish
+    /// callback, with the task's owner (see `spawnDetached`) and the run's duration.
     on_stall: ?*const fn (owner: ?*anyopaque, duration_ns: u64) void = null,
     /// Where `offload` runs its functions. Without one they run on the calling task.
     offload_pool: ?*OffloadPool = null,
 };
 
-/// Lets the loop handle pending I/O and run the other tasks before the calling task goes on;
+/// Lets the loop handle pending I/O and run other tasks before the calling task continues.
 pub fn yield(io: Io) Io.Cancelable!void {
     if (io.vtable != &Libuv.vtable) return io.checkCancel();
     const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
@@ -114,19 +119,14 @@ pub fn Offloaded(comptime Func: type) type {
     };
 }
 
-/// Runs `func(args)` on the offload pool's threads instead of the event loop, and suspends
-/// the calling task until it returns: the other tasks of the loop keep running meanwhile. For
-/// CPU-heavy work, and for code that blocks without going through the `Io`.
+/// Runs `func(args)` on the offload pool, suspending only the calling task until it returns.
+/// For CPU-heavy work and code that blocks without going through the `Io`.
 ///
-/// `func` runs on another thread, in parallel with the loop: it must not use `io` (which only
-/// works on the loop thread), and whatever it shares with other tasks must be thread-safe.
+/// `func` runs in parallel with the loop: it must not use `io`, and anything it shares must be
+/// thread-safe. Cancelation takes back a `func` no thread has started (`error.Canceled`); a
+/// started one runs to completion and the cancel applies at the next cancelation point.
 ///
-/// Cancelation takes `func` back if no thread has started it yet (and `error.Canceled` is
-/// returned); once started, it runs to completion, and the cancelation takes effect at the
-/// task's next cancelation point.
-///
-/// When `io` is not this module's `Io` (`func` is already off any loop), or no pool was
-/// configured, `func` simply runs on the calling thread.
+/// When `io` is not this module's `Io` or no pool is configured, `func` runs in place.
 pub fn offload(io: Io, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) Offloaded(@TypeOf(func)) {
     if (io.vtable != &Libuv.vtable) return @call(.auto, func, args);
     const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
@@ -180,7 +180,7 @@ pub const Libuv = struct {
     options: Options,
     /// Performs every operation that is not implemented natively.
     fallback: Io.Threaded,
-    /// The fallback's tasks that perform operations on behalf of fibers.
+    /// Fallback tasks running operations on behalf of fibers.
     offload_group: Io.Group = .init,
     loop_thread: std.Thread.Id,
 
@@ -201,10 +201,9 @@ pub const Libuv = struct {
     wake_signal: uv.uv_async_t = undefined,
     /// Fibers whose offloaded operation has completed, pushed by worker threads.
     remote_head: ?*Fiber = null,
-    /// Tasks that have been started and have not finished yet.
+    /// Started, unfinished tasks.
     live: usize = 0,
-    /// Functions handed to the offload pool whose thread has not finished waking the loop
-    /// yet. Atomic.
+    /// Offload jobs whose thread has not finished waking the loop yet. Atomic.
     offloads_in_flight: usize = 0,
     /// Tasks that called `yield`. They resume in the loop's check phase, after it has polled
     /// for I/O; `idle` stays active meanwhile, so that poll does not block.
@@ -263,10 +262,10 @@ pub const Libuv = struct {
             logger.err("{d} task(s) still running at shutdown; their memory is leaked", .{lio.live});
         }
 
-        // Waits until every worker is done with this instance (the last thing a worker does
-        // is wake the loop through `wake_signal`, so it must stay open until then).
+        // A worker's last step is waking the loop through `wake_signal`: keep it open until
+        // every worker is done.
         lio.offload_group.await(lio.fallback.io()) catch {};
-        // Likewise for the offload pool's threads, which may still be in `postRemote`.
+        // Same for offload pool threads, which may still be in `postRemote`.
         while (@atomicLoad(usize, &lio.offloads_in_flight, .acquire) != 0) std.Thread.yield() catch {};
 
         uv.uv_close(@ptrCast(&lio.idle), null);
@@ -345,7 +344,6 @@ pub const Libuv = struct {
         fiber.cancel = .none;
         fiber.protection = .unblocked;
         fiber.awaiter = null;
-        // Tasks started by a task belong to the same owner.
         fiber.owner = if (lio.current) |parent| parent.owner else null;
         lio.liveInc();
         return fiber;
@@ -393,11 +391,9 @@ pub const Libuv = struct {
         }
     }
 
-    /// Runs ready fibers until none is left. Only runs on the loop's own context.
-    ///
-    /// Tasks started from a libuv callback otherwise only run once the loop reaches its idle
-    /// phase, in the next iteration. Callers that start a task on a hot path (one per
-    /// request) call this right away so the task runs now instead.
+    /// Runs ready fibers until none is left; loop context only. Tasks started from a libuv
+    /// callback otherwise wait for the next iteration's idle phase, so hot paths (one task
+    /// per request) call this to run them now.
     pub fn drain(lio: *Libuv) void {
         if (lio.draining) return;
         assert(lio.current == null);
@@ -411,8 +407,8 @@ pub const Libuv = struct {
             const started = if (check_stalls) uv.uv_hrtime() else 0;
             lio.switchTo(fiber);
             lio.current = null;
-            // Before onFinished: it releases the fiber (and its owner may be freed by the
-            // finish callback).
+            // Before onFinished, which releases the fiber (and whose finish callback may free
+            // the owner).
             if (check_stalls) {
                 const ran = uv.uv_hrtime() -| started;
                 if (ran >= lio.options.stall_threshold_ns) lio.options.on_stall.?(fiber.owner, ran);
@@ -426,8 +422,8 @@ pub const Libuv = struct {
                 _ = uv.uv_idle_stop(&lio.idle);
                 lio.idle_active = false;
             }
-            // Nothing left to resume (a yielded task may have been canceled instead): an
-            // active check handle would keep the loop alive, blocked in its poll.
+            // Nothing to resume (a yielded task may have been canceled): an active check
+            // handle would keep the loop blocked in its poll.
             if (lio.check_active) {
                 _ = uv.uv_check_stop(&lio.check);
                 lio.check_active = false;
@@ -461,7 +457,7 @@ pub const Libuv = struct {
         }
     }
 
-    fn yieldToMain(lio: *Libuv, fiber: *Fiber) void {
+    pub fn yieldToMain(lio: *Libuv, fiber: *Fiber) void {
         if (is_windows) {
             win.SwitchToFiber(lio.main);
         } else {
@@ -492,7 +488,7 @@ pub const Libuv = struct {
         return fiber.woke;
     }
 
-    fn wake(lio: *Libuv, fiber: *Fiber, reason: Fiber.Woke) void {
+    pub fn wake(lio: *Libuv, fiber: *Fiber, reason: Fiber.Woke) void {
         if (fiber.state != .waiting) return;
         if (fiber.wait_list) |list| list.remove(fiber);
         if (fiber.timer_active) {
@@ -658,7 +654,7 @@ pub const Libuv = struct {
     // handles of the sockets created here to their libuv handle. Sockets that are not in the
     // map (UDP, Unix domain sockets) are left to the fallback.
 
-    fn findSocket(lio: *Libuv, handle: net.Socket.Handle) ?*TcpSocket {
+    pub fn findSocket(lio: *Libuv, handle: net.Socket.Handle) ?*TcpSocket {
         return lio.sockets.get(socketKey(handle));
     }
 
@@ -822,8 +818,7 @@ pub const Libuv = struct {
         const r = uv.uv_getaddrinfo(lio.loop, &op.req, LookupOp.onResolved, &name_buffer, port.ptr, &hints);
         if (r != 0) return lookupError(r);
 
-        // getaddrinfo runs on libuv's thread pool: a lookup that has not started yet can be
-        // canceled; one in progress runs to completion.
+        // Runs on libuv's pool: only a lookup not yet started can be canceled.
         var cancel_tried = false;
         while (op.status == null) {
             if (lio.suspendCurrent(.dns, !cancel_tried) == .canceled) {
@@ -866,7 +861,7 @@ pub const Libuv = struct {
     // ---------------------------------------------------------------------------------------
     // Natively implemented `Io.VTable` functions.
 
-    const native = struct {
+    pub const native = struct {
         pub fn async(
             userdata: ?*anyopaque,
             result: []u8,
@@ -1225,8 +1220,7 @@ pub const Libuv = struct {
             limit: Io.Limit,
         ) net.Stream.Writer.WriteFileError!usize {
             const lio: *Libuv = @ptrCast(@alignCast(userdata));
-            // No zero-copy path for libuv sockets: the writer falls back to reading the file and
-            // writing what it read.
+            // No zero-copy path for libuv sockets: the writer falls back to read + write.
             if (lio.findSocket(handle) != null) return error.Unimplemented;
             return Forward("netWriteFile").call(userdata, .{ handle, header, file_reader, limit });
         }
@@ -1250,7 +1244,7 @@ pub const Libuv = struct {
     // ---------------------------------------------------------------------------------------
     // Operations performed by the fallback `Io.Threaded`.
 
-    /// Operations that never block for long, run directly on the calling thread.
+    /// Operations that never block for long, run on the calling thread.
     const run_inline = [_][]const u8{
         "crashHandler",         "now",                         "clockResolution",
         "random",               "randomSecure",                "lockStderr",
@@ -1271,13 +1265,10 @@ pub const Libuv = struct {
     }
 
     const Backend = enum {
-        /// Called directly: the operation never blocks for long.
         run_inline,
-        /// File system operations, on libuv's thread pool (like libuv's own `uv_fs_*`).
+        /// File system operations.
         uv_pool,
-        /// Operations that may block indefinitely (waiting for a child process, sockets that
-        /// libuv does not manage, reading a pipe or terminal), on `Io.Threaded`'s pool, which
-        /// grows as needed, so they cannot use up libuv's small pool.
+        /// Operations that may block indefinitely; `Io.Threaded`'s pool grows, libuv's does not.
         threaded,
     };
 
@@ -1383,9 +1374,8 @@ pub const Libuv = struct {
                 while (job.status == null) {
                     if (lio.suspendCurrent(.offload, cancelable and !cancel_tried) == .canceled) {
                         cancel_tried = true;
-                        // Succeeds only if no thread has picked the operation up yet. Otherwise it
-                        // runs to completion and the request stays pending for the next
-                        // cancelation point.
+                        // Succeeds only if no thread has started it; otherwise the request stays
+                        // pending for the next cancelation point.
                         if (uv.uv_cancel(@ptrCast(&job.req)) != 0) fiber.cancel = .requested;
                     }
                 }
@@ -1434,7 +1424,7 @@ pub const Libuv = struct {
         };
     }
 
-    const vtable: Io.VTable = blk: {
+    pub const vtable: Io.VTable = blk: {
         @setEvalBranchQuota(100_000);
         var vt: Io.VTable = undefined;
         for (@typeInfo(Io.VTable).@"struct".field_names) |name| {
@@ -1446,1189 +1436,3 @@ pub const Libuv = struct {
         break :blk vt;
     };
 };
-
-/// Most buffers passed to one `uv_write`; a larger write is done in parts.
-const max_write_buffers = 32;
-
-/// A TCP socket managed by libuv (see `Libuv.findSocket`).
-const TcpSocket = struct {
-    lio: *Libuv,
-    allocator: Allocator,
-    tcp: uv.uv_tcp_t = undefined,
-    os_handle: net.Socket.Handle = undefined,
-    /// Whether `os_handle` is in `Libuv.sockets`.
-    registered: bool = false,
-    closing: bool = false,
-
-    /// Listening sockets: connections libuv reported that have not been accepted yet.
-    pending: u32 = 0,
-    /// Listening sockets: an error libuv reported instead of a connection.
-    listen_status: c_int = 0,
-    accept_waiters: WaitList = .{},
-
-    /// The read in progress, if any. Lives on the reading fiber's stack.
-    read_op: ?*ReadOp = null,
-
-    const ReadOp = struct { fiber: *Fiber, buffer: []u8, result: ?isize = null };
-    const WriteOp = struct { req: uv.uv_write_t = undefined, fiber: *Fiber, status: ?c_int = null };
-    const ConnectOp = struct { req: uv.uv_connect_t = undefined, fiber: *Fiber, status: ?c_int = null };
-
-    fn stream(s: *TcpSocket) *uv.uv_stream_t {
-        return @ptrCast(&s.tcp);
-    }
-
-    fn localAddress(s: *TcpSocket) net.IpAddress {
-        var storage: uv.struct_sockaddr_storage = undefined;
-        var len: c_int = @sizeOf(uv.struct_sockaddr_storage);
-        if (uv.uv_tcp_getsockname(&s.tcp, @ptrCast(&storage), &len) != 0) return .{ .ip4 = .loopback(0) };
-        return Io.Threaded.addressFromPosix(@ptrCast(@alignCast(&storage)));
-    }
-
-    fn peerAddress(s: *TcpSocket) net.IpAddress {
-        var storage: uv.struct_sockaddr_storage = undefined;
-        var len: c_int = @sizeOf(uv.struct_sockaddr_storage);
-        if (uv.uv_tcp_getpeername(&s.tcp, @ptrCast(&storage), &len) != 0) return .{ .ip4 = .loopback(0) };
-        return Io.Threaded.addressFromPosix(@ptrCast(@alignCast(&storage)));
-    }
-
-    fn onClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
-        const s: *TcpSocket = @ptrCast(@alignCast(handle.*.data));
-        s.allocator.destroy(s);
-    }
-
-    fn onConnection(server: [*c]uv.uv_stream_t, status: c_int) callconv(.c) void {
-        const s: *TcpSocket = @ptrCast(@alignCast(server.*.data));
-        if (status < 0) s.listen_status = status else s.pending += 1;
-        if (s.accept_waiters.oldest()) |fiber| s.lio.wake(fiber, .normal);
-        s.lio.drain();
-    }
-
-    fn onConnect(req: [*c]uv.uv_connect_t, status: c_int) callconv(.c) void {
-        const op: *ConnectOp = @ptrCast(@alignCast(req.*.data));
-        op.status = status;
-        op.fiber.lio.wake(op.fiber, .normal);
-        op.fiber.lio.drain();
-    }
-
-    fn onAlloc(handle: [*c]uv.uv_handle_t, _: usize, buf: [*c]uv.uv_buf_t) callconv(.c) void {
-        const s: *TcpSocket = @ptrCast(@alignCast(handle.*.data));
-        if (s.read_op) |op| {
-            buf.* = uv.uv_buf_init(op.buffer.ptr, @intCast(@min(op.buffer.len, std.math.maxInt(c_uint))));
-        } else {
-            buf.* = uv.uv_buf_init(null, 0);
-        }
-    }
-
-    fn onRead(handle: [*c]uv.uv_stream_t, nread: isize, _: [*c]const uv.uv_buf_t) callconv(.c) void {
-        const s: *TcpSocket = @ptrCast(@alignCast(handle.*.data));
-        if (nread == 0) return; // nothing read (EAGAIN)
-        const op = s.read_op orelse return;
-        s.read_op = null;
-        _ = uv.uv_read_stop(handle);
-        op.result = nread;
-        s.lio.wake(op.fiber, .normal);
-        s.lio.drain();
-    }
-
-    fn onWrite(req: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
-        const op: *WriteOp = @ptrCast(@alignCast(req.*.data));
-        op.status = status;
-        op.fiber.lio.wake(op.fiber, .normal);
-        op.fiber.lio.drain();
-    }
-};
-
-const LookupOp = struct {
-    req: uv.uv_getaddrinfo_t = undefined,
-    fiber: *Fiber,
-    status: ?c_int = null,
-    res: [*c]uv.struct_addrinfo = null,
-
-    fn onResolved(req: [*c]uv.uv_getaddrinfo_t, status: c_int, res: [*c]uv.struct_addrinfo) callconv(.c) void {
-        const op: *LookupOp = @ptrCast(@alignCast(req.*.data));
-        op.status = status;
-        op.res = res;
-        op.fiber.lio.wake(op.fiber, .normal);
-        op.fiber.lio.drain();
-    }
-};
-
-fn socketKey(handle: net.Socket.Handle) usize {
-    return switch (@typeInfo(net.Socket.Handle)) {
-        .pointer => @intFromPtr(handle),
-        else => @intCast(handle),
-    };
-}
-
-fn socketHandleFromUv(fd: uv.uv_os_fd_t) net.Socket.Handle {
-    const raw = if (@typeInfo(@TypeOf(fd)) == .optional) fd.? else fd;
-    return switch (@typeInfo(net.Socket.Handle)) {
-        .pointer => @ptrCast(raw),
-        else => @intCast(raw),
-    };
-}
-
-fn uvAddress(address: *const net.IpAddress, storage: *Io.Threaded.PosixAddress) *const uv.struct_sockaddr {
-    _ = Io.Threaded.addressToPosix(address, storage);
-    return @ptrCast(storage);
-}
-
-fn addressFamily(address: *const net.IpAddress) c_int {
-    return switch (address.*) {
-        .ip4 => uv.AF_INET,
-        .ip6 => uv.AF_INET6,
-    };
-}
-
-/// Translates a libuv error code into the matching error of `E`, or `error.Unexpected`.
-fn uvError(comptime E: type, code: c_int) E {
-    const candidates: []const []const u8 = switch (code) {
-        uv.UV_ECONNREFUSED => &.{"ConnectionRefused"},
-        uv.UV_ECONNRESET, uv.UV_EPIPE => &.{"ConnectionResetByPeer"},
-        uv.UV_ECONNABORTED => &.{ "ConnectionAborted", "ConnectionResetByPeer" },
-        uv.UV_ETIMEDOUT => &.{ "ConnectionTimedOut", "Timeout" },
-        uv.UV_ENETUNREACH => &.{"NetworkUnreachable"},
-        uv.UV_EHOSTUNREACH => &.{"HostUnreachable"},
-        uv.UV_ENETDOWN => &.{"NetworkDown"},
-        uv.UV_EADDRINUSE => &.{"AddressInUse"},
-        uv.UV_EADDRNOTAVAIL => &.{"AddressUnavailable"},
-        uv.UV_EAFNOSUPPORT => &.{"AddressFamilyUnsupported"},
-        uv.UV_EACCES, uv.UV_EPERM => &.{"AccessDenied"},
-        uv.UV_EMFILE => &.{"ProcessFdQuotaExceeded"},
-        uv.UV_ENFILE => &.{"SystemFdQuotaExceeded"},
-        uv.UV_ENOMEM, uv.UV_ENOBUFS => &.{"SystemResources"},
-        uv.UV_ENOTCONN, uv.UV_ECANCELED => &.{ "SocketUnconnected", "SocketNotListening" },
-        uv.UV_EPROTONOSUPPORT => &.{"ProtocolUnsupportedBySystem"},
-        uv.UV_EAGAIN => &.{"WouldBlock"},
-        else => &.{},
-    };
-    const names = @typeInfo(E).error_set.error_names.?;
-    for (candidates) |candidate| {
-        inline for (names) |name| {
-            if (std.mem.eql(u8, name, candidate)) return @field(E, name);
-        }
-    }
-    return error.Unexpected;
-}
-
-/// Fibers waiting for something (a futex, a connection), oldest first. `wake` removes a fiber.
-const WaitList = struct {
-    list: std.DoublyLinkedList = .{},
-
-    fn insert(w: *WaitList, fiber: *Fiber) void {
-        assert(fiber.wait_list == null);
-        fiber.wait_list = w;
-        w.list.append(&fiber.wait_node);
-    }
-
-    fn remove(w: *WaitList, fiber: *Fiber) void {
-        assert(fiber.wait_list == w);
-        w.list.remove(&fiber.wait_node);
-        fiber.wait_node = .{};
-        fiber.wait_list = null;
-    }
-
-    fn oldest(w: *const WaitList) ?*Fiber {
-        const node = w.list.first orelse return null;
-        return @as(*Fiber, @fieldParentPtr("wait_node", node));
-    }
-};
-
-const Fiber = struct {
-    lio: *Libuv,
-    allocator: Allocator,
-    platform: Platform,
-    /// Used by `sleep` and futex timeouts. Initialized for the fiber's whole lifetime.
-    timer: uv.uv_timer_t,
-    timer_active: bool = false,
-
-    state: State = .idle,
-    kind: Kind = .detached,
-
-    /// The task's arguments, followed by its result.
-    buffer: []align(max_task_align.toByteUnits()) u8 = &.{},
-    result_offset: usize = 0,
-    start_future: ?*const fn (context: *const anyopaque, result: *anyopaque) void = null,
-    start_group: ?*const fn (context: *const anyopaque) void = null,
-    detached_start: ?*const fn (arg: *anyopaque) void = null,
-    detached_finish: ?*const fn (arg: *anyopaque) void = null,
-    detached_arg: ?*anyopaque = null,
-    /// The `arg` of the detached task this task descends from; null for tasks started
-    /// outside of any task.
-    owner: ?*anyopaque = null,
-    /// The job `offload` is waiting for, while it waits.
-    offload_job: ?*OffloadPool.Job = null,
-
-    /// The fiber waiting for this future to finish.
-    awaiter: ?*Fiber = null,
-    group: ?*Io.Group = null,
-    group_prev: ?*Fiber = null,
-    group_next: ?*Fiber = null,
-
-    cancel: CancelStatus = .none,
-    protection: Io.CancelProtection = .unblocked,
-
-    wait: Wait = .none,
-    wait_cancelable: bool = false,
-    woke: Woke = .normal,
-    futex_address: usize = 0,
-    /// The list the fiber is waiting in (a futex bucket, a socket's accept queue), if any.
-    wait_list: ?*WaitList = null,
-    wait_node: std.DoublyLinkedList.Node = .{},
-
-    /// Ready queue or idle list.
-    queue_node: std.DoublyLinkedList.Node = .{},
-    /// Completion stack filled by worker threads.
-    remote_next: ?*Fiber = null,
-
-    const State = enum { idle, ready, running, waiting, finished };
-    const Kind = enum { future, group, detached };
-    const CancelStatus = enum { none, requested, acknowledged };
-    const Wait = enum { none, futex, sleep, await, group_await, offload, offload_pool, yield, socket, dns };
-    /// `closed`: the socket the fiber was waiting on was closed.
-    const Woke = enum { normal, timeout, canceled, closed };
-
-    const Platform = if (is_windows) *anyopaque else struct {
-        context: Io.fiber.Context,
-        stack: []align(std.heap.page_size_min) u8,
-    };
-
-    fn fromQueueNode(node: ?*std.DoublyLinkedList.Node) ?*Fiber {
-        const n = node orelse return null;
-        return @as(*Fiber, @fieldParentPtr("queue_node", n));
-    }
-
-    fn create(lio: *Libuv) error{OutOfMemory}!*Fiber {
-        const fiber = try lio.allocator.create(Fiber);
-        errdefer lio.allocator.destroy(fiber);
-        fiber.* = .{
-            .lio = lio,
-            .allocator = lio.allocator,
-            .platform = undefined,
-            .timer = undefined,
-        };
-
-        if (is_windows) {
-            fiber.platform = win.CreateFiberEx(0, lio.options.stack_size, win.FIBER_FLAG_FLOAT_SWITCH, windowsEntry, fiber) orelse
-                return error.OutOfMemory;
-        } else {
-            const stack = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), lio.options.stack_size);
-            protectGuardPage(stack);
-            fiber.platform = .{ .context = initialContext(stack, fiber), .stack = stack };
-        }
-        errdefer fiber.freeStack();
-
-        if (uv.uv_timer_init(lio.loop, &fiber.timer) != 0) return error.OutOfMemory;
-        fiber.timer.data = fiber;
-        return fiber;
-    }
-
-    /// Frees the fiber. Its memory is released once its timer has finished closing.
-    fn destroy(fiber: *Fiber) void {
-        fiber.freeStack();
-        if (fiber.buffer.len > 0) fiber.allocator.free(fiber.buffer);
-        fiber.buffer = &.{};
-        uv.uv_close(@ptrCast(&fiber.timer), onTimerClosed);
-    }
-
-    fn onTimerClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
-        const fiber: *Fiber = @ptrCast(@alignCast(handle.*.data));
-        fiber.allocator.destroy(fiber);
-    }
-
-    fn freeStack(fiber: *Fiber) void {
-        if (is_windows) {
-            win.DeleteFiber(fiber.platform);
-        } else {
-            // In debug builds `free` overwrites the whole slice with 0xAA, which faults on the
-            // PROT_NONE guard page: make it writable again first.
-            setGuardPage(fiber.platform.stack, .{ .READ = true, .WRITE = true });
-            std.heap.page_allocator.free(fiber.platform.stack);
-        }
-    }
-
-    fn prepareTask(fiber: *Fiber, context: []const u8, result_len: usize) error{OutOfMemory}!void {
-        const result_offset = max_task_align.forward(context.len);
-        const total = result_offset + result_len;
-        if (fiber.buffer.len < total) {
-            if (fiber.buffer.len > 0) fiber.allocator.free(fiber.buffer);
-            fiber.buffer = &.{};
-            fiber.buffer = try fiber.allocator.alignedAlloc(u8, max_task_align, total);
-        }
-        @memcpy(fiber.buffer[0..context.len], context);
-        fiber.result_offset = result_offset;
-    }
-
-    fn contextPointer(fiber: *Fiber) *const anyopaque {
-        return fiber.buffer.ptr;
-    }
-
-    fn resultBytes(fiber: *Fiber, len: usize) []u8 {
-        return fiber.buffer[fiber.result_offset..][0..len];
-    }
-
-    fn checkCancel(fiber: *Fiber) Io.Cancelable!void {
-        if (fiber.protection == .blocked) return;
-        if (fiber.cancel == .requested) {
-            fiber.cancel = .acknowledged;
-            return error.Canceled;
-        }
-    }
-
-    /// Body of every fiber. A fiber is reused for one task after another: after a task, it
-    /// switches back to the loop, and resumes here once it is given a new task.
-    fn main(fiber: *Fiber) noreturn {
-        while (true) {
-            switch (fiber.kind) {
-                .future => fiber.start_future.?(fiber.contextPointer(), fiber.buffer[fiber.result_offset..].ptr),
-                .group => fiber.start_group.?(fiber.contextPointer()),
-                .detached => fiber.detached_start.?(fiber.detached_arg.?),
-            }
-            fiber.state = .finished;
-            fiber.lio.yieldToMain(fiber);
-        }
-    }
-
-    fn windowsEntry(param: ?*anyopaque) callconv(.winapi) void {
-        main(@ptrCast(@alignCast(param.?)));
-    }
-
-    /// The first switch to a new fiber jumps to `posixEntry` with the stack pointer just
-    /// below a slot holding the fiber's address (the same layout std's evented Io uses).
-    fn initialContext(stack: []align(std.heap.page_size_min) u8, fiber: *Fiber) Io.fiber.Context {
-        const top = @intFromPtr(stack.ptr) + stack.len;
-        const slot = std.mem.alignBackward(usize, top - 2 * @sizeOf(usize), 16);
-        @as(**Fiber, @ptrFromInt(slot)).* = fiber;
-        return switch (builtin.cpu.arch) {
-            .x86_64 => blk: {
-                // Fake return address slot, so the entry sees the usual call-site alignment.
-                @as(*usize, @ptrFromInt(slot - 8)).* = 0;
-                break :blk .{ .rsp = slot - 8, .rbp = 0, .rip = @intFromPtr(&posixEntry) };
-            },
-            .aarch64, .riscv64 => .{ .sp = slot, .fp = 0, .pc = @intFromPtr(&posixEntry) },
-            else => |arch| @compileError("unsupported architecture: " ++ @tagName(arch)),
-        };
-    }
-
-    fn posixEntry() callconv(.naked) void {
-        switch (builtin.cpu.arch) {
-            .aarch64 => asm volatile (
-                \\ mov x0, sp
-                \\ b %[call]
-                :
-                : [call] "X" (&posixCall),
-            ),
-            .riscv64 => asm volatile (
-                \\ mv a0, sp
-                \\ tail %[call]@plt
-                :
-                : [call] "X" (&posixCall),
-            ),
-            .x86_64 => asm volatile (
-                \\ leaq 8(%%rsp), %%rdi
-                \\ jmp %[call:P]
-                :
-                : [call] "X" (&posixCall),
-            ),
-            else => |arch| @compileError("unsupported architecture: " ++ @tagName(arch)),
-        }
-    }
-
-    fn posixCall(slot: *const *Fiber) callconv(.withStackAlign(.c, 16)) noreturn {
-        main(slot.*);
-    }
-
-    fn protectGuardPage(stack: []align(std.heap.page_size_min) u8) void {
-        // The stack grows down: an overflow hits the lowest page and faults instead of
-        // corrupting whatever memory comes before the stack.
-        setGuardPage(stack, .{});
-    }
-
-    fn setGuardPage(stack: []align(std.heap.page_size_min) u8, prot: std.posix.PROT) void {
-        if (builtin.link_libc) {
-            _ = std.c.mprotect(@ptrCast(stack.ptr), std.heap.pageSize(), prot);
-        } else if (builtin.os.tag == .linux) {
-            _ = std.os.linux.mprotect(stack.ptr, std.heap.pageSize(), prot);
-        }
-    }
-};
-
-const win = struct {
-    const FIBER_FLAG_FLOAT_SWITCH: u32 = 0x1;
-    const StartRoutine = *const fn (?*anyopaque) callconv(.winapi) void;
-
-    extern "kernel32" fn CreateFiberEx(commit_size: usize, reserve_size: usize, flags: u32, start: StartRoutine, parameter: ?*anyopaque) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn DeleteFiber(fiber: *anyopaque) callconv(.winapi) void;
-    extern "kernel32" fn SwitchToFiber(fiber: *anyopaque) callconv(.winapi) void;
-    extern "kernel32" fn ConvertThreadToFiberEx(parameter: ?*anyopaque, flags: u32) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn ConvertFiberToThread() callconv(.winapi) c_int;
-    extern "kernel32" fn IsThreadAFiber() callconv(.winapi) c_int;
-
-    fn getCurrentFiber() *anyopaque {
-        return std.os.windows.teb().NtTib.DUMMYUNIONNAME.FiberData;
-    }
-};
-
-// -------------------------------------------------------------------------------------------
-// Tests
-
-const testing = std.testing;
-
-/// Runs `func(io)` as a task on a fresh loop, and returns once the loop has stopped.
-fn runOnLoop(comptime func: fn (Io) anyerror!void) !void {
-    return runOnLoopWith(.{}, func);
-}
-
-/// Options for `runOnLoopWith`, besides the stack size.
-const TestOptions = struct {
-    stall_threshold_ns: u64 = 0,
-    on_stall: ?*const fn (owner: ?*anyopaque, duration_ns: u64) void = null,
-    offload_pool: ?*OffloadPool = null,
-};
-
-fn runOnLoopWith(test_options: TestOptions, comptime func: fn (Io) anyerror!void) !void {
-    var gpa = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = gpa.deinit();
-
-    var loop: uv.uv_loop_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), uv.uv_loop_init(&loop));
-
-    var lio: Libuv = undefined;
-    // Larger than the default: test helpers such as `testing.tmpDir` run directly on the
-    // task, and on Windows their debug builds need more than 256 KiB of stack.
-    try lio.init(gpa.allocator(), &loop, .{
-        .stack_size = 4 * 1024 * 1024,
-        .stall_threshold_ns = test_options.stall_threshold_ns,
-        .on_stall = test_options.on_stall,
-        .offload_pool = test_options.offload_pool,
-    });
-
-    const Root = struct {
-        lio: *Libuv,
-        result: anyerror!void = {},
-        finished: bool = false,
-
-        fn start(arg: *anyopaque) void {
-            const root: *@This() = @ptrCast(@alignCast(arg));
-            root.result = func(root.lio.io());
-        }
-
-        fn finish(arg: *anyopaque) void {
-            const root: *@This() = @ptrCast(@alignCast(arg));
-            root.finished = true;
-        }
-    };
-    var root: Root = .{ .lio = &lio };
-    _ = try lio.spawnDetached(Root.start, Root.finish, &root);
-    _ = uv.uv_run(&loop, uv.UV_RUN_DEFAULT);
-
-    lio.deinit();
-    uv.uv_walk(&loop, struct {
-        fn cb(handle: [*c]uv.uv_handle_t, _: ?*anyopaque) callconv(.c) void {
-            @import("util.zig").closeIfOpen(handle, null);
-        }
-    }.cb, null);
-    _ = uv.uv_run(&loop, uv.UV_RUN_DEFAULT);
-    try testing.expectEqual(@as(c_int, 0), uv.uv_loop_close(&loop));
-
-    try testing.expect(root.finished);
-    return root.result;
-}
-
-fn sleepMs(io: Io, ms: i64) Io.Cancelable!void {
-    return Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(ms) }, io);
-}
-
-fn elapsedMs(io: Io, since: Io.Clock.Timestamp) i64 {
-    return since.untilNow(io).raw.toMilliseconds();
-}
-
-/// Keeps the thread busy for `ms` milliseconds without going through the Io.
-fn spinMs(ms: u64) void {
-    const start = uv.uv_hrtime();
-    while (uv.uv_hrtime() - start < ms * std.time.ns_per_ms) std.atomic.spinLoopHint();
-}
-
-/// What `on_stall` was told during a test.
-const StallLog = struct {
-    var count: usize = 0;
-    var owners: [8]?*anyopaque = @splat(null);
-    var durations: [8]u64 = @splat(0);
-
-    fn reset() void {
-        count = 0;
-        owners = @splat(null);
-        durations = @splat(0);
-    }
-
-    fn record(owner: ?*anyopaque, duration_ns: u64) void {
-        if (count < owners.len) {
-            owners[count] = owner;
-            durations[count] = duration_ns;
-        }
-        count += 1;
-    }
-};
-
-test "a task that runs too long without waiting is reported, with its owner" {
-    StallLog.reset();
-    try runOnLoopWith(.{ .stall_threshold_ns = 20 * std.time.ns_per_ms, .on_stall = StallLog.record }, struct {
-        fn busy(io: Io) Io.Cancelable!void {
-            // Waits first, so the stall is its own run, not its parent's.
-            try sleepMs(io, 1);
-            spinMs(40);
-        }
-
-        fn run(io: Io) anyerror!void {
-            var child = io.async(busy, .{io});
-            try child.await(io);
-            spinMs(40);
-        }
-    }.run);
-
-    // The child's run and the root's last run; nothing else ran that long.
-    try testing.expectEqual(@as(usize, 2), StallLog.count);
-    for (StallLog.owners[0..2], StallLog.durations[0..2]) |owner, duration| {
-        // A child task is reported with its parent's owner (the root's arg).
-        try testing.expect(owner != null);
-        try testing.expectEqual(StallLog.owners[0], owner);
-        try testing.expect(duration >= 40 * std.time.ns_per_ms);
-    }
-}
-
-test "waiting through the Io is not a stall" {
-    StallLog.reset();
-    try runOnLoopWith(.{ .stall_threshold_ns = 20 * std.time.ns_per_ms, .on_stall = StallLog.record }, struct {
-        fn run(io: Io) anyerror!void {
-            for (0..3) |_| {
-                spinMs(5);
-                try sleepMs(io, 40);
-            }
-        }
-    }.run);
-    try testing.expectEqual(@as(usize, 0), StallLog.count);
-}
-
-test "a zero threshold turns the stall check off" {
-    StallLog.reset();
-    try runOnLoopWith(.{ .on_stall = StallLog.record }, struct {
-        fn run(_: Io) anyerror!void {
-            spinMs(30);
-        }
-    }.run);
-    try testing.expectEqual(@as(usize, 0), StallLog.count);
-}
-
-/// Spins for `ms` milliseconds, yielding about every millisecond.
-fn spinYieldingMs(io: Io, ms: u64) Io.Cancelable!void {
-    const start = uv.uv_hrtime();
-    while (uv.uv_hrtime() - start < ms * std.time.ns_per_ms) {
-        spinMs(1);
-        try yield(io);
-    }
-}
-
-test "yield lets the other tasks run in the middle of a computation" {
-    try runOnLoop(struct {
-        fn tick(io: Io, ticks: *usize) Io.Cancelable!void {
-            while (true) {
-                try sleepMs(io, 10);
-                ticks.* += 1;
-            }
-        }
-
-        fn run(io: Io) anyerror!void {
-            var ticks: usize = 0;
-            var ticker = io.async(tick, .{ io, &ticks });
-            defer ticker.cancel(io) catch {};
-            try spinYieldingMs(io, 100);
-            try testing.expect(ticks >= 3);
-        }
-    }.run);
-}
-
-test "yield lets the loop serve I/O in the middle of a computation" {
-    try runOnLoop(struct {
-        fn serve(io: Io, server: *net.Server) !void {
-            const stream = try server.accept(io);
-            defer stream.close(io);
-            var buf: [1]u8 = undefined;
-            var reader = stream.reader(io, &buf);
-            _ = try reader.interface.takeByte();
-        }
-
-        fn client(io: Io, address: net.IpAddress, done: *bool) !void {
-            const stream = try address.connect(io, .{ .mode = .stream });
-            defer stream.close(io);
-            var buf: [8]u8 = undefined;
-            var writer = stream.writer(io, &buf);
-            try writer.interface.writeAll("x");
-            try writer.interface.flush();
-            done.* = true;
-        }
-
-        fn run(io: Io) anyerror!void {
-            var server = try listenLocal(io);
-            defer server.deinit(io);
-
-            var done = false;
-            var server_task = io.async(serve, .{ io, &server });
-            defer server_task.cancel(io) catch {};
-            var client_task = io.async(client, .{ io, server.socket.address, &done });
-            defer client_task.cancel(io) catch {};
-
-            // Connecting and sending need the loop to poll: they complete during the spin.
-            const start = uv.uv_hrtime();
-            while (!done and uv.uv_hrtime() - start < 2 * std.time.ns_per_s) {
-                spinMs(1);
-                try yield(io);
-            }
-            try testing.expect(done);
-            try server_task.await(io);
-        }
-    }.run);
-}
-
-test "yield is a cancelation point" {
-    try runOnLoop(struct {
-        fn compute(io: Io) Io.Cancelable!void {
-            while (true) {
-                spinMs(1);
-                try yield(io);
-            }
-        }
-
-        fn run(io: Io) anyerror!void {
-            var task = io.async(compute, .{io});
-            try sleepMs(io, 20);
-            try testing.expectError(error.Canceled, task.cancel(io));
-        }
-    }.run);
-}
-
-test "a computation that yields is not a stall" {
-    StallLog.reset();
-    try runOnLoopWith(.{ .stall_threshold_ns = 20 * std.time.ns_per_ms, .on_stall = StallLog.record }, struct {
-        fn run(io: Io) anyerror!void {
-            try spinYieldingMs(io, 100);
-        }
-    }.run);
-    try testing.expectEqual(@as(usize, 0), StallLog.count);
-}
-
-test "outside of this Io, yield only checks for cancelation" {
-    try yield(testing.io);
-}
-
-/// Runs `func` with an offload pool of `threads` threads.
-fn runWithPool(threads: usize, comptime func: fn (Io) anyerror!void) !void {
-    var pool: OffloadPool = .init(testing.allocator, threads);
-    defer pool.deinit();
-    try runOnLoopWith(.{ .offload_pool = &pool }, func);
-}
-
-test "offload runs the function on another thread while the loop keeps running" {
-    try runWithPool(2, struct {
-        fn busy(loop_thread: std.Thread.Id, ms: u64) u64 {
-            // Not the loop's thread.
-            std.debug.assert(std.Thread.getCurrentId() != loop_thread);
-            spinMs(ms);
-            return ms * 2;
-        }
-
-        fn tick(io: Io, ticks: *usize) Io.Cancelable!void {
-            while (true) {
-                try sleepMs(io, 10);
-                ticks.* += 1;
-            }
-        }
-
-        fn run(io: Io) anyerror!void {
-            var ticks: usize = 0;
-            var ticker = io.async(tick, .{ io, &ticks });
-            defer ticker.cancel(io) catch {};
-
-            try testing.expectEqual(@as(u64, 200), try offload(io, busy, .{ std.Thread.getCurrentId(), 100 }));
-            // The ticker ran while the function did: the loop was not blocked.
-            try testing.expect(ticks >= 3);
-        }
-    }.run);
-}
-
-test "offload returns the function's errors" {
-    try runWithPool(1, struct {
-        fn fail(value: u32) error{Odd}!u32 {
-            return if (value % 2 == 1) error.Odd else value;
-        }
-
-        fn run(io: Io) anyerror!void {
-            try testing.expectEqual(@as(u32, 4), try offload(io, fail, .{4}));
-            try testing.expectError(error.Odd, offload(io, fail, .{3}));
-        }
-    }.run);
-}
-
-test "canceling takes back an offloaded function no thread has started" {
-    const Shared = struct {
-        var release: std.atomic.Value(bool) = .init(false);
-        var started: std.atomic.Value(bool) = .init(false);
-        var queued_ran: std.atomic.Value(bool) = .init(false);
-    };
-    Shared.release.store(false, .monotonic);
-    Shared.started.store(false, .monotonic);
-    Shared.queued_ran.store(false, .monotonic);
-
-    try runWithPool(1, struct {
-        fn block() void {
-            Shared.started.store(true, .release);
-            while (!Shared.release.load(.acquire)) std.atomic.spinLoopHint();
-        }
-
-        fn queued() void {
-            Shared.queued_ran.store(true, .release);
-        }
-
-        fn offloadBlock(io: Io) Io.Cancelable!void {
-            return offload(io, block, .{});
-        }
-
-        fn offloadQueued(io: Io) Io.Cancelable!void {
-            return offload(io, queued, .{});
-        }
-
-        fn run(io: Io) anyerror!void {
-            // Occupies the pool's only thread.
-            var first = io.async(offloadBlock, .{io});
-            while (!Shared.started.load(.acquire)) try sleepMs(io, 1);
-
-            var second = io.async(offloadQueued, .{io});
-            try sleepMs(io, 10); // `second` is now waiting in the pool's queue.
-            try testing.expectError(error.Canceled, second.cancel(io));
-
-            // A running function is not interrupted: canceling waits for it.
-            Shared.release.store(true, .release);
-            first.cancel(io) catch {};
-        }
-    }.run);
-    try testing.expect(!Shared.queued_ran.load(.acquire));
-}
-
-test "without a pool, or outside of this Io, offload runs the function in place" {
-    const Add = struct {
-        fn add(a: u32, b: u32) u32 {
-            return a + b;
-        }
-
-        fn run(io: Io) anyerror!void {
-            try testing.expectEqual(@as(u32, 7), try offload(io, add, .{ 3, 4 }));
-        }
-    };
-    try testing.expectEqual(@as(u32, 5), try offload(testing.io, Add.add, .{ 2, 3 }));
-    try runOnLoop(Add.run);
-}
-
-test "natively implemented functions are the ones in the vtable" {
-    // `@hasDecl` only sees `pub` declarations: a native function that is not `pub` would
-    // silently be forwarded to the fallback instead.
-    inline for (@typeInfo(Libuv.native).@"struct".decl_names) |name| {
-        try testing.expect(@field(Libuv.vtable, name) == &@field(Libuv.native, name));
-    }
-    try testing.expect(Libuv.vtable.async == &Libuv.native.async);
-    try testing.expect(Libuv.vtable.futexWait == &Libuv.native.futexWait);
-}
-
-test "async tasks run concurrently and await returns their results" {
-    try runOnLoop(struct {
-        fn double(io: Io, x: u32) Io.Cancelable!u32 {
-            try sleepMs(io, 100);
-            return x * 2;
-        }
-
-        fn run(io: Io) anyerror!void {
-            const start = Io.Clock.Timestamp.now(io, .awake);
-            var a = io.async(double, .{ io, 1 });
-            var b = io.async(double, .{ io, 20 });
-            var c = try io.concurrent(double, .{ io, 300 });
-            try testing.expectEqual(@as(u32, 2), try a.await(io));
-            try testing.expectEqual(@as(u32, 40), try b.await(io));
-            try testing.expectEqual(@as(u32, 600), try c.await(io));
-            // The three sleeps overlap: well under the 300 ms they would take one after another.
-            try testing.expect(elapsedMs(io, start) < 250);
-        }
-    }.run);
-}
-
-test "canceling a future interrupts its wait" {
-    try runOnLoop(struct {
-        fn sleepLong(io: Io) Io.Cancelable!void {
-            try sleepMs(io, 60_000);
-        }
-
-        fn run(io: Io) anyerror!void {
-            const start = Io.Clock.Timestamp.now(io, .awake);
-            var future = io.async(sleepLong, .{io});
-            try sleepMs(io, 10);
-            try testing.expectError(error.Canceled, future.cancel(io));
-            try testing.expect(elapsedMs(io, start) < 1000);
-        }
-    }.run);
-}
-
-test "cancelation is reported once, can be re-armed, and respects protection" {
-    try runOnLoop(struct {
-        fn task(io: Io, saw_protected_sleep: *bool) Io.Cancelable!void {
-            // Wait for the cancel request, protected: the sleep completes normally.
-            {
-                const old = io.swapCancelProtection(.blocked);
-                defer _ = io.swapCancelProtection(old);
-                sleepMs(io, 50) catch unreachable;
-                saw_protected_sleep.* = true;
-            }
-            // The pending request fires at the next cancelation point, only once...
-            if (io.checkCancel()) |_| return error.Canceled else |_| {}
-            io.checkCancel() catch unreachable;
-            // ...unless it is re-armed.
-            io.recancel();
-            sleepMs(io, 60_000) catch |err| return err;
-            unreachable;
-        }
-
-        fn run(io: Io) anyerror!void {
-            var saw_protected_sleep = false;
-            const start = Io.Clock.Timestamp.now(io, .awake);
-            var future = io.async(task, .{ io, &saw_protected_sleep });
-            try sleepMs(io, 10);
-            try testing.expectError(error.Canceled, future.cancel(io));
-            try testing.expect(saw_protected_sleep);
-            try testing.expect(elapsedMs(io, start) < 1000);
-        }
-    }.run);
-}
-
-test "group runs every task and await waits for all of them" {
-    try runOnLoop(struct {
-        fn add(io: Io, counter: *u32, delay: i64) Io.Cancelable!void {
-            try sleepMs(io, delay);
-            counter.* += 1;
-        }
-
-        fn run(io: Io) anyerror!void {
-            var counter: u32 = 0;
-            var group: Io.Group = .init;
-            for (0..20) |i| group.async(io, add, .{ io, &counter, @as(i64, @intCast(i % 5)) * 10 });
-            try group.await(io);
-            try testing.expectEqual(@as(u32, 20), counter);
-            try testing.expect(group.token.raw == null);
-        }
-    }.run);
-}
-
-test "group cancel interrupts every task" {
-    try runOnLoop(struct {
-        fn wait(io: Io, canceled: *u32) Io.Cancelable!void {
-            sleepMs(io, 60_000) catch |err| {
-                canceled.* += 1;
-                return err;
-            };
-        }
-
-        fn run(io: Io) anyerror!void {
-            var canceled: u32 = 0;
-            var group: Io.Group = .init;
-            for (0..5) |_| try group.concurrent(io, wait, .{ io, &canceled });
-            try sleepMs(io, 10);
-            group.cancel(io);
-            try testing.expectEqual(@as(u32, 5), canceled);
-        }
-    }.run);
-}
-
-test "queue and mutex work between tasks" {
-    try runOnLoop(struct {
-        fn produce(io: Io, queue: *Io.Queue(u32)) !void {
-            for (1..101) |i| try queue.putOne(io, @intCast(i));
-            queue.close(io);
-        }
-
-        fn consume(io: Io, queue: *Io.Queue(u32), mutex: *Io.Mutex, sum: *u64) !void {
-            while (true) {
-                const item = queue.getOne(io) catch |err| switch (err) {
-                    error.Closed => return,
-                    else => |e| return e,
-                };
-                try mutex.lock(io);
-                defer mutex.unlock(io);
-                const before = sum.*;
-                // Wait while holding the lock: the other consumer has to wait for it.
-                try sleepMs(io, 1);
-                sum.* = before + item;
-            }
-        }
-
-        fn run(io: Io) anyerror!void {
-            var buffer: [4]u32 = undefined;
-            var queue: Io.Queue(u32) = .init(&buffer);
-            var mutex: Io.Mutex = .init;
-            var sum: u64 = 0;
-            var producer = io.async(produce, .{ io, &queue });
-            var consumer1 = io.async(consume, .{ io, &queue, &mutex, &sum });
-            var consumer2 = io.async(consume, .{ io, &queue, &mutex, &sum });
-            try producer.await(io);
-            try consumer1.await(io);
-            try consumer2.await(io);
-            try testing.expectEqual(@as(u64, 5050), sum);
-        }
-    }.run);
-}
-
-test "file operations are performed by the fallback Io" {
-    try runOnLoop(struct {
-        fn run(io: Io) anyerror!void {
-            var tmp = testing.tmpDir(.{});
-            defer tmp.cleanup();
-            try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "Hello from a fiber" });
-            const data = try tmp.dir.readFileAlloc(io, "hello.txt", testing.allocator, .limited(1024));
-            defer testing.allocator.free(data);
-            try testing.expectEqualStrings("Hello from a fiber", data);
-        }
-    }.run);
-}
-
-fn listenLocal(io: Io) !net.Server {
-    const address = try net.IpAddress.parseIp4("127.0.0.1", 0);
-    return address.listen(io, .{});
-}
-
-test "TCP sockets are managed by libuv" {
-    try runOnLoop(struct {
-        fn run(io: Io) anyerror!void {
-            var server = try listenLocal(io);
-            defer server.deinit(io);
-            const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
-            try testing.expect(lio.findSocket(server.socket.handle) != null);
-            try testing.expect(server.socket.address.getPort() != 0);
-
-            const client = try server.socket.address.connect(io, .{ .mode = .stream });
-            const accepted = try server.accept(io);
-            try testing.expect(lio.findSocket(client.socket.handle) != null);
-            try testing.expect(lio.findSocket(accepted.socket.handle) != null);
-            client.close(io);
-            accepted.close(io);
-            try testing.expect(lio.findSocket(client.socket.handle) == null);
-        }
-    }.run);
-}
-
-test "TCP echo of a large payload between tasks" {
-    try runOnLoop(struct {
-        fn echo(io: Io, server: *net.Server) !void {
-            const stream = try server.accept(io);
-            defer stream.close(io);
-            var read_buffer: [4096]u8 = undefined;
-            var write_buffer: [4096]u8 = undefined;
-            var reader = stream.reader(io, &read_buffer);
-            var writer = stream.writer(io, &write_buffer);
-            _ = try reader.interface.streamRemaining(&writer.interface);
-            try writer.interface.flush();
-        }
-
-        fn run(io: Io) anyerror!void {
-            var server = try listenLocal(io);
-            defer server.deinit(io);
-            var echoing = io.async(echo, .{ io, &server });
-            defer echoing.cancel(io) catch {};
-
-            // Larger than the socket buffers, so writes have to wait for the peer to read.
-            const payload = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
-            defer testing.allocator.free(payload);
-            for (payload, 0..) |*byte, i| byte.* = @truncate(i *% 7);
-
-            const stream = try server.socket.address.connect(io, .{ .mode = .stream });
-            defer stream.close(io);
-
-            const Sender = struct {
-                fn send(io_: Io, s: net.Stream, data: []const u8) !void {
-                    var buffer: [8192]u8 = undefined;
-                    var writer = s.writer(io_, &buffer);
-                    try writer.interface.writeAll(data);
-                    try writer.interface.flush();
-                    try s.shutdown(io_, .send);
-                }
-            };
-            var sending = io.async(Sender.send, .{ io, stream, payload });
-            defer sending.cancel(io) catch {};
-
-            var buffer: [8192]u8 = undefined;
-            var reader = stream.reader(io, &buffer);
-            const received = try reader.interface.allocRemaining(testing.allocator, .unlimited);
-            defer testing.allocator.free(received);
-
-            try sending.await(io);
-            try echoing.await(io);
-            try testing.expectEqualSlices(u8, payload, received);
-        }
-    }.run);
-}
-
-test "accept and read can be canceled, and the socket stays usable" {
-    try runOnLoop(struct {
-        fn acceptOne(io: Io, server: *net.Server) !net.Stream {
-            return server.accept(io);
-        }
-
-        fn readSome(io: Io, stream: net.Stream, buffer: []u8) !usize {
-            var bufs = [_][]u8{buffer};
-            return stream.read(io, &bufs);
-        }
-
-        fn run(io: Io) anyerror!void {
-            var server = try listenLocal(io);
-            defer server.deinit(io);
-
-            var accepting = io.async(acceptOne, .{ io, &server });
-            try sleepMs(io, 10);
-            try testing.expectError(error.Canceled, accepting.cancel(io));
-
-            const client = try server.socket.address.connect(io, .{ .mode = .stream });
-            defer client.close(io);
-            const accepted = try server.accept(io);
-            defer accepted.close(io);
-
-            var buffer: [16]u8 = undefined;
-            var reading = io.async(readSome, .{ io, accepted, &buffer });
-            try sleepMs(io, 10);
-            try testing.expectError(error.Canceled, reading.cancel(io));
-
-            var writer = client.writer(io, &.{});
-            try writer.interface.writeAll("ping");
-            try testing.expectEqual(@as(usize, 4), try readSome(io, accepted, &buffer));
-            try testing.expectEqualStrings("ping", buffer[0..4]);
-        }
-    }.run);
-}
-
-test "closing a socket wakes the task reading from it" {
-    try runOnLoop(struct {
-        fn readSome(io: Io, stream: net.Stream) !usize {
-            var buffer: [16]u8 = undefined;
-            var bufs = [_][]u8{&buffer};
-            return stream.read(io, &bufs);
-        }
-
-        fn run(io: Io) anyerror!void {
-            var server = try listenLocal(io);
-            defer server.deinit(io);
-            const client = try server.socket.address.connect(io, .{ .mode = .stream });
-            defer client.close(io);
-            const accepted = try server.accept(io);
-
-            var reading = io.async(readSome, .{ io, accepted });
-            try sleepMs(io, 10);
-            accepted.close(io);
-            try testing.expectError(error.SocketUnconnected, reading.await(io));
-        }
-    }.run);
-}
-
-test "connecting to a port nobody listens on fails" {
-    try runOnLoop(struct {
-        fn run(io: Io) anyerror!void {
-            var server = try listenLocal(io);
-            const address = server.socket.address;
-            server.deinit(io);
-            try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
-        }
-    }.run);
-}
-
-test "host names are resolved with libuv" {
-    try runOnLoop(struct {
-        fn run(io: Io) anyerror!void {
-            const host = try net.HostName.init("localhost");
-            var buffer: [16]net.HostName.LookupResult = undefined;
-            var results: Io.Queue(net.HostName.LookupResult) = .init(&buffer);
-            try host.lookup(io, &results, .{ .port = 80, .family = .ip4 });
-
-            var addresses: usize = 0;
-            while (results.getOne(io)) |result| switch (result) {
-                .address => |address| {
-                    addresses += 1;
-                    try testing.expectEqual(@as(u16, 80), address.getPort());
-                    try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, address.ip4.bytes);
-                },
-                .canonical_name => {},
-            } else |err| try testing.expectEqual(error.Closed, err);
-            try testing.expect(addresses > 0);
-
-            try testing.expectError(error.UnknownHostName, (try net.HostName.init("does-not-exist.invalid")).lookup(io, &results, .{ .port = 80 }));
-        }
-    }.run);
-}
-
-test "connecting by host name goes through lookup and connect" {
-    try runOnLoop(struct {
-        fn run(io: Io) anyerror!void {
-            const address = try net.IpAddress.parseIp4("127.0.0.1", 0);
-            var server = try address.listen(io, .{});
-            defer server.deinit(io);
-            const host = try net.HostName.init("localhost");
-            const stream = try host.connect(io, server.socket.address.getPort(), .{ .mode = .stream });
-            defer stream.close(io);
-            const accepted = try server.accept(io);
-            accepted.close(io);
-        }
-    }.run);
-}
-
-test "waiting for a connection does not block other tasks" {
-    try runOnLoop(struct {
-        fn acceptOne(io: Io, server: *net.Server) !void {
-            const stream = try server.accept(io);
-            stream.close(io);
-        }
-
-        fn run(io: Io) anyerror!void {
-            var server = try listenLocal(io);
-            defer server.deinit(io);
-
-            var accepting = io.async(acceptOne, .{ io, &server });
-
-            // Meanwhile, timers keep firing on time.
-            const start = Io.Clock.Timestamp.now(io, .awake);
-            for (0..10) |_| try sleepMs(io, 10);
-            try testing.expect(elapsedMs(io, start) < 1000);
-
-            const stream = try server.socket.address.connect(io, .{ .mode = .stream });
-            stream.close(io);
-            try accepting.await(io);
-        }
-    }.run);
-}
-
-test "a blocking fallback operation (UDP) does not block other tasks" {
-    try runOnLoop(struct {
-        fn receiveOne(io: Io, socket: *const net.Socket, buffer: []u8) ![]u8 {
-            // UDP sockets are not managed by libuv: this blocks a worker thread.
-            const message = try socket.receive(io, buffer);
-            return message.data;
-        }
-
-        fn run(io: Io) anyerror!void {
-            const local = try net.IpAddress.parseIp4("127.0.0.1", 0);
-            const receiver = try local.bind(io, .{ .mode = .dgram });
-            defer receiver.close(io);
-            const sender = try local.bind(io, .{ .mode = .dgram });
-            defer sender.close(io);
-
-            var buffer: [64]u8 = undefined;
-            var receiving = io.async(receiveOne, .{ io, &receiver, &buffer });
-
-            const start = Io.Clock.Timestamp.now(io, .awake);
-            for (0..10) |_| try sleepMs(io, 10);
-            try testing.expect(elapsedMs(io, start) < 1000);
-
-            try sender.send(io, &receiver.address, "datagram");
-            try testing.expectEqualStrings("datagram", try receiving.await(io));
-        }
-    }.run);
-}

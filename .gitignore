@@ -1,5 +1,7 @@
 .zig-cache
-.idea
 zig-out
-vcpkg
 zig-pkg
+
+# IDE files
+.idea
+*.iml

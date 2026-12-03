@@ -1,8 +1,8 @@
 //! The function types of handlers and middlewares, and the adapters between them.
 
 const std = @import("std");
-const Response = @import("http/response.zig").Response;
-const GenericRequest = @import("http/request.zig").GenericRequest;
+const Response = @import("../http/response.zig").Response;
+const GenericRequest = @import("../http/request.zig").GenericRequest;
 const GenericAction = @import("action.zig").GenericAction;
 
 pub fn Callback(comptime AppContext: type, comptime RequestContext: type) type {
@@ -79,7 +79,7 @@ test "wrapped middlewares and handlers work with an app context" {
         .response = &response,
         .index = 0,
         .app_context = &app,
-        .middleware_list = &.{@import("azig.zig").Azig(App, void).wrapMiddleware(plain.middleware)},
+        .middleware_list = &.{@import("../azig.zig").Azig(App, void).wrapMiddleware(plain.middleware)},
         .endpoint = Action.fromCallback(wrapCallback(App, void, plain.handler)),
     };
     try action.next();

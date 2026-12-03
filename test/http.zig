@@ -1,0 +1,624 @@
+//! End-to-end tests of HTTP handling: parsing, keep-alive and pipelining, timeouts and limits.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const mem = std.mem;
+const testing = std.testing;
+const uv = @import("uv");
+const azig_lib = @import("azig");
+const azig = azig_lib.Azig(void, void);
+const Config = azig.Config;
+const Request = azig.Request;
+const Response = azig.Response;
+const Action = azig.Action;
+const Router = azig.Router;
+const HttpError = azig.HttpError;
+const support = @import("support.zig");
+const startServer = support.startServer;
+const localUri = support.localUri;
+const raw_client = support.raw_client;
+const echoPathAndBody = support.echoPathAndBody;
+const sleepMs = support.sleepMs;
+const msSince = support.msSince;
+
+/// The server's limits these tests probe; they mirror `src/constants.zig`.
+const read_chunk_size: usize = 4096;
+/// `suggested_buffer_size`.
+const max_head_size: usize = 65536;
+
+test "start returns an error when the port is already in use" {
+    const TestServer = azig.Server;
+
+    const allocator = testing.allocator;
+
+    const onResponse = struct {
+        fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
+    }.onResponse;
+
+    var first = try TestServer.init(allocator, .{ .port = 0, .num_workers = 0, .reuse_port = false }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    defer first.deinit();
+    var running = try startServer(&first);
+    defer running.stop();
+    const port = running.port;
+
+    var second = try TestServer.init(allocator, .{ .num_workers = 0, .reuse_port = false }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    defer second.deinit();
+    second.config.port = port;
+    if (second.start()) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expect(err == error.BindFailed or err == error.ListenFailed);
+    }
+}
+
+test "stop called before start makes start return" {
+    const TestServer = azig.Server;
+
+    const allocator = testing.allocator;
+
+    const onResponse = struct {
+        fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
+    }.onResponse;
+
+    var server = try TestServer.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    defer server.deinit();
+    server.stop();
+    // Would block forever if the early stop request were lost.
+    try server.start();
+}
+
+test "testing server" {
+    const TestServer = azig.Server;
+
+    const allocator = testing.allocator;
+
+    const onResponse = struct {
+        fn onResponse(_: std.Io, request: *Request, response: *Response) !void {
+            if (mem.eql(u8, request.path, "/")) {
+                response.body = "Home Page";
+                try response.addHeader("Content-Type", "text/plain");
+            } else if (mem.eql(u8, request.path, "/error")) {
+                return HttpError.InternalServerError;
+            } else if (mem.eql(u8, request.path, "/bad-request")) {
+                return HttpError.BadRequest;
+            } else if (mem.eql(u8, request.path, "/timeout")) {
+                response.setResponseError(408);
+            } else if (mem.eql(u8, request.path, "/custom-status")) {
+                response.status_code = 201;
+                response.body = "Created";
+            } else if (mem.eql(u8, request.path, "/chunked")) {
+                response.body = request.body orelse "";
+                try response.addHeader("Content-Type", "text/plain");
+            } else {
+                response.status_code = 404;
+                response.body = "Not Found";
+            }
+        }
+    }.onResponse;
+
+    var server = try TestServer.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
+    defer client.deinit();
+
+    {
+        var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
+        defer allocating.deinit();
+        const uri = localUri(port, "");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri }, .response_writer = &allocating.writer });
+
+        try testing.expectEqual(std.http.Status.ok, req.status);
+        try testing.expectEqualStrings("Home Page", allocating.written());
+    }
+
+    {
+        const uri = localUri(port, "/error");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
+
+        try testing.expectEqual(std.http.Status.internal_server_error, req.status);
+    }
+
+    {
+        const uri = localUri(port, "/bad-request");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
+
+        try testing.expectEqual(std.http.Status.bad_request, req.status);
+    }
+
+    {
+        const uri = localUri(port, "/timeout");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
+
+        try testing.expectEqual(std.http.Status.request_timeout, req.status);
+    }
+
+    {
+        var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
+        defer allocating.deinit();
+
+        const uri = localUri(port, "/custom-status");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri }, .response_writer = &allocating.writer });
+
+        try testing.expectEqual(std.http.Status.created, req.status);
+        try testing.expectEqualStrings("Created", allocating.written());
+    }
+
+    {
+        var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
+        defer allocating.deinit();
+
+        const uri = localUri(port, "/not-found");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri }, .response_writer = &allocating.writer });
+
+        try testing.expectEqual(std.http.Status.not_found, req.status);
+        try testing.expectEqualStrings("Not Found", allocating.written());
+    }
+
+    {
+        var buffer: [131072]u8 = undefined;
+        for (0..buffer.len) |i| {
+            buffer[i] = @intCast(i % 256);
+        }
+
+        const uri = localUri(port, "");
+        const req = try client.fetch(.{ .method = .POST, .location = .{ .uri = uri }, .payload = &buffer });
+
+        try testing.expectEqual(std.http.Status.ok, req.status);
+    }
+
+    // Moves the read buffer after the head is parsed (slices must be rebased), then reuses a
+    // write buffer grown past its retained limit.
+    {
+        const payload = try allocator.alloc(u8, 200_000);
+        defer allocator.free(payload);
+        for (payload, 0..) |*byte, i| byte.* = @intCast(i % 251);
+
+        var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, payload.len);
+        defer allocating.deinit();
+
+        const echo_uri = localUri(port, "/chunked");
+        const echo = try client.fetch(.{ .method = .POST, .location = .{ .uri = echo_uri }, .payload = payload, .response_writer = &allocating.writer });
+        try testing.expectEqual(std.http.Status.ok, echo.status);
+        try testing.expectEqualSlices(u8, payload, allocating.written());
+
+        var small = try std.Io.Writer.Allocating.initCapacity(allocator, 64);
+        defer small.deinit();
+        const root_uri = localUri(port, "");
+        const root = try client.fetch(.{ .method = .GET, .location = .{ .uri = root_uri }, .response_writer = &small.writer });
+        try testing.expectEqual(std.http.Status.ok, root.status);
+        try testing.expectEqualStrings("Home Page", small.written());
+    }
+
+    {
+        const uri = localUri(port, "");
+        var req = try client.request(.POST, uri, .{});
+        defer req.deinit();
+
+        req.transfer_encoding = .{ .content_length = 0 };
+
+        var body = try req.sendBodyUnflushed(&.{});
+        try body.end();
+        try req.connection.?.flush();
+
+        const redirect_buffer: []u8 = try allocator.alloc(u8, 8 * 1024);
+        defer allocator.free(redirect_buffer);
+
+        const response = try req.receiveHead(redirect_buffer);
+        try testing.expectEqual(std.http.Status.ok, response.head.status);
+    }
+
+    {
+        var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
+        defer allocating.deinit();
+
+        const uri = localUri(port, "/chunked");
+        var req = try client.request(.POST, uri, .{});
+        defer req.deinit();
+
+        req.transfer_encoding = .chunked;
+        var staging: [1024]u8 = undefined;
+        var body = try req.sendBody(&staging);
+
+        var writer = body.writer;
+        _ = try writer.write("Hello");
+        _ = try writer.write(" World");
+        _ = try writer.write("!");
+
+        try body.end();
+        try req.connection.?.flush();
+
+        const redirect_buffer: []u8 = try allocator.alloc(u8, 8 * 1024);
+        defer allocator.free(redirect_buffer);
+
+        const response = try req.receiveHead(redirect_buffer);
+
+        try testing.expectEqual(std.http.Status.ok, response.head.status);
+    }
+}
+
+test "should handle mid-request timeout gracefully" {
+    const TestServer = azig.Server;
+
+    const allocator = testing.allocator;
+
+    const onResponse = struct {
+        fn onResponse(io: std.Io, _: *Request, _: *Response) !void {
+            try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(200) }, io);
+        }
+    }.onResponse;
+
+    var server = try TestServer.init(allocator, Config{
+        .num_workers = 0,
+        .port = 0,
+        .timeout = 100,
+    }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
+    defer client.deinit();
+
+    {
+        const uri = localUri(port, "");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
+
+        try testing.expectEqual(std.http.Status.request_timeout, req.status);
+    }
+}
+
+test "should handle mid-request timeout gracefully, where afterProcess is called BEFORE the on_close callback from the timeout" {
+    const TestServer = azig.Server;
+
+    const allocator = testing.allocator;
+
+    const onResponse = struct {
+        fn onResponse(io: std.Io, _: *Request, _: *Response) !void {
+            // Just past the 100 ms timeout, so the handler ends around when the 408 closes the
+            // connection (afterProcess may run before the close callbacks). Shielded from the cancel.
+            const old = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(old);
+            std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(110) }, io) catch unreachable;
+        }
+    }.onResponse;
+
+    var server = try TestServer.init(allocator, Config{
+        .num_workers = 0,
+        .timeout = 100,
+    }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
+    defer client.deinit();
+
+    {
+        const uri = localUri(port, "");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
+
+        try testing.expectEqual(std.http.Status.request_timeout, req.status);
+    }
+}
+
+test "should enforce max_payload_size limit" {
+    const TestServer = azig.Server;
+
+    const allocator = testing.allocator;
+
+    const onResponse = struct {
+        fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
+    }.onResponse;
+
+    const max_payload_size: u64 = comptime std.math.pow(u64, 2, 17);
+    var server = try TestServer.init(allocator, Config{
+        .num_workers = 0,
+        .max_payload_size = max_payload_size,
+    }, .{ .handlers = &.{.any("", onResponse)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
+    defer client.deinit();
+
+    {
+        var buffer: [std.math.pow(u64, 2, 18)]u8 = undefined;
+        for (0..buffer.len) |i| {
+            buffer[i] = @intCast(i % 256);
+        }
+
+        const uri = localUri(port, "");
+        const req = try client.fetch(.{ .method = .POST, .location = .{ .uri = uri }, .payload = &buffer });
+
+        try testing.expectEqual(std.http.Status.payload_too_large, req.status);
+    }
+}
+
+test "pipelined requests sent in a single write are answered in order" {
+    const allocator = testing.allocator;
+
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    const stream = try raw_client.connect(port);
+    defer stream.close(raw_client.io);
+
+    try raw_client.send(stream, "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n" ++
+        "POST /b HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello" ++
+        "POST /c HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n" ++
+        "GET /d HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(allocator);
+    for ([_][]const u8{ "/a:", "/b:hello", "/c:abcde", "/d:" }) |body| {
+        const response = try raw_client.okResponse(allocator, body);
+        defer allocator.free(response);
+        try expected.appendSlice(allocator, response);
+    }
+    try testing.expectEqualStrings(expected.items, received);
+}
+
+test "pipelined requests split across reads, including a large body, are answered in order" {
+    const allocator = testing.allocator;
+
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    const stream = try raw_client.connect(port);
+    defer stream.close(raw_client.io);
+
+    // Several read chunks, so the read buffer grows (and may move) after the head is parsed.
+    const large_body = try allocator.alloc(u8, 5 * read_chunk_size + 123);
+    defer allocator.free(large_body);
+    for (large_body, 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 26));
+
+    const large_head = try std.fmt.allocPrint(allocator, "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{large_body.len});
+    defer allocator.free(large_head);
+
+    try raw_client.send(stream, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /second HTTP/1.1\r\nHo");
+    raw_client.sleep(50);
+    try raw_client.send(stream, "st: localhost\r\nContent-Length: 3\r\n\r\nxyz");
+    try raw_client.send(stream, large_head);
+    try raw_client.send(stream, large_body[0..1000]);
+    raw_client.sleep(50);
+    try raw_client.send(stream, large_body[1000..]);
+
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+
+    const large_echo = try std.fmt.allocPrint(allocator, "/large:{s}", .{large_body});
+    defer allocator.free(large_echo);
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(allocator);
+    for ([_][]const u8{ "/first:", "/second:xyz", large_echo }) |body| {
+        const response = try raw_client.okResponse(allocator, body);
+        defer allocator.free(response);
+        try expected.appendSlice(allocator, response);
+    }
+    try testing.expectEqualStrings(expected.items, received);
+}
+
+test "bytes sent after an inactivity timeout are ignored and the server keeps serving" {
+    const allocator = testing.allocator;
+
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    {
+        const stream = try raw_client.connect(port);
+        defer stream.close(raw_client.io);
+
+        try raw_client.send(stream, "GET /slow HTTP/1.1\r\nHost: loc");
+        raw_client.sleep(150);
+        // Arrives after the timeout and must be ignored; the send fails if already closed.
+        raw_client.send(stream, "alhost\r\n\r\nGET /late HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {};
+
+        // The server closed with unread bytes, so a reset may lose the 408 client-side.
+        const received = raw_client.receiveAll(stream, allocator) catch try allocator.dupe(u8, "");
+        defer allocator.free(received);
+        if (received.len > 0) {
+            try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 408 "));
+            try testing.expect(mem.indexOf(u8, received, "/late") == null);
+            try testing.expect(mem.indexOf(u8, received, "200 OK") == null);
+        }
+    }
+
+    {
+        const stream = try raw_client.connect(port);
+        defer stream.close(raw_client.io);
+        try raw_client.send(stream, "GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        const expected = try raw_client.okResponse(allocator, "/after:");
+        defer allocator.free(expected);
+        try testing.expectEqualStrings(expected, received);
+    }
+}
+
+fn headerPerPath(_: std.Io, request: *Request, response: *Response) !void {
+    if (mem.eql(u8, request.path, "/first")) try response.addHeader("X-First", "yes");
+    response.body = try response.arena.allocator().dupe(u8, request.path);
+}
+
+test "a reused request and response carry nothing over to the next request" {
+    const allocator = testing.allocator;
+
+    var server = try azig.Server.init(allocator, .{ .port = 0, .num_workers = 0, .pool_size = 1 }, .{ .handlers = &.{.any("", headerPerPath)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    const stream = try raw_client.connect(port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, "GET /first?a=1 HTTP/1.1\r\nHost: localhost\r\nX-Only-First: 1\r\n\r\n" ++
+        "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nX-First: yes\r\nContent-Length: 6\r\n\r\n/first" ++
+        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n/second", received);
+}
+
+test "connections past max_connections are closed and the slot is reused once freed" {
+    const allocator = testing.allocator;
+
+    var server = try azig.Server.init(allocator, .{ .port = 0, .num_workers = 0, .max_connections = 1 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    const first = try raw_client.connect(port);
+    {
+        defer first.close(raw_client.io);
+        // Served first, so the server has accepted it before the second one arrives.
+        try raw_client.send(first, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var buf: [256]u8 = undefined;
+        var reader = first.reader(raw_client.io, &buf);
+        _ = try reader.interface.peekByte();
+
+        const second = try raw_client.connect(port);
+        defer second.close(raw_client.io);
+        raw_client.send(second, "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {};
+        const received = raw_client.receiveAll(second, allocator) catch try allocator.dupe(u8, "");
+        defer allocator.free(received);
+        try testing.expectEqualStrings("", received);
+    }
+
+    // Retried until the server has seen the first connection close.
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        const stream = try raw_client.connect(port);
+        defer stream.close(raw_client.io);
+        raw_client.send(stream, "GET /third HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {};
+        const received = raw_client.receiveAll(stream, allocator) catch try allocator.dupe(u8, "");
+        defer allocator.free(received);
+        if (received.len == 0 and attempt < 20) {
+            raw_client.sleep(10);
+            continue;
+        }
+        const expected = try raw_client.okResponse(allocator, "/third:");
+        defer allocator.free(expected);
+        try testing.expectEqualStrings(expected, received);
+        break;
+    }
+}
+
+test "an oversized request head gets a 431, whether it is complete or not" {
+    const allocator = testing.allocator;
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const filler = try allocator.alloc(u8, max_head_size);
+    defer allocator.free(filler);
+    @memset(filler, 'a');
+
+    for ([_][]const u8{ "\r\n\r\n", "" }) |end| {
+        const stream = try raw_client.connect(running.port);
+        defer stream.close(raw_client.io);
+        const head = try std.fmt.allocPrint(allocator, "GET / HTTP/1.1\r\nHost: localhost\r\nX-Filler: {s}{s}", .{ filler, end });
+        defer allocator.free(head);
+        try raw_client.send(stream, head);
+
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        try testing.expectEqualStrings("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n", received);
+    }
+}
+
+test "a chunked body larger than max_payload_size gets a 413, whether it is complete or not" {
+    const allocator = testing.allocator;
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0, .max_payload_size = 16 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const head = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const chunks = "10\r\n0123456789abcdef\r\n5\r\nhello\r\n";
+    for ([_][]const u8{ head ++ chunks, head ++ chunks ++ "0\r\n\r\n" }) |request| {
+        const stream = try raw_client.connect(running.port);
+        defer stream.close(raw_client.io);
+        try raw_client.send(stream, request);
+
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 413 "));
+    }
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    const expected = try raw_client.okResponse(allocator, "/:hello");
+    defer allocator.free(expected);
+    try testing.expectEqualStrings(expected, received);
+}
+
+test "a rejected request's body is drained, so the error response is not lost to a reset" {
+    const allocator = testing.allocator;
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0, .max_payload_size = 1024 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const body = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(body);
+    @memset(body, 'x');
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    // The body is still sent: closing with it unread would reset and could lose the 413.
+    try raw_client.send(stream, std.fmt.comptimePrint("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{256 * 1024}));
+    try raw_client.send(stream, body);
+
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    try testing.expectEqualStrings("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n", received);
+}
+
+fn invalidHeader(_: std.Io, _: *Request, response: *Response) !void {
+    // Bypasses addHeader's validation.
+    try response.headers.put("X-Bad", "a\r\nInjected: 1");
+    response.body = "partial";
+}
+
+test "a response with an invalid header is replaced by a plain 500" {
+    const allocator = testing.allocator;
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", invalidHeader)} }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    try testing.expectEqualStrings("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", received);
+}

@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const uv = @import("uv");
 const util = @import("../util.zig");
-const sockets_file = @import("sockets.zig");
+const sockets = @import("sockets.zig");
 const logger = std.log.scoped(.server);
 
 pub const supported = switch (builtin.os.tag) {
@@ -11,8 +11,7 @@ pub const supported = switch (builtin.os.tag) {
 };
 
 const env_name = "AZIG_WORKER";
-/// Worker thread i of a worker process gets its IPC channel on file descriptor
-/// `first_channel_fd + i`.
+/// Worker thread i of a worker process gets its IPC channel on fd `first_channel_fd + i`.
 pub const first_channel_fd = 3;
 const min_lifetime_ms: u64 = 1000;
 const clean_exit_delay_ms: u64 = 1000;
@@ -26,10 +25,9 @@ pub fn isWorkerProcess() bool {
     return true;
 }
 
-/// Process isolation: the executable is started again once per worker process, with the same
-/// arguments, and every worker process is restarted if it dies. The supervisor owns the
-/// listening sockets and hands one to each worker thread over its own IPC channel, so
-/// connections queued on them survive a crash. Closing the channels tells a process to stop.
+/// Process isolation: re-runs the executable (same arguments) once per worker process and
+/// restarts any that dies. It owns the listening sockets and hands one to each worker thread over
+/// its IPC channel, so queued connections survive a crash. Closing the channels means stop.
 pub fn Supervisor(comptime internals: anytype) type {
     const Server = internals.Server;
     return struct {
@@ -37,7 +35,7 @@ pub fn Supervisor(comptime internals: anytype) type {
 
         const Slot = struct {
             sup: *Self,
-            /// One per worker thread, like the channels.
+            /// One per worker thread.
             listeners: []*uv.uv_tcp_t,
             channels: []uv.uv_pipe_t,
             write_reqs: []uv.uv_write_t,
@@ -73,19 +71,19 @@ pub fn Supervisor(comptime internals: anytype) type {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            const reuse_port = sockets_file.usesReusePort(config);
-            const sockets = try arena.alloc(sockets_file.Socket, if (reuse_port) sup.processes * sup.threads else 1);
-            const port = try sockets_file.listen(allocator, config, sockets, reuse_port);
+            const reuse_port = sockets.usesReusePort(config);
+            const listeners = try arena.alloc(sockets.Socket, if (reuse_port) sup.processes * sup.threads else 1);
+            const port = try sockets.listen(allocator, config, listeners, reuse_port);
             var opened: usize = 0;
-            defer for (sockets[opened..]) |socket| sockets_file.close(socket);
+            defer for (listeners[opened..]) |socket| sockets.close(socket);
 
             const loop = &sup.loop;
             try util.initLoop(loop);
             defer util.closeLoop(loop);
 
             // Only sent to the workers, never watched here.
-            const handles = try arena.alloc(uv.uv_tcp_t, sockets.len);
-            for (handles, sockets) |*tcp, socket| {
+            const handles = try arena.alloc(uv.uv_tcp_t, listeners.len);
+            for (handles, listeners) |*tcp, socket| {
                 try util.uvCheck(uv.uv_tcp_init(loop, tcp), "initialize the server handle", error.ServerInitFailed);
                 try util.uvCheck(uv.uv_tcp_open(tcp, socket), "open the listening socket", error.ServerInitFailed);
                 opened += 1;
@@ -222,8 +220,8 @@ pub fn Supervisor(comptime internals: anytype) type {
             _ = uv.uv_timer_start(&slot.timer, onRespawnTimer, slot.next_delay, 0);
         }
 
-        /// A crash right after starting backs off; a clean exit (the worker got the terminal's
-        /// Ctrl+C before the supervisor) waits long enough for the shutdown to begin.
+        /// A crash right after starting backs off; a clean exit (the worker got Ctrl+C before
+        /// the supervisor) waits long enough for the shutdown to begin.
         fn backoff(slot: *Slot, crashed: bool) u64 {
             return nextDelay(&slot.failures, crashed, uv.uv_now(&slot.sup.loop) -| slot.spawned_at);
         }
@@ -253,8 +251,8 @@ pub fn Supervisor(comptime internals: anytype) type {
     };
 }
 
-/// The delay before restarting a worker process that ran for `lifetime_ms`. `failures` counts
-/// the crashes in a row, each soon after the previous restart.
+/// Restart delay for a worker process that ran `lifetime_ms`. `failures` counts consecutive
+/// crashes soon after a restart.
 fn nextDelay(failures: *u6, crashed: bool, lifetime_ms: u64) u64 {
     if (!crashed) return clean_exit_delay_ms;
     if (lifetime_ms >= min_lifetime_ms) failures.* = 0;
@@ -263,8 +261,8 @@ fn nextDelay(failures: *u6, crashed: bool, lifetime_ms: u64) u64 {
     return delay;
 }
 
-/// The arguments this process was started with, as a null-terminated list for uv_spawn.
-/// Zig only hands them to `main`, so they are read back from the operating system.
+/// This process's arguments, null-terminated for uv_spawn. Zig only hands them to `main`, so
+/// they are read back from the OS.
 fn processArgs(arena: std.mem.Allocator, loop: *uv.uv_loop_t) ![:null]?[*:0]u8 {
     switch (builtin.os.tag) {
         // Passed verbatim: the whole command line as a single argument.
@@ -393,8 +391,7 @@ test "readFile reads a whole file through libuv" {
     try testing.expectEqual(@as(c_int, 0), uv.uv_loop_init(&loop));
     defer _ = uv.uv_loop_close(&loop);
 
-    // The test executable: far bigger than one 4096-byte read. (`/proc/self/maps` is not: the
-    // statically linked test binary can have under 4096 bytes of mappings.)
+    // Bigger than one 4096-byte read (`/proc/self/maps` of the static test binary may not be).
     const path = "/proc/self/exe";
     var stat_req: uv.uv_fs_t = undefined;
     try testing.expectEqual(@as(c_int, 0), uv.uv_fs_stat(&loop, &stat_req, path, null));
@@ -411,6 +408,5 @@ test "isWorkerProcess reads and clears the worker flag" {
     try testing.expect(!isWorkerProcess());
     try testing.expectEqual(@as(c_int, 0), uv.uv_os_setenv(env_name, "1"));
     try testing.expect(isWorkerProcess());
-    // Cleared, so processes this one starts are not workers by accident.
     try testing.expect(!isWorkerProcess());
 }

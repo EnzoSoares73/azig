@@ -66,9 +66,8 @@ pub const Response = struct {
         }
     }
 
-    /// Serializes the response into a newly allocated buffer owned by the caller.
-    /// The buffer does not reference the response, so it stays valid after the
-    /// response (and its arena) are destroyed, e.g. while an async write is in flight.
+    /// Serializes into a new caller-owned buffer. It does not reference the response, so it
+    /// outlives it (and its arena), e.g. during an async write.
     pub fn toString(self: *Self, allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -261,7 +260,6 @@ test "Response status code strings" {
 
     var response = Response.init(allocator);
 
-    // Test known status codes
     response.status_code = 200;
     const ok_str = try response.toString(allocator);
     defer allocator.free(ok_str);
@@ -272,13 +270,11 @@ test "Response status code strings" {
     defer allocator.free(not_found_str);
     try testing.expect(mem.startsWith(u8, not_found_str, "HTTP/1.1 404 Not Found\r\n"));
 
-    // Test unknown status code
     response.status_code = 999;
     const unknown_str = try response.toString(allocator);
     defer allocator.free(unknown_str);
     try testing.expect(mem.startsWith(u8, unknown_str, "HTTP/1.1 999 Unknown\r\n"));
 
-    // Past std.http.Status's range.
     response.status_code = 2000;
     const out_of_range_str = try response.toString(allocator);
     defer allocator.free(out_of_range_str);

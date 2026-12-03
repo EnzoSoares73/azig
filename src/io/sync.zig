@@ -1,12 +1,9 @@
 const std = @import("std");
 
-/// The `Io` used by the locks (`std.Io.Mutex`) that guard state shared between threads: the
-/// pools, and the server's stop signalling, which `stop()` reaches from any thread.
-///
-/// Those locks are taken from threads that are not tasks of any particular `Io` (the event
-/// loop's own context, the thread calling `stop()`), so they need an `Io` whose futex works
-/// from every thread. `Io.Threaded`'s futex is the operating system's, so its global instance
-/// does; locking only ever uses its futex, never its thread pool.
+/// The `Io` for `std.Io.Mutex`es shared between threads (the pools, the server's stop
+/// signalling). They are taken outside any task (the loop's own context, the thread calling
+/// `stop()`), so they need a futex that works from every thread: `Io.Threaded`'s is the OS's.
+/// Locking uses only its futex, never its thread pool.
 pub fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }

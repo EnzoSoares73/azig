@@ -1,15 +1,15 @@
 const std = @import("std");
-const Middleware = @import("../handler.zig").Middleware;
-const wrapMiddleware = @import("../handler.zig").wrapMiddleware;
+const Middleware = @import("../routing/handler.zig").Middleware;
+const wrapMiddleware = @import("../routing/handler.zig").wrapMiddleware;
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const Response = @import("../http/response.zig").Response;
 const GenericRequest = @import("../http/request.zig").GenericRequest;
-const GenericAction = @import("../action.zig").GenericAction;
+const GenericAction = @import("../routing/action.zig").GenericAction;
 
 pub const CorsOptions = struct {
     origins: []const []const u8 = &.{"*"},
     credentials: bool = false,
-    // In case this is empty, just echo requested headers back
+    /// null echoes the requested headers back.
     allow_headers: ?[]const []const u8 = null,
     expose_headers: []const []const u8 = &.{},
     max_age: ?u32 = null,

@@ -1,4 +1,4 @@
-//! A bounded pool of threads for work that must not run on an event loop
+//! A bounded pool of threads for work that must not run on an event loop.
 const std = @import("std");
 const sync = @import("sync.zig");
 

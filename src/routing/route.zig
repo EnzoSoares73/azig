@@ -1,18 +1,18 @@
 const std = @import("std");
 const sv = @import("schema_validator");
-const Response = @import("http/response.zig").Response;
-const GenericRequest = @import("http/request.zig").GenericRequest;
+const Response = @import("../http/response.zig").Response;
+const GenericRequest = @import("../http/request.zig").GenericRequest;
 const GenericAction = @import("action.zig").GenericAction;
 const GenericRouter = @import("router.zig").GenericRouter;
 const RouteConfig = @import("router.zig").RouteConfig;
 const Params = @import("router.zig").Params;
-const Fields = @import("http/fields.zig").Fields;
-const ValueIterator = @import("http/fields.zig").ValueIterator;
-const HttpError = @import("http/http_error.zig").HttpError;
-const negotiation = @import("http/negotiation.zig");
+const Fields = @import("../http/fields.zig").Fields;
+const ValueIterator = @import("../http/fields.zig").ValueIterator;
+const HttpError = @import("../http/http_error.zig").HttpError;
+const negotiation = @import("../http/negotiation.zig");
 const invoke = @import("handler.zig").invoke;
 const Endpoint = @import("handler.zig").Endpoint;
-const libuv_io = @import("libuv_io.zig");
+const libuv_io = @import("../io/libuv.zig");
 
 /// A schema-validator schema for each part of the request to validate. Parts without one keep
 /// their raw type in `Request`.
@@ -57,11 +57,9 @@ pub fn TypedRequest(comptime RequestContext: type, comptime schemas: Schemas) ty
         query_params: QueryType(schemas),
         path_params: PathType(schemas),
         body: BodyType(schemas),
-        /// Shared with the router middlewares: what they set is here, what is set here they see
-        /// once `next` returns.
+        /// Shared with the router middlewares; changes are visible both ways.
         context: *RequestContext,
-        /// The body's media type without parameters, set when the route has `consumes`. Like
-        /// there, it is only set once the middlewares have run.
+        /// Body media type without parameters. Set only with `consumes`, after the middlewares run.
         content_type: ?[]const u8 = null,
         headers: *const Fields,
 
@@ -310,7 +308,6 @@ const Harness = struct {
     var seen_by_middleware = false;
 
     fn middleware(_: std.Io, request: *All.Request, _: *Response, action: All.Action) anyerror!void {
-        // Typed, with no cast: the id is a u32 here already.
         seen_by_middleware = request.path_params.id > 0;
         request.context.user = request.path_params.id * 10;
         try action.next();
@@ -380,7 +377,6 @@ test "valid input reaches the typed middlewares and the handler" {
     try testing.expectEqual(@as(u32, 7), seen.id);
     try testing.expectEqualStrings("Ana", seen.name[0..seen.name_len]);
     try testing.expectEqual(@as(u16, 200), h.response.status_code);
-    // The context is the pooled request's: router middlewares see what typed ones set.
     try testing.expectEqual(@as(u32, 70), seen.user);
     try testing.expectEqual(@as(u32, 70), h.request.context.user);
 }

@@ -7,6 +7,7 @@ It requires Zig 0.17.1
 ## Table of Contents
 
 * [Installation](#installation)
+* [Examples](#examples)
 * [Basic use](#basic-use)
 * [Handlers and std.Io](#handlers-and-stdio)
 * [Routing](#routing)
@@ -35,6 +36,19 @@ const azig = b.dependency("azig", .{
 }).module("azig");
 exe.root_module.addImport("azig", azig);
 ```
+
+## Examples
+
+[`examples/`](examples) holds complete programs for the topics below, built by `zig build` (so
+they always compile against the current API). Run one with `zig build run-<name>`:
+
+| Example                                      | Shows                                                      |
+|----------------------------------------------|------------------------------------------------------------|
+| [`hello`](examples/hello.zig)                | The smallest server                                        |
+| [`routing`](examples/routing.zig)            | Router trees, middlewares, path params, route config, content negotiation |
+| [`contexts`](examples/contexts.zig)          | Global and request contexts                                |
+| [`validation`](examples/validation.zig)      | Typed routes validated with schemas                        |
+| [`offload`](examples/offload.zig)            | `yield`, `offload` and offloaded handlers                  |
 
 ## Basic use
 

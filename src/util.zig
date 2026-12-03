@@ -18,8 +18,7 @@ pub fn shrinkOrClear(list: anytype, allocator: std.mem.Allocator, max_capacity: 
     }
 }
 
-/// Logs a failed libuv call and returns `err`. A warning rather than an error: the caller
-/// decides how serious it is.
+/// Logs a failed libuv call (as a warning: the caller decides how serious it is), returns `err`.
 pub fn uvCheck(result: c_int, comptime action: []const u8, err: anytype) @TypeOf(err)!void {
     if (result < 0) {
         logger.warn("Failed to " ++ action ++ ": {s}", .{uv.uv_strerror(result)});

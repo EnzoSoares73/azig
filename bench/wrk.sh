@@ -23,22 +23,16 @@ OUT=$(mktemp -d)
 variants=("$@")
 [ ${#variants[@]} -eq 0 ] && variants=(single:true:0:1 threads8:true:0:8 proc8:true:8:1 proc4x2:true:4:2 proc8_shared:false:8:1)
 
-# The config is comptime, so each variant is a rebuild with a patched main.zig.
-pattern='azig.Config{ .reuse_port = true }'
-grep -qF "$pattern" src/main.zig || { echo "src/main.zig does not contain: $pattern" >&2; exit 1; }
-cp src/main.zig "$OUT/main.zig"
-trap 'cp "$OUT/main.zig" src/main.zig' EXIT
-
 # Not a shell function: a backgrounded function is a subshell, which ignores SIGINT.
-server_cmd=(./zig-out/bin/azig)
+server_cmd=(./zig-out/bin/azig-bench)
 [ -n "$SERVER_CPUS" ] && server_cmd=(taskset -c "$SERVER_CPUS" "${server_cmd[@]}")
 wrk_cmd=(wrk)
 [ -n "$WRK_CPUS" ] && wrk_cmd=(taskset -c "$WRK_CPUS" wrk)
 
 for variant in "${variants[@]}"; do
     IFS=: read -r label reuse workers threads <<<"$variant"
-    sed "s/$pattern/azig.Config{ .reuse_port = $reuse, .num_workers = $workers, .threads = $threads }/" "$OUT/main.zig" > src/main.zig
-    zig build -Doptimize=ReleaseFast
+    # The config is comptime, so each variant is a rebuild (see bench/server.zig).
+    zig build bench -Doptimize=ReleaseFast -Dbench-reuse-port="$reuse" -Dbench-workers="$workers" -Dbench-threads="$threads"
 
     "${server_cmd[@]}" >"$OUT/server-$label.log" 2>&1 &
     pid=$!

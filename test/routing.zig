@@ -1,0 +1,475 @@
+//! End-to-end tests of routing: routers, middlewares, typed routes, and content negotiation.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const mem = std.mem;
+const testing = std.testing;
+const uv = @import("uv");
+const azig_lib = @import("azig");
+const azig = azig_lib.Azig(void, void);
+const Config = azig.Config;
+const Request = azig.Request;
+const Response = azig.Response;
+const Action = azig.Action;
+const Router = azig.Router;
+const HttpError = azig.HttpError;
+const support = @import("support.zig");
+const startServer = support.startServer;
+const localUri = support.localUri;
+const raw_client = support.raw_client;
+const echoPathAndBody = support.echoPathAndBody;
+const sleepMs = support.sleepMs;
+const msSince = support.msSince;
+
+test "should call middlewares in order" {
+    const RequestContext = struct {
+        counter: u8,
+    };
+    const TestServer = azig_lib.Azig(void, RequestContext).Server;
+    const CtxRequest = azig_lib.Azig(void, RequestContext).Request;
+    const CtxAction = azig_lib.Azig(void, RequestContext).Action;
+
+    const allocator = testing.allocator;
+
+    const onResponse = struct {
+        fn onResponse(_: std.Io, request: *CtxRequest, _: *Response) !void {
+            try testing.expectEqual(request.context.counter, 3);
+            request.context.counter = 4;
+        }
+    }.onResponse;
+
+    const mid1 = struct {
+        fn mid(_: std.Io, request: *CtxRequest, _: *Response, action: CtxAction) !void {
+            request.context.counter = 1;
+            try action.next();
+            try testing.expectEqual(request.context.counter, 6);
+            request.context.counter = 7;
+        }
+    }.mid;
+
+    const mid2 = struct {
+        fn mid(_: std.Io, request: *CtxRequest, _: *Response, action: CtxAction) !void {
+            try testing.expectEqual(request.context.counter, 1);
+            request.context.counter = 2;
+            try action.next();
+            try testing.expectEqual(request.context.counter, 5);
+            request.context.counter = 6;
+        }
+    }.mid;
+
+    const mid3 = struct {
+        fn mid(_: std.Io, request: *CtxRequest, _: *Response, action: CtxAction) !void {
+            try testing.expectEqual(request.context.counter, 2);
+            request.context.counter = 3;
+            try action.next();
+            try testing.expectEqual(request.context.counter, 4);
+            request.context.counter = 5;
+        }
+    }.mid;
+
+    var server = try TestServer.init(allocator, Config{ .num_workers = 0, .port = 0 }, .{
+        .middlewares = &.{ mid1, mid2, mid3 },
+        .handlers = &.{.any("", onResponse)},
+    }, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
+    defer client.deinit();
+
+    {
+        const uri = localUri(port, "");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
+
+        try testing.expectEqual(std.http.Status.ok, req.status);
+    }
+}
+
+fn routedUsers(_: std.Io, _: *Request, response: *Response) !void {
+    response.body = "list";
+}
+
+fn routedCreate(_: std.Io, _: *Request, response: *Response) !void {
+    response.status_code = 201;
+    response.body = "created";
+}
+
+fn routedUser(_: std.Io, request: *Request, response: *Response) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {s}", .{request.path_params.get("id").?});
+}
+
+fn routedAccepted(_: std.Io, _: *Request, response: *Response) !void {
+    response.body = "queued";
+}
+
+fn routedOverride(_: std.Io, _: *Request, response: *Response) !void {
+    response.status_code = 200;
+    response.body = "done now";
+}
+
+const routed_router: Router = .{
+    .handlers = &.{
+        .get("/users", routedUsers),
+        .post("/users", routedCreate),
+        .get("/users/:id", routedUser),
+    },
+    .routes = &.{.{
+        .path = "/jobs",
+        .config = .{ .status = .accepted },
+        .handlers = &.{ .post("", routedAccepted), .put("", routedOverride) },
+    }},
+};
+
+fn routedRequest(allocator: mem.Allocator, port: u16, comptime request_line: []const u8) ![]u8 {
+    const stream = try raw_client.connect(port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, request_line ++ " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    return raw_client.receiveAll(stream, allocator);
+}
+
+test "routes are chosen by path and method" {
+    const allocator = testing.allocator;
+
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, routed_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    {
+        const received = try routedRequest(allocator, port, "GET /users");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\nlist"));
+    }
+    {
+        const received = try routedRequest(allocator, port, "POST /users");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 201 Created\r\n"));
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\ncreated"));
+    }
+    {
+        const received = try routedRequest(allocator, port, "GET /users/42");
+        defer allocator.free(received);
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\nuser 42"));
+    }
+    {
+        // HEAD is answered by the GET handler, without the body.
+        const received = try routedRequest(allocator, port, "HEAD /users");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(mem.indexOf(u8, received, "Content-Length: 4\r\n") != null);
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\n"));
+    }
+    {
+        const received = try routedRequest(allocator, port, "DELETE /users");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 405 Method Not Allowed\r\n"));
+        try testing.expect(mem.indexOf(u8, received, "Allow: GET, HEAD, POST\r\n") != null);
+    }
+    {
+        const received = try routedRequest(allocator, port, "GET /nope");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 404 Not Found\r\n"));
+    }
+    {
+        const received = try routedRequest(allocator, port, "POST /jobs");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 202 Accepted\r\n"));
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\nqueued"));
+    }
+    {
+        // The handler overrides the router's default status.
+        const received = try routedRequest(allocator, port, "PUT /jobs");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\ndone now"));
+    }
+    {
+        const received = try routedRequest(allocator, port, "DELETE /jobs");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 405 Method Not Allowed\r\n"));
+    }
+}
+
+var guarded_requests = std.atomic.Value(u32).init(0);
+
+fn countRequests(_: std.Io, _: *Request, response: *Response, action: Action) !void {
+    _ = guarded_requests.fetchAdd(1, .monotonic);
+    try response.addHeader("X-Seen", "1");
+    try action.next();
+}
+
+fn requireUser(_: std.Io, request: *Request, _: *Response, action: Action) !void {
+    if (request.getHeader("X-User") == null) return error.Unauthorized;
+    try action.next();
+}
+
+const guarded_router: Router = .{
+    .middlewares = &.{countRequests},
+    .routes = &.{.{
+        .path = "/api",
+        .middlewares = &.{requireUser},
+        .handlers = &.{.get("/users", routedUsers)},
+    }},
+};
+
+fn guardedRequest(allocator: mem.Allocator, port: u16, comptime request_line: []const u8, comptime headers: []const u8) ![]u8 {
+    const stream = try raw_client.connect(port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, request_line ++ " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n" ++ headers ++ "\r\n");
+    return raw_client.receiveAll(stream, allocator);
+}
+
+test "404 and 405 run the middlewares of the routers the path is under" {
+    const allocator = testing.allocator;
+
+    guarded_requests.store(0, .monotonic);
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, guarded_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "GET /nope", "", "HTTP/1.1 404 Not Found\r\n" },
+        // The "/api" middleware rejects before the 404 / 405 is revealed.
+        .{ "GET /api/nope", "", "HTTP/1.1 401 Unauthorized\r\n" },
+        .{ "DELETE /api/users", "", "HTTP/1.1 401 Unauthorized\r\n" },
+        .{ "GET /api/nope", "X-User: ana\r\n", "HTTP/1.1 404 Not Found\r\n" },
+        .{ "DELETE /api/users", "X-User: ana\r\n", "HTTP/1.1 405 Method Not Allowed\r\n" },
+        .{ "GET /api/users", "X-User: ana\r\n", "HTTP/1.1 200 OK\r\n" },
+    };
+    inline for (cases) |case| {
+        const received = try guardedRequest(allocator, port, case[0], case[1]);
+        defer allocator.free(received);
+        testing.expect(mem.startsWith(u8, received, case[2])) catch |err| {
+            std.debug.print("{s} ({s}) got:\n{s}\n", .{ case[0], case[1], received });
+            return err;
+        };
+        try testing.expect(mem.indexOf(u8, received, "X-Seen: 1\r\n") != null);
+        const has_allow = mem.indexOf(u8, received, "Allow: GET, HEAD\r\n") != null;
+        try testing.expectEqual(mem.startsWith(u8, case[2], "HTTP/1.1 405"), has_allow);
+    }
+    try testing.expectEqual(@as(u32, cases.len), guarded_requests.load(.monotonic));
+}
+
+const sv = azig_lib.schema_validator;
+const Rename = azig.Route(.{
+    .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
+    .body = sv.Schema(.{ .name = sv.String(.{ .min = 1 }) }, .{}),
+});
+
+fn notThirteen(_: std.Io, request: *Rename.Request, response: *Response, action: Rename.Action) !void {
+    if (request.path_params.id == 13) {
+        response.status_code = 403;
+        return;
+    }
+    try action.next();
+}
+
+fn renameUser(_: std.Io, request: *Rename.Request, response: *Response) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}:{s}", .{ request.path_params.id, request.body.name });
+}
+
+const validated_router: Router = .{
+    .handlers = &.{Rename.handler(.{
+        .path = "/users/:id",
+        .method = .PUT,
+        .callback = renameUser,
+        .middlewares = &.{notThirteen},
+    })},
+};
+
+test "typed routes answer 400 with the issues, or pass the input to their middlewares and handler" {
+    const allocator = testing.allocator;
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, validated_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "/users/7", "{\"name\":\"Ana\"}", "HTTP/1.1 200 OK\r\n" },
+        .{ "/users/0", "{\"name\":\"\"}", "HTTP/1.1 400 Bad Request\r\n" },
+        .{ "/users/13", "{\"name\":\"Ana\"}", "HTTP/1.1 403 Forbidden\r\n" },
+    };
+    const bodies = [_][]const u8{
+        "\r\n\r\n7:Ana",
+        "\r\n\r\n{\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"},{\"location\":\"body\",\"path\":\"name\",\"message\":\"must be at least 1 character\"}]}",
+        "\r\n\r\n",
+    };
+    inline for (cases, bodies) |case, body| {
+        const stream = try raw_client.connect(running.port);
+        defer stream.close(raw_client.io);
+        try raw_client.send(stream, std.fmt.comptimePrint(
+            "PUT {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ case[0], case[1].len, case[1] },
+        ));
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        testing.expect(mem.startsWith(u8, received, case[2]) and mem.endsWith(u8, received, body)) catch |err| {
+            std.debug.print("{s} got:\n{s}\n", .{ case[0], received });
+            return err;
+        };
+    }
+}
+
+fn negotiatedDoc(_: std.Io, _: *Request, response: *Response) !void {
+    response.body = if (mem.eql(u8, response.content_type.?, "text/html")) "<p>doc</p>" else "{\"doc\":1}";
+}
+
+fn negotiatedOwnHeader(_: std.Io, _: *Request, response: *Response) !void {
+    try response.addHeader("Content-Type", "application/json; charset=utf-8");
+    response.body = "{}";
+}
+
+const negotiated_router: Router = .{
+    .config = .{ .produces = &.{ "application/json", "text/html" } },
+    .handlers = &.{
+        .get("/doc", negotiatedDoc),
+        .{ .path = "/own", .callback = negotiatedOwnHeader, .config = .{ .produces = &.{"application/json"} } },
+    },
+    .routes = &.{.{
+        .path = "/api",
+        .middlewares = &.{requireUser},
+        .handlers = &.{.get("/doc", negotiatedDoc)},
+    }},
+};
+
+test "produces negotiates the response type from Accept" {
+    const allocator = testing.allocator;
+
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, negotiated_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    {
+        // No Accept: the first type.
+        const received = try guardedRequest(allocator, port, "GET /doc", "");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(mem.indexOf(u8, received, "Content-Type: application/json\r\n") != null);
+        try testing.expect(mem.indexOf(u8, received, "Vary: Accept\r\n") != null);
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\n{\"doc\":1}"));
+    }
+    {
+        const received = try guardedRequest(allocator, port, "GET /doc", "Accept: application/json;q=0.5, text/*\r\n");
+        defer allocator.free(received);
+        try testing.expect(mem.indexOf(u8, received, "Content-Type: text/html\r\n") != null);
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\n<p>doc</p>"));
+    }
+    {
+        // HEAD keeps the type, drops the body.
+        const received = try guardedRequest(allocator, port, "HEAD /doc", "Accept: text/html\r\n");
+        defer allocator.free(received);
+        try testing.expect(mem.indexOf(u8, received, "Content-Type: text/html\r\n") != null);
+        try testing.expect(mem.endsWith(u8, received, "\r\n\r\n"));
+    }
+    {
+        const received = try guardedRequest(allocator, port, "GET /doc", "Accept: image/png\r\n");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 406 Not Acceptable\r\n"));
+        try testing.expect(mem.indexOf(u8, received, "Vary: Accept\r\n") != null);
+        try testing.expect(mem.indexOf(u8, received, "Content-Type:") == null);
+    }
+    {
+        // The handler's own Content-Type wins; a single type needs no Vary.
+        const received = try guardedRequest(allocator, port, "GET /own", "Accept: application/*\r\n");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, received, "Content-Type:"));
+        try testing.expect(mem.indexOf(u8, received, "Content-Type: application/json; charset=utf-8\r\n") != null);
+        try testing.expect(mem.indexOf(u8, received, "Vary:") == null);
+    }
+    {
+        const received = try guardedRequest(allocator, port, "GET /own", "Accept: text/html\r\n");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 406 Not Acceptable\r\n"));
+    }
+    {
+        // Middlewares run first: an unauthenticated client gets the 401, not the 406.
+        const received = try guardedRequest(allocator, port, "GET /api/doc", "Accept: image/png\r\n");
+        defer allocator.free(received);
+        try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 401 Unauthorized\r\n"));
+    }
+}
+
+fn consumedEcho(_: std.Io, request: *Request, response: *Response) !void {
+    response.body = request.content_type orelse "none";
+}
+
+const consumes_router: Router = .{
+    .config = .{ .consumes = &.{ "application/json", "image/*" }, .produces = &.{"text/plain"} },
+    .handlers = &.{
+        .get("/items", consumedEcho),
+        .post("/items", consumedEcho),
+        .put("/items", consumedEcho),
+        .patch("/items", consumedEcho),
+    },
+    .routes = &.{
+        .{ .path = "/api", .middlewares = &.{requireUser}, .handlers = &.{.post("/items", consumedEcho)} },
+        .{ .path = "/raw", .config = .{ .consumes = &.{} }, .handlers = &.{.post("", consumedEcho)} },
+    },
+};
+
+fn bodyRequest(allocator: mem.Allocator, port: u16, comptime request_line: []const u8, comptime headers: []const u8, comptime body: []const u8) ![]u8 {
+    const stream = try raw_client.connect(port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, request_line ++ " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" ++ headers ++
+        std.fmt.comptimePrint("Content-Length: {d}\r\n\r\n", .{body.len}) ++ body);
+    return raw_client.receiveAll(stream, allocator);
+}
+
+test "consumes checks the Content-Type of request bodies" {
+    const allocator = testing.allocator;
+
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, consumes_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    const Case = struct {
+        line: []const u8,
+        headers: []const u8,
+        body: []const u8,
+        status: []const u8,
+        /// Expected response body, or a header the response must contain.
+        expect: []const u8 = "",
+        absent: []const u8 = "",
+    };
+    const cases = comptime [_]Case{
+        // Accepted: the handler sees the media type without parameters.
+        .{ .line = "POST /items", .headers = "Content-Type: application/json; charset=utf-8\r\n", .body = "{}", .status = "200 OK", .expect = "\r\n\r\napplication/json" },
+        .{ .line = "POST /items", .headers = "Content-Type: image/png\r\n", .body = "png", .status = "200 OK", .expect = "\r\n\r\nimage/png" },
+        .{ .line = "GET /items", .headers = "", .body = "", .status = "200 OK", .expect = "\r\n\r\nnone" },
+        .{ .line = "POST /items", .headers = "", .body = "", .status = "200 OK", .expect = "\r\n\r\nnone" },
+        // Unsupported: 415, advertising what POST and PATCH accept.
+        .{ .line = "POST /items", .headers = "Content-Type: text/plain\r\n", .body = "hi", .status = "415 Unsupported Media Type", .expect = "Accept-Post: application/json, image/*\r\n" },
+        .{ .line = "PATCH /items", .headers = "Content-Type: text/plain\r\n", .body = "hi", .status = "415 Unsupported Media Type", .expect = "Accept-Patch: application/json, image/*\r\n" },
+        .{ .line = "PUT /items", .headers = "Content-Type: text/plain\r\n", .body = "hi", .status = "415 Unsupported Media Type", .absent = "Accept-P" },
+        // A body without Content-Type is application/octet-stream.
+        .{ .line = "POST /items", .headers = "", .body = "hi", .status = "415 Unsupported Media Type" },
+        .{ .line = "POST /items", .headers = "Content-Type: json\r\n", .body = "{}", .status = "400 Bad Request" },
+        .{ .line = "POST /items", .headers = "Content-Type: application/json\r\nContent-Type: text/plain\r\n", .body = "{}", .status = "400 Bad Request" },
+        // Middlewares run first, and 415 comes before 406.
+        .{ .line = "POST /api/items", .headers = "Content-Type: text/plain\r\n", .body = "hi", .status = "401 Unauthorized" },
+        .{ .line = "POST /items", .headers = "Content-Type: text/csv\r\nAccept: image/png\r\n", .body = "a,b", .status = "415 Unsupported Media Type" },
+        // `&.{}` turns the check off.
+        .{ .line = "POST /raw", .headers = "Content-Type: text/csv\r\n", .body = "a,b", .status = "200 OK", .expect = "\r\n\r\nnone" },
+    };
+    inline for (cases) |c| {
+        const received = try bodyRequest(allocator, port, c.line, c.headers, c.body);
+        defer allocator.free(received);
+        testing.expect(mem.startsWith(u8, received, "HTTP/1.1 " ++ c.status ++ "\r\n")) catch |err| {
+            std.debug.print("{s}: expected {s}, got:\n{s}\n", .{ c.line, c.status, received });
+            return err;
+        };
+        if (c.expect.len > 0) try testing.expect(mem.indexOf(u8, received, c.expect) != null);
+        if (c.absent.len > 0) try testing.expect(mem.indexOf(u8, received, c.absent) == null);
+    }
+}
