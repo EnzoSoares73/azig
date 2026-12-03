@@ -435,7 +435,6 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         fn acceptConnection(ctx: *Context, source: [*c]uv.uv_stream_t) bool {
             const client_pool = ctx.client_allocator;
             const state_pool = ctx.state_allocator;
-            // Over the limit: still accepted (so it leaves the backlog), then closed.
             const over_limit = ctx.connections >= ctx.max_connections;
 
             const client = client_pool.create(ctx.allocator) catch {
@@ -486,7 +485,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 closeConnection(state);
             } else if (over_limit) {
                 logger.debug("Connection rejected: max_connections reached", .{});
-                closeConnection(state);
+                _ = uv.uv_tcp_nodelay(client, 1);
+                setResponseAndSend(state, 503, .linger);
             } else {
                 logger.debug("Connection accepted", .{});
                 // Responses are written in one go, so there is nothing to gain from Nagle's algorithm.

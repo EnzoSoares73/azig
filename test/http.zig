@@ -482,7 +482,7 @@ test "a reused request and response carry nothing over to the next request" {
         "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n/second", received);
 }
 
-test "connections past max_connections are closed and the slot is reused once freed" {
+test "connections past max_connections get a 503 and the slot is reused once freed" {
     const allocator = testing.allocator;
 
     var server = try azig.Server.init(allocator, .{ .port = 0, .num_workers = 0, .max_connections = 1 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
@@ -503,9 +503,9 @@ test "connections past max_connections are closed and the slot is reused once fr
         const second = try raw_client.connect(port);
         defer second.close(raw_client.io);
         raw_client.send(second, "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {};
-        const received = raw_client.receiveAll(second, allocator) catch try allocator.dupe(u8, "");
+        const received = try raw_client.receiveAll(second, allocator);
         defer allocator.free(received);
-        try testing.expectEqualStrings("", received);
+        try testing.expectEqualStrings("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", received);
     }
 
     // Retried until the server has seen the first connection close.
@@ -516,7 +516,7 @@ test "connections past max_connections are closed and the slot is reused once fr
         raw_client.send(stream, "GET /third HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {};
         const received = raw_client.receiveAll(stream, allocator) catch try allocator.dupe(u8, "");
         defer allocator.free(received);
-        if (received.len == 0 and attempt < 20) {
+        if ((received.len == 0 or mem.startsWith(u8, received, "HTTP/1.1 503")) and attempt < 20) {
             raw_client.sleep(10);
             continue;
         }

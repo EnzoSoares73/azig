@@ -16,7 +16,7 @@ pub const Config = struct {
     /// Threads per process for offloaded handlers (`RouteConfig.offload`) and `offload` calls,
     /// started as work arrives. null is the number of CPU cores.
     offload_threads: ?u16 = null,
-    /// Per event loop. Connections past it are closed right away.
+    /// Per event loop.
     max_connections: u32 = constants.default_max_connections,
     /// Linux only: each worker thread gets its own listener on the port (SO_REUSEPORT).
     reuse_port: bool = true,
