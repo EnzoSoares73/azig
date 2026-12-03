@@ -63,6 +63,102 @@ pub fn matchContentType(accepted: []const []const u8, value: []const u8) error{ 
     return error.Unsupported;
 }
 
+pub const Parameter = struct {
+    name: []const u8,
+    raw: []const u8,
+    quoted: bool,
+
+    /// Only `\"` and `\\` are escapes: browsers do not escape backslashes in filenames.
+    pub fn value(p: Parameter, arena: mem.Allocator) mem.Allocator.Error![]const u8 {
+        if (!p.quoted or mem.indexOfScalar(u8, p.raw, '\\') == null) return p.raw;
+        const out = try arena.alloc(u8, p.raw.len);
+        var w: usize = 0;
+        var r: usize = 0;
+        while (r < p.raw.len) : (w += 1) {
+            if (isEscape(p.raw, r)) r += 1;
+            out[w] = p.raw[r];
+            r += 1;
+        }
+        return out[0..w];
+    }
+};
+
+fn isEscape(s: []const u8, i: usize) bool {
+    return s[i] == '\\' and i + 1 < s.len and (s[i + 1] == '"' or s[i + 1] == '\\');
+}
+
+pub const ParameterIterator = struct {
+    s: []const u8,
+    pos: usize,
+
+    pub fn init(header_value: []const u8) ParameterIterator {
+        const start = if (mem.indexOfScalar(u8, header_value, ';')) |i| i + 1 else header_value.len;
+        return .{ .s = header_value, .pos = start };
+    }
+
+    pub fn next(it: *ParameterIterator) error{Malformed}!?Parameter {
+        const s = it.s;
+        while (true) {
+            it.skipWhitespace();
+            if (it.pos == s.len) return null;
+            if (s[it.pos] != ';') break;
+            it.pos += 1;
+        }
+
+        const name_start = it.pos;
+        while (it.pos < s.len and http_header.isTokenChar(s[it.pos])) it.pos += 1;
+        if (it.pos == name_start or it.pos == s.len or s[it.pos] != '=') return error.Malformed;
+        const name = s[name_start..it.pos];
+        it.pos += 1;
+
+        var param: Parameter = .{ .name = name, .raw = undefined, .quoted = false };
+        if (it.pos < s.len and s[it.pos] == '"') {
+            it.pos += 1;
+            const value_start = it.pos;
+            while (true) : (it.pos += 1) {
+                if (it.pos == s.len) return error.Malformed;
+                const c = s[it.pos];
+                if (c == '"') break;
+                if (isEscape(s, it.pos)) {
+                    it.pos += 1;
+                } else if (c != '\t' and (c < 0x20 or c == 0x7f)) {
+                    return error.Malformed;
+                }
+            }
+            param.raw = s[value_start..it.pos];
+            param.quoted = true;
+            it.pos += 1;
+        } else {
+            const value_start = it.pos;
+            while (it.pos < s.len and http_header.isTokenChar(s[it.pos])) it.pos += 1;
+            if (it.pos == value_start) return error.Malformed;
+            param.raw = s[value_start..it.pos];
+        }
+
+        it.skipWhitespace();
+        if (it.pos < s.len) {
+            if (s[it.pos] != ';') return error.Malformed;
+            it.pos += 1;
+        }
+        return param;
+    }
+
+    fn skipWhitespace(it: *ParameterIterator) void {
+        while (it.pos < it.s.len and (it.s[it.pos] == ' ' or it.s[it.pos] == '\t')) it.pos += 1;
+    }
+};
+
+pub fn parameter(arena: mem.Allocator, header_value: []const u8, name: []const u8) error{ Malformed, OutOfMemory }!?[]const u8 {
+    var it: ParameterIterator = .init(header_value);
+    var found: ?Parameter = null;
+    while (try it.next()) |p| {
+        if (!ascii.eqlIgnoreCase(p.name, name)) continue;
+        if (found != null) return error.Malformed;
+        found = p;
+    }
+    return if (found) |p| try p.value(arena) else null;
+}
+
 /// qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
 fn parseQuality(s: []const u8) ?Quality {
     if (s.len == 0 or s.len > 5) return null;
@@ -240,4 +336,38 @@ test "negotiation: Content-Type against consumes" {
     try testing.expectError(error.Malformed, matchContentType(json, "json"));
     try testing.expectError(error.Malformed, matchContentType(json, "application/"));
     try testing.expectError(error.Malformed, matchContentType(&.{"*/*"}, "image/*"));
+}
+
+test "negotiation: parameters" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqualStrings("abc", (try parameter(a, "multipart/form-data; boundary=abc", "boundary")).?);
+    try testing.expectEqualStrings("a b:c", (try parameter(a, "multipart/form-data;charset=utf-8 ;  BOUNDARY=\"a b:c\" ", "boundary")).?);
+    try testing.expectEqualStrings("utf-8", (try parameter(a, "text/plain; charset=utf-8; format=flowed", "charset")).?);
+    try testing.expectEqual(@as(?[]const u8, null), try parameter(a, "text/plain", "charset"));
+    try testing.expectEqual(@as(?[]const u8, null), try parameter(a, "text/plain;;", "charset"));
+    try testing.expectEqualStrings("a;b", (try parameter(a, "x/y; p=\"a;b\"; q=1", "p")).?);
+
+    try testing.expectEqualStrings("say \"hi\" \\ C:\\dir", (try parameter(a, "x/y; p=\"say \\\"hi\\\" \\\\ C:\\dir\"", "p")).?);
+    try testing.expectEqualStrings("caf\u{e9}.txt", (try parameter(a, "form-data; filename=\"caf\u{e9}.txt\"", "filename")).?);
+
+    const malformed = [_][]const u8{
+        "x/y; p",
+        "x/y; p=",
+        "x/y; =v",
+        "x/y; p=\"open",
+        "x/y; p=a b",
+        "x/y; p=a\"b\"",
+        "x/y; p = v",
+        "x/y; p=\"a\x01b\"",
+        "x/y; p=1; p=2",
+    };
+    for (malformed) |value| {
+        testing.expectError(error.Malformed, parameter(a, value, "p")) catch |err| {
+            std.debug.print("case: {s}\n", .{value});
+            return err;
+        };
+    }
 }

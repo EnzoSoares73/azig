@@ -19,7 +19,7 @@ pub fn isValidValue(value: []const u8) bool {
     return true;
 }
 
-fn isTokenChar(c: u8) bool {
+pub fn isTokenChar(c: u8) bool {
     return ascii.isAlphanumeric(c) or switch (c) {
         '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
         else => false,

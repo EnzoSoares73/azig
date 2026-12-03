@@ -12,6 +12,7 @@ const ValueIterator = @import("../http/fields.zig").ValueIterator;
 const HttpError = @import("../http/http_error.zig").HttpError;
 const negotiation = @import("../http/negotiation.zig");
 const invoke = @import("handler.zig").invoke;
+const comptimeJoin = @import("../util.zig").comptimeJoin;
 const Endpoint = @import("handler.zig").Endpoint;
 const libuv_io = @import("../io/libuv.zig");
 
@@ -120,8 +121,35 @@ fn PathType(comptime schemas: Schemas) type {
     return P.Type;
 }
 
+fn isForm(comptime B: type) bool {
+    return @hasDecl(B, "form_schema");
+}
+
+/// A form body sets the handler's `consumes`, so a router's `consumes` (for JSON, say) cannot
+/// reject it.
+fn requestConfig(comptime schemas: Schemas, comptime config: RouteConfig, comptime path: []const u8) RouteConfig {
+    const B = schemas.body orelse return config;
+    if (!isForm(B)) return config;
+    var out = config;
+    if (config.consumes) |consumes| {
+        if (consumes.len == 0)
+            @compileError("route " ++ path ++ ": a form body cannot turn consumes off");
+        for (consumes) |media_type| {
+            if (!B.accepts(media_type))
+                @compileError("route " ++ path ++ ": a form body cannot be \"" ++ media_type ++ "\", only " ++ comptimeJoin(B.media_types, ", "));
+        }
+    } else out.consumes = B.media_types;
+    return out;
+}
+
+fn bodyMediaTypes(comptime schemas: Schemas, comptime config: RouteConfig, comptime path: []const u8) []const []const u8 {
+    const B = schemas.body orelse return &.{};
+    return if (isForm(B)) requestConfig(schemas, config, path).consumes.? else &.{json_media_type};
+}
+
 fn BodyType(comptime schemas: Schemas) type {
     const B = schemas.body orelse return ?[]const u8;
+    if (isForm(B)) return if (B.required) B.Type else ?B.Type;
     if (!@hasDecl(B, "parseJsonLeaky"))
         @compileError("body must be a schema-validator validator, got " ++ @typeName(B));
     const required = !@hasDecl(B, "required") or B.required;
@@ -241,7 +269,7 @@ pub fn Route(comptime AppContext: type, comptime RequestContext: type, comptime 
         };
 
         pub fn handler(comptime h: Handler) RouterHandler {
-            return .{ .path = h.path, .method = h.method, .endpoint = endpoint(h), .config = responseConfig(schemas, h.config, h.path) };
+            return .{ .path = h.path, .method = h.method, .endpoint = endpoint(h), .config = responseConfig(schemas, requestConfig(schemas, h.config, h.path), h.path) };
         }
 
         pub fn get(comptime path: []const u8, comptime callback: TypedCallback(AppContext, RequestContext, schemas)) RouterHandler {
@@ -264,7 +292,8 @@ pub fn Route(comptime AppContext: type, comptime RequestContext: type, comptime 
             return struct {
                 fn run(outer: Outer) anyerror!void {
                     var request: TypedRequest(RequestContext, schemas) = undefined;
-                    if (!try parse(RequestContext, schemas, outer.request, outer.response, &request)) return;
+                    const body_types = comptime bodyMediaTypes(schemas, h.config, h.path);
+                    if (!try parse(RequestContext, schemas, body_types, outer.request, outer.response, &request)) return;
                     var typed = if (comptime schemas.response != null) ResponseType(schemas).init(outer.response) else {};
                     const action: TypedAction(AppContext, RequestContext, schemas) = .{
                         .io = outer.io,
@@ -292,6 +321,7 @@ const Issue = struct {
 fn parse(
     comptime RequestContext: type,
     comptime schemas: Schemas,
+    comptime body_types: []const []const u8,
     raw: *GenericRequest(RequestContext),
     response: *Response,
     out: *TypedRequest(RequestContext, schemas),
@@ -328,8 +358,22 @@ fn parse(
                 out.body = null
             else
                 try issues.append(arena, .{ .location = "body", .path = "", .message = "is required" });
+        } else if (comptime isForm(B)) {
+            const content_type = try checkBodyType(RequestContext, raw, response, body_types);
+            const outcome = B.parseLeaky(arena, content_type, body) catch |err| return switch (err) {
+                error.InvalidContentType => HttpError.BadRequest,
+                error.Unsupported => HttpError.UnsupportedMediaType,
+                error.TooLarge => HttpError.PayloadTooLarge,
+                error.OutOfMemory => error.OutOfMemory,
+            };
+            if (outcome.value) |v| {
+                out.body = v;
+            } else {
+                malformed = outcome.malformed;
+                try collect(arena, &issues, "body", outcome.issues);
+            }
         } else {
-            try checkJson(RequestContext, raw, response);
+            _ = try checkBodyType(RequestContext, raw, response, body_types);
             const result = try B.parseJsonLeaky(arena, body);
             if (result.isValid()) {
                 out.body = if (@typeInfo(BodyType(schemas)) == .optional) result.value else result.value.?;
@@ -345,16 +389,23 @@ fn parse(
     return false;
 }
 
-fn checkJson(comptime RequestContext: type, request: *GenericRequest(RequestContext), response: *Response) !void {
-    const value = request.getHeader("Content-Type") orelse "application/octet-stream";
-    _ = negotiation.matchContentType(&.{"application/json"}, value) catch |err| switch (err) {
+fn checkBodyType(
+    comptime RequestContext: type,
+    request: *GenericRequest(RequestContext),
+    response: *Response,
+    comptime accepted: []const []const u8,
+) ![]const u8 {
+    const value = try request.bodyContentType();
+    _ = negotiation.matchContentType(accepted, value) catch |err| switch (err) {
         error.Malformed => return HttpError.BadRequest,
         error.Unsupported => {
-            if (std.mem.eql(u8, request.method, "POST")) try response.addHeader("Accept-Post", "application/json");
-            if (std.mem.eql(u8, request.method, "PATCH")) try response.addHeader("Accept-Patch", "application/json");
+            const header = comptimeJoin(accepted, ", ");
+            if (std.mem.eql(u8, request.method, "POST")) try response.addHeader("Accept-Post", header);
+            if (std.mem.eql(u8, request.method, "PATCH")) try response.addHeader("Accept-Patch", header);
             return HttpError.UnsupportedMediaType;
         },
     };
+    return value;
 }
 
 fn collect(arena: std.mem.Allocator, out: *std.ArrayList(Issue), location: []const u8, issues: anytype) !void {
@@ -758,4 +809,109 @@ test "a response schema makes the route produce JSON" {
     try testing.expectEqualStrings("application/json", produces[0]);
     const off = R.handler(.{ .callback = S.callback, .config = .{ .produces = &.{} } });
     try testing.expectEqual(@as(usize, 0), off.config.produces.?.len);
+}
+
+const form_schema = @import("form_schema.zig");
+
+const UploadForm = form_schema.Form(.{
+    .title = sv.String(.{ .min = 1 }),
+    .photo = form_schema.FormFile(.{ .types = &.{"image/*"} }),
+}, .{});
+const Upload = Route(void, void, .{ .body = UploadForm });
+
+const FormHarness = struct {
+    arena: std.heap.ArenaAllocator,
+    request: GenericRequest(void),
+    response: Response,
+
+    var title: ?[]const u8 = null;
+    var photo: ?[]const u8 = null;
+
+    fn callback(_: std.Io, request: *Upload.Request, _: *Response) anyerror!void {
+        title = request.body.title;
+        photo = request.body.photo.data;
+    }
+
+    fn run(self: *FormHarness, head: []const u8, body: []const u8) !void {
+        self.arena = .init(testing.allocator);
+        const a = self.arena.allocator();
+        self.response = Response.init(a);
+        self.request = GenericRequest(void).init(a);
+        try self.request.parseRequest(try a.dupe(u8, head), test_allowed_methods);
+        self.request.body = if (body.len > 0) try a.dupe(u8, body) else null;
+        title = null;
+        photo = null;
+        const action: GenericAction(void, void) = .{
+            .io = testing.io,
+            .request = &self.request,
+            .response = &self.response,
+            .index = 0,
+            .app_context = undefined,
+            .middleware_list = &.{},
+            .endpoint = Upload.post("/upload", callback).endpoint.?,
+        };
+        try action.next();
+    }
+};
+
+const form_head = "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=B\r\n\r\n";
+const form_body =
+    "--B\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nBeach\r\n" ++
+    "--B\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"b.png\"\r\nContent-Type: image/png\r\n\r\nPNG\r\n" ++
+    "--B--";
+
+test "a form body reaches the handler typed" {
+    var h: FormHarness = undefined;
+    defer h.arena.deinit();
+    try h.run(form_head, form_body);
+    try testing.expectEqualStrings("Beach", FormHarness.title.?);
+    try testing.expectEqualStrings("PNG", FormHarness.photo.?);
+    try testing.expectEqual(@as(u16, 200), h.response.status_code);
+}
+
+test "an invalid form is a 400 and a malformed one a 422" {
+    var h: FormHarness = undefined;
+    try h.run(form_head, "--B\r\nContent-Disposition: form-data; name=\"photo\"\r\n\r\ntext\r\n--B--");
+    try testing.expect(FormHarness.title == null);
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"title","message":"is required"},{"location":"body","path":"photo","message":"must be a file"}]}
+    , h.response.body.?);
+    h.arena.deinit();
+
+    try h.run(form_head, "--B\r\ngarbage");
+    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"must be valid multipart/form-data"}]}
+    , h.response.body.?);
+    h.arena.deinit();
+
+    try h.run(form_head, "");
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    h.arena.deinit();
+}
+
+test "a form route rejects other media types and broken boundaries" {
+    var h: FormHarness = undefined;
+    try testing.expectError(HttpError.UnsupportedMediaType, h.run("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "{}"));
+    try testing.expectEqualStrings("multipart/form-data", h.response.headers.get("Accept-Post").?);
+    h.arena.deinit();
+
+    // Files can only be sent as multipart.
+    try testing.expectError(HttpError.UnsupportedMediaType, h.run("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "title=x"));
+    h.arena.deinit();
+
+    try testing.expectError(HttpError.BadRequest, h.run("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data\r\n\r\n", form_body));
+    h.arena.deinit();
+}
+
+test "a form route defaults its consumes, and checks the one it is given" {
+    try testing.expectEqualSlices([]const u8, &.{"multipart/form-data"}, Upload.post("/u", FormHarness.callback).config.consumes.?);
+    const SearchRoute = Route(void, void, .{ .body = form_schema.Form(.{ .q = sv.String(.{}) }, .{}) });
+    const S = struct {
+        fn cb(_: std.Io, _: *SearchRoute.Request, _: *Response) anyerror!void {}
+    };
+    try testing.expectEqual(@as(usize, 2), SearchRoute.post("/s", S.cb).config.consumes.?.len);
+    const only_urlencoded = SearchRoute.handler(.{ .method = .POST, .callback = S.cb, .config = .{ .consumes = &.{"application/x-www-form-urlencoded"} } });
+    try testing.expectEqual(@as(usize, 1), only_urlencoded.config.consumes.?.len);
 }

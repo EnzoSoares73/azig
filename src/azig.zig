@@ -11,6 +11,9 @@ pub fn Azig(comptime AppContext: type, comptime RequestContext: type) type {
         pub const Router = @import("routing/router.zig").GenericRouter(AppContext, RequestContext);
         /// Per-route settings for `Router` and `Router.Handler`.
         pub const RouteConfig = @import("routing/router.zig").RouteConfig;
+        pub const FormData = @import("http/form.zig").FormData;
+        pub const FormOptions = @import("http/form.zig").Options;
+        pub const File = @import("http/form.zig").File;
         /// Errors handlers and middlewares return to send the matching status code.
         pub const HttpError = @import("http/http_error.zig").HttpError;
         pub const CorsOptions = @import("middlewares/cors.zig").CorsOptions;
@@ -26,6 +29,10 @@ pub fn Azig(comptime AppContext: type, comptime RequestContext: type) type {
 
         /// A schema-validator schema for each part of a request a `Route` validates.
         pub const Schemas = @import("routing/route.zig").Schemas;
+
+        pub const Form = @import("routing/form_schema.zig").Form;
+        pub const FormFile = @import("routing/form_schema.zig").FormFile;
+        pub const FormFiles = @import("routing/form_schema.zig").FormFiles;
 
         pub fn Route(comptime schemas: Schemas) type {
             return @import("routing/route.zig").Route(AppContext, RequestContext, schemas);

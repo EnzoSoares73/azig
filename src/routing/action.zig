@@ -72,13 +72,7 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
         fn checkContentType(self: Self) !void {
             const body = self.request.body orelse return;
             if (body.len == 0) return;
-            var values = self.request.getHeaders("Content-Type");
-            // RFC 9110 §8.3: a body without a type may be treated as application/octet-stream.
-            const value = values.next() orelse "application/octet-stream";
-            while (values.next()) |other| {
-                if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, other, " \t"), std.mem.trim(u8, value, " \t")))
-                    return HttpError.BadRequest;
-            }
+            const value = try self.request.bodyContentType();
             self.request.content_type = negotiation.matchContentType(self.config.consumes, value) catch |err| switch (err) {
                 error.Malformed => return HttpError.BadRequest,
                 error.Unsupported => {

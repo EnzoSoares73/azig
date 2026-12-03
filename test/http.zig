@@ -622,3 +622,121 @@ test "a response with an invalid header is replaced by a plain 500" {
     defer allocator.free(received);
     try testing.expectEqualStrings("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", received);
 }
+
+const limited_router: Router = .{
+    .handlers = &.{.any("/", echoPathAndBody)},
+    .routes = &.{.{
+        .path = "/uploads",
+        .config = .{ .max_payload_size = 64 },
+        .handlers = &.{
+            .any("/big", echoPathAndBody),
+            .{ .path = "/tiny", .method = null, .callback = echoPathAndBody, .config = .{ .max_payload_size = 4 } },
+        },
+    }},
+};
+
+fn statusOf(port: u16, request: []const u8) ![]u8 {
+    const stream = try raw_client.connect(port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, request);
+    const received = try raw_client.receiveAll(stream, testing.allocator);
+    defer testing.allocator.free(received);
+    return testing.allocator.dupe(u8, received[0..@min(received.len, 12)]);
+}
+
+fn post(comptime path: []const u8, comptime body: []const u8) []const u8 {
+    return std.fmt.comptimePrint("POST {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ path, body.len, body });
+}
+
+fn chunkedPost(comptime path: []const u8, comptime body: []const u8) []const u8 {
+    return std.fmt.comptimePrint("POST {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n{s}\r\n0\r\n\r\n", .{ path, body.len, body });
+}
+
+test "a route's max_payload_size replaces the server's, larger or smaller" {
+    var server = try azig.Server.init(testing.allocator, .{ .num_workers = 0, .port = 0, .max_payload_size = 16 }, limited_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const forty = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ post("/", forty), "HTTP/1.1 413" },
+        .{ post("/uploads/big", forty), "HTTP/1.1 200" },
+        .{ chunkedPost("/uploads/big", forty), "HTTP/1.1 200" },
+        .{ post("/uploads/big", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), "HTTP/1.1 413" },
+        .{ chunkedPost("/uploads/big", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), "HTTP/1.1 413" },
+        .{ post("/uploads/tiny", "12345"), "HTTP/1.1 413" },
+        .{ post("/uploads/tiny", "1234"), "HTTP/1.1 200" },
+        // Paths without a route keep the server's limit.
+        .{ post("/uploads/nope", forty), "HTTP/1.1 413" },
+    };
+    for (cases) |case| {
+        const status = try statusOf(running.port, case[0]);
+        defer testing.allocator.free(status);
+        testing.expectEqualStrings(case[1], status) catch |err| {
+            std.debug.print("request: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
+const continue_response = "HTTP/1.1 100 Continue\r\n\r\n";
+
+test "Expect: 100-continue gets a 100 before the body is sent" {
+    var server = try azig.Server.init(testing.allocator, .{ .num_workers = 0, .port = 0, .max_payload_size = 16 }, limited_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, "POST /uploads/big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+
+    var buffer: [4096]u8 = undefined;
+    var reader = stream.reader(raw_client.io, &buffer);
+    try testing.expectEqualStrings(continue_response, try reader.interface.take(continue_response.len));
+
+    try raw_client.send(stream, "hello");
+    const rest = try reader.interface.allocRemaining(testing.allocator, .unlimited);
+    defer testing.allocator.free(rest);
+    const expected = try raw_client.okResponse(testing.allocator, "/uploads/big:hello");
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, rest);
+}
+
+test "Expect: 100-continue gets no 100 when the body is too large or already sent" {
+    var server = try azig.Server.init(testing.allocator, .{ .num_workers = 0, .port = 0, .max_payload_size = 16 }, limited_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const allocator = testing.allocator;
+
+    {
+        const stream = try raw_client.connect(running.port);
+        defer stream.close(raw_client.io);
+        try raw_client.send(stream, "POST /uploads/big HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 1000\r\n\r\n");
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        try testing.expectEqualStrings("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n", received);
+    }
+    {
+        const stream = try raw_client.connect(running.port);
+        defer stream.close(raw_client.io);
+        try raw_client.send(stream, "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi");
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        const expected = try raw_client.okResponse(allocator, "/:hi");
+        defer allocator.free(expected);
+        try testing.expectEqualStrings(expected, received);
+    }
+}
+
+test "an Expect other than 100-continue is a 417" {
+    var server = try azig.Server.init(testing.allocator, .{ .num_workers = 0, .port = 0 }, limited_router, {});
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const status = try statusOf(running.port, "POST / HTTP/1.1\r\nHost: localhost\r\nExpect: something\r\nContent-Length: 2\r\n\r\nhi");
+    defer testing.allocator.free(status);
+    try testing.expectEqualStrings("HTTP/1.1 417", status);
+}

@@ -49,6 +49,8 @@ pub const RouteConfig = struct {
     consumes: ?[]const []const u8 = null,
     /// Runs the handler on the offload pool's threads instead of the event loop. Defaults to false.
     offload: ?bool = null,
+    /// Largest accepted request body, in bytes, replacing `Config.max_payload_size`.
+    max_payload_size: ?u64 = null,
 
     pub fn merge(self: RouteConfig, over: RouteConfig) RouteConfig {
         var out = self;
@@ -68,6 +70,8 @@ pub const ResolvedRouteConfig = struct {
     /// `consumes` joined with ", ", for `Accept-Post` / `Accept-Patch` on a 415.
     consumes_header: []const u8 = "",
     offload: bool = false,
+    /// Null when the server's `max_payload_size` applies.
+    max_payload_size: ?u64 = null,
 
     pub const default: ResolvedRouteConfig = .{};
 
@@ -94,6 +98,7 @@ pub const ResolvedRouteConfig = struct {
             .consumes = consumes,
             .consumes_header = comptimeJoin(consumes, ", "),
             .offload = o.offload orelse false,
+            .max_payload_size = o.max_payload_size,
         };
     }
 
@@ -206,6 +211,9 @@ pub fn GenericRouter(comptime AppContext: type, comptime RequestContext: type) t
             miss: *const fn (path: []const u8) Miss,
             /// Every handler, in declaration order.
             list: []const RouteInfo,
+            /// Whether some route sets `max_payload_size`; when none does, the server skips
+            /// matching before it reads the body.
+            has_payload_limits: bool = false,
         };
 
         pub fn failWith(err: MatchError) EndpointFn {
@@ -237,7 +245,16 @@ pub fn GenericRouter(comptime AppContext: type, comptime RequestContext: type) t
 
                 pub const list: []const RouteInfo = listRoutes(root);
 
-                pub const table: Table = .{ .match = match, .miss = miss, .list = list };
+                pub const table: Table = .{ .match = match, .miss = miss, .list = list, .has_payload_limits = has_payload_limits };
+
+                const has_payload_limits = blk: {
+                    for (nodes) |n| {
+                        for (n.entries) |e| {
+                            if (e.config.max_payload_size != null) break :blk true;
+                        }
+                    }
+                    break :blk false;
+                };
 
                 pub fn match(method: ?std.http.Method, path: []const u8, params: *Params) MatchError!*const Entry {
                     const n, _ = walk(path, params);
@@ -932,4 +949,24 @@ test "router: consumes is inherited, allows wildcards, and an empty list turns i
     try testing.expectEqualStrings("application/json, image/*", a.config.consumes_header);
     try testing.expectEqual(@as(usize, 0), (try Cfg.match(.POST, "/b", &params)).config.consumes.len);
     try testing.expectEqualStrings("*/*", (try Cfg.match(.POST, "/c", &params)).config.consumes_header);
+}
+
+test "router: max_payload_size is inherited, and the table knows whether any route sets it" {
+    const Cfg = TestRouter.Compiled(.{
+        .handlers = &.{.post("/plain", cb(1))},
+        .routes = &.{.{
+            .path = "/uploads",
+            .config = .{ .max_payload_size = 1 << 20 },
+            .handlers = &.{
+                .post("/big", cb(2)),
+                .{ .path = "/small", .method = .POST, .callback = cb(3), .config = .{ .max_payload_size = 10 } },
+            },
+        }},
+    });
+    var params: Params = .{};
+    try testing.expectEqual(@as(?u64, null), (try Cfg.match(.POST, "/plain", &params)).config.max_payload_size);
+    try testing.expectEqual(@as(?u64, 1 << 20), (try Cfg.match(.POST, "/uploads/big", &params)).config.max_payload_size);
+    try testing.expectEqual(@as(?u64, 10), (try Cfg.match(.POST, "/uploads/small", &params)).config.max_payload_size);
+    try testing.expect(Cfg.table.has_payload_limits);
+    try testing.expect(!TestRouter.Compiled(.{ .handlers = &.{.post("/plain", cb(1))} }).table.has_payload_limits);
 }

@@ -9,9 +9,12 @@ test {
     _ = @import("util.zig");
 
     _ = @import("http/fields.zig");
+    _ = @import("http/form.zig");
     _ = @import("http/header.zig");
     _ = @import("http/http_error.zig");
+    _ = @import("http/multipart.zig");
     _ = @import("http/negotiation.zig");
+    _ = @import("http/percent.zig");
     _ = @import("http/request.zig");
     _ = @import("http/request_test.zig");
     _ = @import("http/response.zig");
@@ -28,6 +31,7 @@ test {
     _ = @import("pools/reuse_pool.zig");
 
     _ = @import("routing/action.zig");
+    _ = @import("routing/form_schema.zig");
     _ = @import("routing/handler.zig");
     _ = @import("routing/route.zig");
     _ = @import("routing/router.zig");

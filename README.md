@@ -48,6 +48,7 @@ they always compile against the current API). Run one with `zig build run-<name>
 | [`routing`](examples/routing.zig)            | Router trees, middlewares, path params, route config, content negotiation |
 | [`contexts`](examples/contexts.zig)          | Global and request contexts                                |
 | [`validation`](examples/validation.zig)      | Typed routes validated with schemas                        |
+| [`forms`](examples/forms.zig)                | Typed form uploads and `request.parseForm`                 |
 | [`offload`](examples/offload.zig)            | `yield`, `offload` and offloaded handlers                  |
 
 ## Basic use
@@ -234,6 +235,7 @@ const router: azig.Router = .{ .routes = &.{.{
 | `produces` | none    | Media types the route can send, most preferred first. See [Content negotiation](#content-negotiation).                  |
 | `consumes` | none    | Media ranges a request body may have. See [Content negotiation](#content-negotiation).                                  |
 | `offload`  | `false` | Runs the handler on the offload pool instead of the event loop. See [Offloading](#offloading-blocking-and-cpu-heavy-work). |
+| `max_payload_size` | server's | Largest accepted request body, in bytes, replacing the server's `max_payload_size` (larger or smaller). See [Body size](#body-size). |
 
 ### Content negotiation
 
@@ -310,6 +312,30 @@ fn upload(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
 * A malformed `Content-Type`, or several different ones, gets a `400`.
 * Like `produces`, the check runs after the middlewares; when both fail, the `415` wins over the `406`.
 
+### Body size
+
+The server's `max_payload_size` (1 MiB by default) applies to every request, unless the route
+it matches sets its own in its config. Like every config field, a router's value covers the routes
+below it:
+
+```zig
+const router: azig.Router = .{
+    .handlers = &.{.post("/comments", addComment)}, // 1 MiB
+    .routes = &.{.{
+        .path = "/uploads",
+        .config = .{ .max_payload_size = 100 << 20 }, // 100 MiB
+        .handlers = &.{ .post("/videos", addVideo), .post("/avatars", setAvatar) },
+    }},
+};
+```
+
+* A body over the limit gets a `413`. When `Content-Length` declares it, the `413` is sent before
+  the body is read.
+* Paths that match no route keep the server's limit.
+* A request with `Expect: 100-continue` gets a `100 Continue` once its head passes this check,
+  so clients such as curl send the body right away, or a `413` without sending it. Any other
+  `Expect` value gets a `417`.
+
 ## Configuration
 
 `Server.init` takes a `Config` (known at compile time); call `deinit` on the server once `start()` has returned. Every field has a default:
@@ -321,7 +347,7 @@ fn upload(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
 | `backlog_size`     | `128`                                            | Maximum number of pending connections.                                                                  |
 | `pool_size`        | `1024`                                           | Number of objects (buffers, requests, responses, ...) preallocated per pool. The pools grow as needed.   |
 | `timeout`          | `15000`                                          | Milliseconds a connection may stay idle, or a handler may run, before the client gets a `408` (and the handler is canceled). |
-| `max_payload_size` | `1048576`                                        | Largest accepted request body, in bytes. Larger bodies get a `413`.                                     |
+| `max_payload_size` | `1048576`                                        | Largest accepted request body, in bytes. Larger bodies get a `413`. Routes can override it.                                     |
 | `allowed_methods`  | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`  | Requests with any other method get a `405`.                                                             |
 | `task_stack_size`  | `4194304`                                        | Stack size of each handler task, in bytes. On Linux and macOS it is only committed as it is used.       |
 | `stall_threshold`  | `100`                                            | Milliseconds a handler may run without waiting through its `io` before a warning names its route (see [Handlers and std.Io](#handlers-and-stdio)). `null` turns it off. |
@@ -368,6 +394,7 @@ On the request side, `request.method`, `request.path`, `request.body`, `request.
 `request.getHeaders(name)` (every value of a repeated header) and the query parameters in
 `request.query_params` are available. Header names are normalized (`content-type` becomes
 `Content-Type`), and lookups only match that canonical form: `getHeader("Content-Type")`.
+Form bodies can be read with `request.parseForm` (see [Forms](#forms)).
 
 ## Stopping the server
 
@@ -600,3 +627,58 @@ fn getUser(_: std.Io, request: *GetUser.Request, response: *GetUser.Response) !v
 
 See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for every validator and
 its options.
+
+### Forms
+
+A typed route's `body` can be an `azig.Form` instead of a JSON schema. Text fields use
+schema-validator validators, and files use `azig.FormFile` (one file) or `azig.FormFiles` (several):
+
+```zig
+const AddPhoto = azig.Route(.{
+    .body = azig.Form(.{
+        .title = sv.String(.{ .min = 1, .max = 100 }),
+        .tags = sv.Array(sv.String(.{}), .{ .required = false }),
+        .photo = azig.FormFile(.{ .max_size = 5 << 20, .types = &.{ "image/png", "image/jpeg" } }),
+        .extras = azig.FormFiles(.{ .required = false, .max_count = 5 }),
+    }, .{}),
+});
+
+fn addPhoto(_: std.Io, request: *AddPhoto.Request, response: *AddPhoto.Response) !void {
+    const title: []const u8 = request.body.title;
+    const photo: azig.File = request.body.photo; // .filename, .content_type, .data
+    for (request.body.extras orelse &.{}) |file| { ... }
+}
+```
+
+* The body can be `multipart/form-data`, or `application/x-www-form-urlencoded` when the form has no
+  files. The route's `consumes` defaults to those types; setting it to anything else does not compile.
+* A repeated name is a list of values, as in query params: use `sv.Array` for text fields and
+  `FormFiles` for files. Parts the form does not declare are ignored.
+* `FormFile` and `FormFiles` take `required`, `max_size` (bytes per file) and `types` (media ranges such
+  as `image/*`); `FormFiles` also takes `max_count`. The form itself takes `required`, `max_parts`
+  (128) and `max_part_header_size` (8 KiB).
+* An invalid form is a `400` listing every issue, as for JSON. A text field sent as a file is
+  `must not be a file`, and the reverse is `must be a file`. A body that is not valid multipart or
+  urlencoded is a `422`, and a form beyond `max_parts` or `max_part_header_size` is a `413`.
+* A file input left empty (an empty `filename` and no data, as browsers send it) counts as no file.
+* `filename` and `content_type` come from the client: `types` checks the declared type, not the
+  data, and `filename` must never be used as a path as is.
+* Values point into the request body, so they are valid until the response is sent.
+* The whole body is read before validation, so an upload route usually needs a larger
+  [`max_payload_size`](#body-size) than the server's.
+
+Plain handlers can read a form with `request.parseForm`:
+
+```zig
+fn search(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
+    const form = try request.parseForm(response.arena.allocator(), .{});
+    const q = form.fields.get("q") orelse return error.BadRequest;
+    const attachment: ?azig.File = form.file("attachment");
+    ...
+}
+```
+
+It returns an `azig.FormData`, with the text fields in `fields` (like `query_params`) and the files
+in `file(name)`, `files(name)` and `file_list`. It fails with `415` when the body is not a form,
+`400` when it is malformed and `413` beyond its limits (`azig.FormOptions`). Without a body, the
+form is empty.

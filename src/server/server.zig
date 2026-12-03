@@ -16,6 +16,7 @@ const errorToStatusCode = @import("../http/http_error.zig").errorToStatusCode;
 const HttpError = @import("../http/http_error.zig").HttpError;
 const toHttpError = @import("../http/http_error.zig").toHttpError;
 const GenericRouter = @import("../routing/router.zig").GenericRouter;
+const Params = @import("../routing/router.zig").Params;
 const util = @import("../util.zig");
 
 const sync = @import("../io/sync.zig");
@@ -116,6 +117,11 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             /// True from uv_write until onWriteComplete. Not implied by the phase: a write can
             /// still be in flight once the connection is `.closing`.
             write_in_flight: bool,
+            /// The current request's body limit: its route's `max_payload_size`, or the server's.
+            max_payload_size: u64,
+            /// A `100 Continue` is being written; the state must outlive it.
+            continue_in_flight: bool,
+            continue_req: uv.uv_write_t,
             shutdown_req: uv.uv_shutdown_t,
             /// False once the stream's close callback has run.
             stream_open: bool,
@@ -463,6 +469,9 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 .task = null,
                 .write_buf = .empty,
                 .write_in_flight = false,
+                .max_payload_size = ctx.max_payload_size,
+                .continue_in_flight = false,
+                .continue_req = undefined,
                 .shutdown_req = undefined,
                 .stream_open = false,
                 .deadline_kind = .none,
@@ -766,7 +775,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         fn tryDispatch(state: *State) DispatchResult {
             readRequest(state) catch |err| switch (err) {
                 error.NeedMore => return .need_more,
-                error.OutOfMemory => {
+                error.OutOfMemory, error.WriteFailed => {
                     closeConnection(state);
                     return .failed;
                 },
@@ -778,7 +787,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             return spawnHandler(state);
         }
 
-        const ReadError = HttpError || error{ NeedMore, OutOfMemory };
+        const ReadError = HttpError || error{ NeedMore, OutOfMemory, WriteFailed };
 
         fn readRequest(state: *State) ReadError!void {
             if (state.request == null) try readHead(state);
@@ -807,16 +816,66 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             };
             state.after_write = if (request.isKeepAlive()) .read_next else .close;
 
+            state.max_payload_size = payloadLimit(ctx, request);
+
             // Reject an oversized body up front instead of buffering it first.
             if (request.getHeader("Content-Length")) |header| {
                 const content_length = std.fmt.parseInt(usize, header, 10) catch 0;
-                if (content_length > ctx.max_payload_size) return HttpError.PayloadTooLarge;
+                if (content_length > state.max_payload_size) return HttpError.PayloadTooLarge;
+            }
+
+            if (request.getHeader("Expect")) |expect| {
+                if (!std.ascii.eqlIgnoreCase(mem.trim(u8, expect, " \t"), "100-continue")) return HttpError.ExpectationFailed;
+                if (declaresBody(request) and data.len == head_len) {
+                    try sendContinue(state);
+                }
+            }
+        }
+
+        fn declaresBody(request: *Request) bool {
+            if (request.getHeader("Transfer-Encoding") != null) return true;
+            const content_length = request.getHeader("Content-Length") orelse return false;
+            return !mem.eql(u8, content_length, "0");
+        }
+
+        /// Matches into its own params: `request.path_params` are not rebased when the read
+        /// buffer grows, so the real match happens once the body is in (handleCallback).
+        fn payloadLimit(ctx: *Context, request: *Request) u64 {
+            if (!ctx.routes.has_payload_limits or !declaresBody(request)) return ctx.max_payload_size;
+            const method = std.meta.stringToEnum(std.http.Method, request.method);
+            var params: Params = .{};
+            const entry = ctx.routes.match(method, request.path, &params) catch return ctx.max_payload_size;
+            return entry.config.max_payload_size orelse ctx.max_payload_size;
+        }
+
+        const continue_response = "HTTP/1.1 100 Continue\r\n\r\n";
+
+        fn sendContinue(state: *State) error{WriteFailed}!void {
+            var buf = uv.uv_buf_init(@constCast(continue_response.ptr), continue_response.len);
+            const result = uv.uv_write(&state.continue_req, state.stream, &buf, 1, onContinueWritten);
+            if (result != 0) {
+                logger.err("Write error: {s}", .{uv.uv_strerror(result)});
+                return error.WriteFailed;
+            }
+            state.continue_in_flight = true;
+        }
+
+        fn onContinueWritten(req: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
+            const state: *State = @ptrCast(@alignCast(req.*.handle.*.data));
+            state.continue_in_flight = false;
+            if (state.phase == .closing) {
+                tryFreeState(state);
+                return;
+            }
+            if (status < 0) {
+                logger.debug("Write error: {s}", .{uv.uv_strerror(status)});
+                closeConnection(state);
             }
         }
 
         /// Sets the body of the parsed request once all of it has been buffered.
         fn readBody(state: *State) ReadError!void {
-            const max_payload_size = state.context.max_payload_size;
+            const max_payload_size = state.max_payload_size;
             const request = state.request.?;
             const body_data = state.read_buf.items[state.head_len..];
 
@@ -1130,7 +1189,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         }
 
         fn tryFreeState(state: *State) void {
-            if (state.stream_open or state.task != null or state.write_in_flight) {
+            if (state.stream_open or state.task != null or state.write_in_flight or state.continue_in_flight) {
                 return;
             }
 

@@ -905,3 +905,97 @@ test "validate method function with invalid method" {
     defer allocator.free(mutable_request);
     try testing.expectError(HttpError.MethodNotAllowed, request.parseRequest(mutable_request, test_allowed_methods));
 }
+
+fn parseFormOf(arena: std.mem.Allocator, head_and_body: []const u8) !@import("form.zig").FormData {
+    var request = GenericRequest(void).init(arena);
+    try request.parseRequest(try arena.dupe(u8, head_and_body), test_allowed_methods);
+    return request.parseForm(arena, .{});
+}
+
+test "parseForm reads a multipart body as a browser sends it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const raw =
+        "POST /upload HTTP/1.1\r\n" ++
+        "Host: localhost:2500\r\n" ++
+        "Content-Type: multipart/form-data; boundary=----WebKitFormBoundaryePkpFF7tjBAqx29L\r\n" ++
+        "\r\n" ++
+        "------WebKitFormBoundaryePkpFF7tjBAqx29L\r\n" ++
+        "Content-Disposition: form-data; name=\"title\"\r\n" ++
+        "\r\n" ++
+        "My \"holiday\" photo\r\n" ++
+        "------WebKitFormBoundaryePkpFF7tjBAqx29L\r\n" ++
+        "Content-Disposition: form-data; name=\"photo\"; filename=\"beach %22sunny%22.jpg\"\r\n" ++
+        "Content-Type: image/jpeg\r\n" ++
+        "\r\n" ++
+        "\xff\xd8\xff\xe0JFIF\r\n\r\n------WebKitFormBoundary\xff\xd9\r\n" ++
+        "------WebKitFormBoundaryePkpFF7tjBAqx29L\r\n" ++
+        "Content-Disposition: form-data; name=\"extra\"; filename=\"\"\r\n" ++
+        "Content-Type: application/octet-stream\r\n" ++
+        "\r\n" ++
+        "\r\n" ++
+        "------WebKitFormBoundaryePkpFF7tjBAqx29L--\r\n";
+    const form = try parseFormOf(arena.allocator(), raw);
+    try testing.expectEqualStrings("My \"holiday\" photo", form.fields.get("title").?);
+    const photo = form.file("photo").?;
+    try testing.expectEqualStrings("beach %22sunny%22.jpg", photo.filename);
+    try testing.expectEqualStrings("image/jpeg", photo.content_type);
+    try testing.expectEqualStrings("\xff\xd8\xff\xe0JFIF\r\n\r\n------WebKitFormBoundary\xff\xd9", photo.data);
+    try testing.expect(form.file("extra") == null);
+}
+
+test "parseForm reads a multipart body as curl -F sends it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const raw =
+        "POST /upload HTTP/1.1\r\n" ++
+        "Host: localhost\r\n" ++
+        "Content-Type: multipart/form-data; boundary=------------------------Hx1uWr8pPpqfTJUcm4f1Xs\r\n" ++
+        "\r\n" ++
+        "--------------------------Hx1uWr8pPpqfTJUcm4f1Xs\r\n" ++
+        "Content-Disposition: form-data; name=\"name\"\r\n" ++
+        "\r\n" ++
+        "Ana\r\n" ++
+        "--------------------------Hx1uWr8pPpqfTJUcm4f1Xs\r\n" ++
+        "Content-Disposition: form-data; name=\"doc\"; filename=\"notes.txt\"\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "\r\n" ++
+        "line 1\nline 2\n\r\n" ++
+        "--------------------------Hx1uWr8pPpqfTJUcm4f1Xs--\r\n";
+    const form = try parseFormOf(arena.allocator(), raw);
+    try testing.expectEqualStrings("Ana", form.fields.get("name").?);
+    try testing.expectEqualStrings("line 1\nline 2\n", form.file("doc").?.data);
+}
+
+test "parseForm reads a urlencoded body" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const form = try parseFormOf(arena.allocator(), "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nq=a+b%21&page=2");
+    try testing.expectEqualStrings("a b!", form.fields.get("q").?);
+    try testing.expectEqualStrings("2", form.fields.get("page").?);
+}
+
+test "parseForm without a body is an empty form" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const form = try parseFormOf(arena.allocator(), "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expectEqual(@as(usize, 0), form.fields.count());
+    try testing.expectEqual(@as(usize, 0), form.file_list.len);
+}
+
+test "parseForm maps failures to HTTP errors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "POST / HTTP/1.1\r\nHost: x\r\n";
+    try testing.expectError(HttpError.UnsupportedMediaType, parseFormOf(a, head ++ "Content-Type: application/json\r\n\r\n{}"));
+    try testing.expectError(HttpError.UnsupportedMediaType, parseFormOf(a, head ++ "\r\na=1"));
+    try testing.expectError(HttpError.BadRequest, parseFormOf(a, head ++ "Content-Type: multipart/form-data\r\n\r\n--b--"));
+    try testing.expectError(HttpError.BadRequest, parseFormOf(a, head ++ "Content-Type: multipart/form-data; boundary=b\r\n\r\n--b\r\nno headers"));
+    try testing.expectError(HttpError.BadRequest, parseFormOf(a, head ++ "Content-Type: application/x-www-form-urlencoded\r\nContent-Type: text/plain\r\n\r\na=1"));
+    try testing.expectError(HttpError.BadRequest, parseFormOf(a, head ++ "Content-Type: application/x-www-form-urlencoded\r\n\r\na=%G0"));
+
+    var request = GenericRequest(void).init(a);
+    try request.parseRequest(try a.dupe(u8, head ++ "Content-Type: application/x-www-form-urlencoded\r\n\r\na=1&b=2"), test_allowed_methods);
+    try testing.expectError(HttpError.PayloadTooLarge, request.parseForm(a, .{ .max_parts = 1 }));
+}

@@ -7,6 +7,8 @@ const supported_versions = @import("../constants.zig").supported_versions;
 const HttpError = @import("http_error.zig").HttpError;
 const http_header = @import("header.zig");
 const Params = @import("../routing/router.zig").Params;
+const percent = @import("percent.zig");
+const form = @import("form.zig");
 
 pub fn GenericRequest(comptime RequestContext: type) type {
     return struct {
@@ -63,6 +65,28 @@ pub fn GenericRequest(comptime RequestContext: type) type {
         /// Every value of a header, in order. `name` must be canonical, as in `getHeader`.
         pub fn getHeaders(self: *const Self, name: []const u8) ValueIterator {
             return self.headers.getAll(name);
+        }
+
+        pub fn bodyContentType(self: *const Self) HttpError![]const u8 {
+            var values = self.getHeaders("Content-Type");
+            // RFC 9110 §8.3: a body without a type may be treated as application/octet-stream.
+            const value = values.next() orelse return "application/octet-stream";
+            while (values.next()) |other| {
+                if (!ascii.eqlIgnoreCase(mem.trim(u8, other, " \t"), mem.trim(u8, value, " \t")))
+                    return HttpError.BadRequest;
+            }
+            return value;
+        }
+
+        pub fn parseForm(self: *const Self, arena: mem.Allocator, options: form.Options) (HttpError || mem.Allocator.Error)!form.FormData {
+            const body = self.body orelse return .empty(arena);
+            if (body.len == 0) return .empty(arena);
+            return form.parse(arena, try self.bodyContentType(), body, options) catch |err| switch (err) {
+                error.InvalidContentType, error.InvalidBody => HttpError.BadRequest,
+                error.Unsupported => HttpError.UnsupportedMediaType,
+                error.TooLarge => HttpError.PayloadTooLarge,
+                error.OutOfMemory => error.OutOfMemory,
+            };
         }
 
         /// Decodes a chunked body in place. `self.body` must hold exactly one complete chunked
@@ -248,30 +272,8 @@ pub fn GenericRequest(comptime RequestContext: type) type {
             }
         }
 
-        fn percentDecode(buf: []u8, comptime part: enum { path, query }) HttpError![]u8 {
-            var w: usize = 0;
-            var r: usize = 0;
-            while (r < buf.len) : (w += 1) {
-                switch (buf[r]) {
-                    '%' => {
-                        if (r + 2 >= buf.len) return HttpError.BadRequest;
-                        const hi = std.fmt.charToDigit(buf[r + 1], 16) catch return HttpError.BadRequest;
-                        const lo = std.fmt.charToDigit(buf[r + 2], 16) catch return HttpError.BadRequest;
-                        buf[w] = hi << 4 | lo;
-                        if (part == .path and buf[w] == '/') return HttpError.BadRequest;
-                        r += 3;
-                    },
-                    '+' => {
-                        buf[w] = if (part == .query) ' ' else '+';
-                        r += 1;
-                    },
-                    else => |c| {
-                        buf[w] = c;
-                        r += 1;
-                    },
-                }
-            }
-            return buf[0..w];
+        fn percentDecode(buf: []u8, comptime mode: percent.Mode) HttpError![]u8 {
+            return percent.decode(buf, buf, mode) catch HttpError.BadRequest;
         }
 
         /// Parses the header lines from `start` up to the empty line; returns the offset after it.
