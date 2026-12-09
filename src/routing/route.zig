@@ -82,10 +82,10 @@ pub fn TypedResponse(comptime R: type) type {
 
         fn checkConstraints(arena: std.mem.Allocator, value: R.Type, method: []const u8, path: []const u8) !void {
             const result = try R.validateLeaky(arena, value);
-            if (result.isValid()) return;
+            if (result == .ok) return;
             for (result.issues()) |issue| {
-                logger.warn("{s} {s}: the response body does not match its schema: {s}{s}{s}", .{
-                    method, path, issue.path, if (issue.path.len > 0) " " else "", issue.message,
+                logger.warn("{s} {s}: the response body does not match its schema: {f}", .{
+                    method, path, issue.formatWith(sv.English{}),
                 });
             }
             return HttpError.InternalServerError;
@@ -343,12 +343,18 @@ fn parse(
 
     if (schemas.query_params) |Q| {
         const result = try Q.parseFieldsLeaky(arena, raw.query_params.list.items);
-        if (result.value) |v| out.query_params = v else try collect(arena, &issues, "query_params", result.issues());
+        switch (result) {
+            .ok => |v| out.query_params = v,
+            .invalid => |found| try collect(arena, &issues, "query_params", found),
+        }
     } else out.query_params = &raw.query_params;
 
     if (schemas.path_params) |P| {
         const result = try P.parseFieldsLeaky(arena, raw.path_params.items());
-        if (result.value) |v| out.path_params = v else try collect(arena, &issues, "path_params", result.issues());
+        switch (result) {
+            .ok => |v| out.path_params = v,
+            .invalid => |found| try collect(arena, &issues, "path_params", found),
+        }
     } else out.path_params = &raw.path_params;
 
     if (schemas.body) |B| {
@@ -374,12 +380,12 @@ fn parse(
             }
         } else {
             _ = try checkBodyType(RequestContext, raw, response, body_types);
-            const result = try B.parseJsonLeaky(arena, body);
-            if (result.isValid()) {
-                out.body = if (@typeInfo(BodyType(schemas)) == .optional) result.value else result.value.?;
-            } else {
-                malformed = std.mem.eql(u8, result.issues()[0].message, invalid_json_message);
-                try collect(arena, &issues, "body", result.issues());
+            switch (try B.parseJsonLeaky(arena, body)) {
+                .ok => |v| out.body = v,
+                .invalid => |found| {
+                    malformed = found[0].code == .invalid_json;
+                    try collect(arena, &issues, "body", found);
+                },
             }
         }
     } else out.body = raw.body;
@@ -408,11 +414,17 @@ fn checkBodyType(
     return value;
 }
 
-fn collect(arena: std.mem.Allocator, out: *std.ArrayList(Issue), location: []const u8, issues: anytype) !void {
-    for (issues) |issue| try out.append(arena, .{ .location = location, .path = issue.path, .message = issue.message });
+fn collect(arena: std.mem.Allocator, out: *std.ArrayList(Issue), location: []const u8, issues: []const sv.Issue) !void {
+    for (issues) |issue| {
+        var message: std.Io.Writer.Allocating = .init(arena);
+        sv.English.writeCode(issue.code, &message.writer) catch return error.OutOfMemory;
+        try out.append(arena, .{
+            .location = location,
+            .path = try std.fmt.allocPrint(arena, "{f}", .{issue.path("")}),
+            .message = message.written(),
+        });
+    }
 }
-
-const invalid_json_message = "must be valid JSON";
 
 /// 422 when the body is not valid JSON, 400 for every other issue.
 fn reject(arena: std.mem.Allocator, response: *Response, status: u16, issues: []const Issue) !void {

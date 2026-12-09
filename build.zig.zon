@@ -1,6 +1,6 @@
 .{
     .name = .azig,
-    .version = "1.1.0",
+    .version = "1.2.0",
     .fingerprint = 0x9c5186e98ff1b9bc,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
@@ -9,8 +9,8 @@
             .hash = "libuv-1.53.0-htqqv09uAAARV-6ZqCVoCzfQ9y0UnGaUXEnkcmgbWgCW",
         },
         .schema_validator = .{
-            .url = "git+https://github.com/EnzoSoares73/schema-validator#0826f2d8dfdacb89ced18eb1fd491c0b603a2537",
-            .hash = "schema_validator-0.0.3-Zwl3Kq9CAgBom6TDnDYZB0xizPUzY8E5ei_V3QGZvqoO",
+            .url = "git+https://github.com/EnzoSoares73/schema-validator?ref=v1.0.0#a39f740a0ffbea9f2f32d256fa4d2363d1924fa4",
+            .hash = "schema_validator-1.0.0-Zwl3Ku-aAgAj1dxIHU3hWmOYtk6k3OPYkIgHhpPv30n8",
         },
     },
     .paths = .{

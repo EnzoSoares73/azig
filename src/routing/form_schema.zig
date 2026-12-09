@@ -3,16 +3,12 @@ const mem = std.mem;
 const sv = @import("schema_validator");
 const form = @import("../http/form.zig");
 const negotiation = @import("../http/negotiation.zig");
-const comptimeJoin = @import("../util.zig").comptimeJoin;
 
 pub const File = form.File;
 pub const Issue = sv.Issue;
 
 const multipart_type = "multipart/form-data";
 const urlencoded_type = "application/x-www-form-urlencoded";
-
-const required_message = "is required";
-const repeated_message = "must not be repeated";
 
 pub const FileConfig = struct {
     required: bool = true,
@@ -174,7 +170,7 @@ pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
                 error.InvalidBody => {
                     const media = negotiation.matchContentType(&form.media_types, content_type) catch multipart_type;
                     const issues = try arena.alloc(Issue, 1);
-                    issues[0] = .{ .path = "", .message = try std.fmt.allocPrint(arena, "must be valid {s}", .{media}) };
+                    issues[0] = .{ .code = .{ .custom = try std.fmt.allocPrint(arena, "must be valid {s}", .{media}) } };
                     return .{ .value = null, .issues = issues, .malformed = true };
                 },
                 else => |e| return e,
@@ -187,7 +183,7 @@ pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
                 if (!sentAsFileInstead(&data, issue)) try issues.append(arena, issue);
             }
             inline for (text_names) |name| {
-                if (data.file(name) != null) try issues.append(arena, .{ .path = name, .message = "must not be a file" });
+                if (data.file(name) != null) try issues.append(arena, fieldIssue(name, .{ .custom = "must not be a file" }));
             }
 
             inline for (file_names) |name| try checkFiles(arena, &data, name, @field(definition, name).form_file, &issues);
@@ -195,7 +191,7 @@ pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
             if (issues.items.len > 0) return .{ .value = null, .issues = issues.items };
 
             var out: Type = undefined;
-            const text_value = text.value.?;
+            const text_value = text.value().?;
             inline for (text_names) |name| @field(out, name) = @field(text_value, name);
             inline for (file_names) |name| {
                 const field = @field(definition, name).form_file;
@@ -214,13 +210,21 @@ pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
         /// schema-validator reports a text field sent as a file as missing; `parseLeaky`
         /// reports `must not be a file` instead.
         fn sentAsFileInstead(data: *const form.FormData, issue: Issue) bool {
-            if (!mem.eql(u8, issue.message, required_message)) return false;
+            if (issue.code != .required or issue.segments.len != 1) return false;
+            const field = switch (issue.segments[0]) {
+                .field => |f| f,
+                .index => return false,
+            };
             inline for (text_names) |name| {
-                if (mem.eql(u8, issue.path, name)) return data.file(name) != null;
+                if (mem.eql(u8, field, name)) return data.file(name) != null;
             }
             return false;
         }
     };
+}
+
+fn fieldIssue(comptime name: []const u8, code: sv.Code) Issue {
+    return .{ .segments = &.{.{ .field = name }}, .code = code };
 }
 
 fn checkFiles(arena: mem.Allocator, data: *const form.FormData, comptime name: []const u8, comptime field: FileField, issues: *std.ArrayList(Issue)) !void {
@@ -230,30 +234,33 @@ fn checkFiles(arena: mem.Allocator, data: *const form.FormData, comptime name: [
 
     if (count == 0) {
         if (data.fields.get(name) != null) {
-            try issues.append(arena, .{ .path = name, .message = "must be a file" });
+            try issues.append(arena, fieldIssue(name, .{ .custom = "must be a file" }));
         } else if (field.required) {
-            try issues.append(arena, .{ .path = name, .message = required_message });
+            try issues.append(arena, fieldIssue(name, .required));
         }
         return;
     }
     if (!field.multiple and count > 1) {
-        try issues.append(arena, .{ .path = name, .message = repeated_message });
+        try issues.append(arena, fieldIssue(name, .repeated));
         return;
     }
     if (field.max_count) |max| {
-        if (count > max) try issues.append(arena, .{ .path = name, .message = std.fmt.comptimePrint("must have at most {d} files", .{max}) });
+        if (count > max) try issues.append(arena, fieldIssue(name, .{ .custom = std.fmt.comptimePrint("must have at most {d} files", .{max}) }));
     }
 
     it = data.files(name);
     var i: usize = 0;
     while (it.next()) |file| : (i += 1) {
-        const path = if (field.multiple) try std.fmt.allocPrint(arena, "{s}[{d}]", .{ name, i }) else name;
+        const segments: []const sv.extend.Path.Segment = if (field.multiple)
+            try arena.dupe(sv.extend.Path.Segment, &.{ .{ .field = name }, .{ .index = i } })
+        else
+            &.{.{ .field = name }};
         if (field.max_size) |max| {
-            if (file.data.len > max) try issues.append(arena, .{ .path = path, .message = std.fmt.comptimePrint("must be at most {d} bytes", .{max}) });
+            if (file.data.len > max) try issues.append(arena, .{ .segments = segments, .code = .{ .custom = std.fmt.comptimePrint("must be at most {d} bytes", .{max}) } });
         }
         if (field.types.len > 0) {
             if (negotiation.matchContentType(field.types, file.content_type)) |_| {} else |_| {
-                try issues.append(arena, .{ .path = path, .message = "must be one of " ++ comptime comptimeJoin(field.types, ", ") });
+                try issues.append(arena, .{ .segments = segments, .code = .{ .one_of = field.types } });
             }
         }
     }
@@ -282,13 +289,16 @@ const multipart_header = "multipart/form-data; boundary=B";
 
 fn expectIssues(outcome: anytype, expected: []const [2][]const u8) !void {
     try testing.expect(outcome.value == null);
+    var buf: [256]u8 = undefined;
     for (outcome.issues, 0..) |issue, i| {
         if (i >= expected.len) {
-            std.debug.print("unexpected issue: {s} {s}\n", .{ issue.path, issue.message });
+            std.debug.print("unexpected issue: {f}\n", .{issue.formatWith(sv.English{})});
             return error.TestUnexpectedResult;
         }
-        try testing.expectEqualStrings(expected[i][0], issue.path);
-        try testing.expectEqualStrings(expected[i][1], issue.message);
+        try testing.expectEqualStrings(expected[i][0], try std.fmt.bufPrint(&buf, "{f}", .{issue.path("")}));
+        var w: std.Io.Writer = .fixed(&buf);
+        try sv.English.writeCode(issue.code, &w);
+        try testing.expectEqualStrings(expected[i][1], w.buffered());
     }
     try testing.expectEqual(expected.len, outcome.issues.len);
 }
@@ -350,9 +360,9 @@ test "every issue is reported" {
     try expectIssues(try Upload.parseLeaky(arena.allocator(), multipart_header, body), &.{
         .{ "title", "must be at most 10 characters" },
         .{ "avatar", "must be at most 4 bytes" },
-        .{ "avatar", "must be one of image/png, image/jpeg" },
+        .{ "avatar", "must be one of \"image/png\", \"image/jpeg\"" },
         .{ "attachments", "must have at most 2 files" },
-        .{ "attachments[1]", "must be one of text/*" },
+        .{ "attachments[1]", "must be one of \"text/*\"" },
     });
 }
 
