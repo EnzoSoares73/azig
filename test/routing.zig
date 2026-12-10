@@ -360,13 +360,13 @@ fn injectedGreet(response: *Response, state: *InjState, app: *InjApp) !void {
     try response.print("{s}, {s}", .{ app.greeting, state.user });
 }
 
-test "injected handlers take the app and request contexts in any order" {
+test "handlers take injected values and the request context in any order" {
     const allocator = testing.allocator;
     var app: InjApp = .{ .greeting = "hi" };
-    var server = azig.Server(.{ .AppContext = InjApp, .RequestContext = InjState }).init(allocator, .{
+    var server = azig.Server(.{ .Injected = struct { *InjApp }, .RequestContext = InjState }).init(allocator, .{
         .middlewares = .of(.{injectedSetUser}),
         .handlers = &.{.get("/", injectedGreet)},
-    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, .app = &app });
+    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, .inject = .{&app} });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();

@@ -80,19 +80,6 @@ pub const ExtractContext = struct {
     /// The request's arena, freed once the response has been sent.
     arena: std.mem.Allocator,
     io: std.Io,
-    /// Used by azig only; see `app`.
-    internal: struct {
-        app_context: *anyopaque,
-        app_type: []const u8,
-    },
-
-    /// The server's app context. `AppContext` must be the server's app context type; safe
-    /// builds panic otherwise.
-    pub fn app(self: ExtractContext, comptime AppContext: type) *AppContext {
-        if (std.debug.runtime_safety and !std.mem.eql(u8, self.internal.app_type, @typeName(AppContext)))
-            std.debug.panic("ExtractContext.app({s}): the server's app context is {s}", .{ @typeName(AppContext), self.internal.app_type });
-        return @ptrCast(@alignCast(self.internal.app_context));
-    }
 };
 
 /// `missing` is a 400 for a required parameter and null for an optional one.
@@ -465,19 +452,57 @@ pub fn configFor(comptime f: anytype, comptime middlewares: anytype, comptime co
     }
 }
 
-pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
+/// Each type once, and none the injector already fills some other way, so a parameter's type
+/// always says where its value comes from.
+fn checkInjected(comptime Injected: type, comptime RequestContext: type) void {
+    const type_info = @typeInfo(Injected);
+    if (type_info != .@"struct" or !type_info.@"struct".is_tuple)
+        @compileError("injected values must be a tuple, like .{ &db, config }, got " ++ @typeName(Injected));
+    const info = type_info.@"struct";
+    for (info.field_types, 0..) |T, i| {
+        if (std.mem.indexOfScalar(type, info.field_types[0..i], T) != null)
+            @compileError("injected values hold two " ++ @typeName(T) ++ "; wrap one in its own struct to tell them apart");
+        if (extractorOf(T) != null)
+            @compileError("cannot inject " ++ @typeName(T) ++ ": it is an extractor");
+        const reserved = [_]type{ std.Io, *Request, *Response, std.mem.Allocator, Next, ExtractContext, *Issues };
+        if (std.mem.indexOfScalar(type, &reserved, T) != null or (RequestContext != void and T == *RequestContext))
+            @compileError("cannot inject " ++ @typeName(T) ++ ": azig already fills parameters of that type");
+    }
+}
+
+fn injectedIndex(comptime Injected: type, comptime T: type) ?usize {
+    return std.mem.indexOfScalar(type, @typeInfo(Injected).@"struct".field_types, T);
+}
+
+pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
+    comptime checkInjected(Injected, RequestContext);
     return struct {
+        fn injected(action: Next) *const Injected {
+            return @ptrCast(@alignCast(action.internal.chain.injected));
+        }
+
+        /// `extract(ExtractContext, *Issues, ...)`: the parameters after `*Issues` are injected.
+        fn extractArgs(comptime Impl: type, comptime where: []const u8, ctx: ExtractContext, issues: *Issues, action: Next) std.meta.ArgsTuple(FnType(Impl.extract)) {
+            var args: std.meta.ArgsTuple(FnType(Impl.extract)) = undefined;
+            args[0] = ctx;
+            args[1] = issues;
+            inline for (comptime paramTypes(Impl.extract)[2..], 2..) |maybe_t, i| {
+                const name = where ++ ": " ++ @typeName(Impl) ++ ".extract";
+                const T = maybe_t orelse @compileError(name ++ ": parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " is anytype or generic");
+                const k = comptime injectedIndex(Injected, T) orelse
+                    @compileError(name ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T) ++ "; only injected values can follow *Issues");
+                args[i] = injected(action)[k];
+            }
+            return args;
+        }
+
         /// False when the request was rejected; the response then holds the 400 or 422.
-        fn extractAll(comptime params: []const type, store: *Store(params), action: Next) !bool {
+        fn extractAll(comptime params: []const type, comptime where: []const u8, store: *Store(params), action: Next) !bool {
             const response = action.internal.response;
             const ctx: ExtractContext = .{
                 .request = action.internal.request,
                 .arena = http_response.arenaAllocator(response),
                 .io = action.internal.io,
-                .internal = .{
-                    .app_context = action.internal.chain.app_context,
-                    .app_type = @typeName(AppContext),
-                },
             };
             var all: IssueList = .{ .arena = ctx.arena };
             var rejected = false;
@@ -489,7 +514,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                     .location = if (@hasDecl(Impl, "location")) Impl.location else "request",
                     .path = if (@hasDecl(Impl, "path")) Impl.path else "",
                 };
-                const extraction = Impl.extract(ctx, &issues) catch |err| {
+                const extraction = @call(.auto, Impl.extract, extractArgs(Impl, where, ctx, &issues, action)) catch |err| {
                     if (comptime @hasDecl(Impl, "accepted_header")) {
                         if (err == error.UnsupportedMediaType) try addAcceptHeader(ctx.request, response, Impl.accepted_header);
                     }
@@ -533,8 +558,8 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                     args[i] = action.internal.response;
                 } else if (comptime T == std.mem.Allocator) {
                     args[i] = http_response.arenaAllocator(action.internal.response);
-                } else if (comptime AppContext != void and T == *AppContext) {
-                    args[i] = @ptrCast(@alignCast(action.internal.chain.app_context));
+                } else if (comptime injectedIndex(Injected, T)) |k| {
+                    args[i] = injected(action)[k];
                 } else if (comptime RequestContext != void and T == *RequestContext) {
                     args[i] = @ptrCast(@alignCast(action.internal.chain.request_context));
                 } else if (comptime T == Next) {
@@ -569,7 +594,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                 fn run(action: Next) anyerror!void {
                     try next_mod.checkRoute(action);
                     var store: S = undefined;
-                    if (!try extractAll(params, &store, action)) return;
+                    if (!try extractAll(params, where, &store, action)) return;
                     var inner = action;
                     inner.internal.chain.middleware_list = &.{};
                     inner.internal.chain.index = 0;
@@ -612,7 +637,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
 
                 fn run(next: Next) anyerror!void {
                     var store: Store(params) = undefined;
-                    if (!try extractAll(params, &store, next)) return;
+                    if (!try extractAll(params, where, &store, next)) return;
                     try Caller(f).call(argsFor(f, where, false, params, &store, next, next.internal.io));
                 }
             }.run;
@@ -626,7 +651,7 @@ const test_allowed_methods: []const std.http.Method = &.{ .GET, .POST, .PUT, .PA
 const TestContext = struct { user: u32 = 0 };
 const TestRequest = Request;
 const TestAction = Next;
-const TestInjector = Injector(void, TestContext);
+const TestInjector = Injector(@Tuple(&.{}), TestContext);
 
 const Search = sv.Schema(.{
     .q = sv.String(.{ .min = 1 }),
@@ -859,18 +884,28 @@ test "a router middleware's Body answers a 415 with the types it accepts" {
     try testing.expectEqualStrings("application/json", h.response.headers.get("Accept-Post").?);
 }
 
-test "handlers and middlewares get the app context" {
-    const App = struct { hits: u32 = 0 };
-    const S = struct {
-        fn mw(app: *App, path: Path(UserPath), action: Next) !void {
-            app.hits += path.id;
-            try action.run();
-        }
-        fn handler(path: Path(UserPath), app: *App) void {
-            app.hits += path.id;
+const Counter = struct { hits: u32 = 0 };
+const Step = struct { by: u32 };
+
+test "handlers, middlewares and extractors get injected values" {
+    const Doubled = struct {
+        value: u32,
+
+        pub fn extract(_: ExtractContext, _: *Issues, step: Step) !Extraction(@This()) {
+            return .{ .ok = .{ .value = step.by * 2 } };
         }
     };
-    var app: App = .{};
+    const S = struct {
+        fn mw(counter: *Counter, path: Path(UserPath), action: Next) !void {
+            counter.hits += path.id;
+            try action.run();
+        }
+        fn handler(path: Path(UserPath), step: Step, doubled: Doubled, counter: *Counter) void {
+            counter.hits += path.id * step.by + doubled.value;
+        }
+    };
+    var counter: Counter = .{};
+    const injected: struct { *Counter, Step } = .{ &counter, .{ .by = 10 } };
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var response = http_response.init(arena.allocator());
@@ -878,35 +913,10 @@ test "handlers and middlewares get the app context" {
     try http_request.parseRequest(&request, try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
     request.path_params.fields[0] = .{ .name = "id", .value = "4" };
     request.path_params.len = 1;
-    const action: Next = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .app_context = &app, .middleware_list = &.{}, .endpoint = Injector(App, void).endpoint(S.handler, .{S.mw}, "GET /u/:id") } } };
+    const endpoint = Injector(@TypeOf(injected), void).endpoint(S.handler, .{S.mw}, "GET /u/:id");
+    const action: Next = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .injected = &injected, .middleware_list = &.{}, .endpoint = endpoint } } };
     try action.run();
-    try testing.expectEqual(@as(u32, 8), app.hits);
-}
-
-test "custom extractors get the app context" {
-    const App = struct { prefix: []const u8 };
-    const Greeting = struct {
-        text: []const u8,
-
-        pub fn extract(ctx: ExtractContext, _: *Issues) !Extraction(@This()) {
-            return .{ .ok = .{ .text = ctx.app(App).prefix } };
-        }
-    };
-    const S = struct {
-        var seen: []const u8 = "";
-        fn handler(greeting: Greeting) void {
-            seen = greeting.text;
-        }
-    };
-    var app: App = .{ .prefix = "hi" };
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var response = http_response.init(arena.allocator());
-    var request = http_request.init(arena.allocator());
-    try http_request.parseRequest(&request, try arena.allocator().dupe(u8, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
-    const action: Next = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .app_context = &app, .middleware_list = &.{}, .endpoint = Injector(App, void).endpoint(S.handler, .{}, "GET /") } } };
-    try action.run();
-    try testing.expectEqualStrings("hi", S.seen);
+    try testing.expectEqual(@as(u32, 4 + 40 + 20), counter.hits);
 }
 
 const UserOut = sv.Schema(.{

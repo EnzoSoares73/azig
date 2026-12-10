@@ -352,8 +352,8 @@ fn expectSpreadAcrossWorkers(comptime config: Config) !void {
     const allocator = testing.allocator;
 
     var app: WorkerTestApp = .{};
-    const TestServer = azig_lib.Server(.{ .AppContext = WorkerTestApp });
-    var server = TestServer.init(allocator, .{ .handlers = &.{.any("", WorkerTestApp.handle)} }, .{ .config = config, .app = &app });
+    const TestServer = azig_lib.Server(.{ .Injected = struct { *WorkerTestApp } });
+    var server = TestServer.init(allocator, .{ .handlers = &.{.any("", WorkerTestApp.handle)} }, .{ .config = config, .inject = .{&app} });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();

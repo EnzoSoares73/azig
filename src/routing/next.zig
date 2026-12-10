@@ -36,7 +36,7 @@ pub const Chain = struct {
     index: u8 = 0,
     allow: []const u8 = "",
     /// Typed again where parameters are filled (see `inject.zig`).
-    app_context: *anyopaque = undefined,
+    injected: *const anyopaque = undefined,
     request_context: *anyopaque = undefined,
     config: *const ResolvedRouteConfig = &ResolvedRouteConfig.default,
     /// A route's extracted parameters, while its own middlewares run.

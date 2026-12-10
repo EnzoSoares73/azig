@@ -42,7 +42,7 @@ const max_retained_buffer_size: usize = suggested_buffer_size;
 /// How long a connection rejected mid-request keeps draining input (see lingeringClose).
 const linger_timeout_ms: u64 = 2000;
 
-pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
+pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
     comptime checkRequestContext(RequestContext);
 
     // Requests are created and released only on the loop's own context, never by handler tasks.
@@ -74,7 +74,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
     return struct {
         allocator: mem.Allocator,
         config: Config = .{},
-        app_context: if (AppContext == void) void else *AppContext,
+        injected: Injected,
         routes: routing.Table,
 
         // `stop()` may run on any thread, so it only wakes loops through each `stop_signal`
@@ -143,7 +143,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             client_allocator: *ClientPool,
             write_req_allocator: *WriteReqPool,
             state_allocator: *StatePool,
-            app_context: *AppContext,
+            injected: *const Injected,
             routes: routing.Table,
             lio: *Libuv,
             timeout: u64,
@@ -204,11 +204,12 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         const Mode = enum { threads, processes, worker_process };
         const Plan = struct { mode: Mode, processes: usize, threads: usize };
 
-        pub const Options = if (AppContext == void) struct {
+        pub const Options = if (@typeInfo(Injected).@"struct".field_types.len == 0) struct {
             config: Config = .{},
+            inject: Injected = .{},
         } else struct {
             config: Config = .{},
-            app: *AppContext,
+            inject: Injected,
         };
 
         /// Call `deinit` after `start()` has returned. `router` is compiled at comptime; invalid
@@ -217,8 +218,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             return .{
                 .allocator = allocator,
                 .config = options.config,
-                .app_context = if (AppContext == void) {} else options.app,
-                .routes = routing.Compiled(AppContext, RequestContext, router).table,
+                .injected = options.inject,
+                .routes = routing.Compiled(Injected, RequestContext, router).table,
             };
         }
 
@@ -665,7 +666,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 .request = request,
                 .response = response,
                 .chain = .{
-                    .app_context = if (AppContext == void) undefined else ctx.app_context,
+                    .injected = ctx.injected,
                     .request_context = if (RequestContext == void) undefined else request_context,
                     .middleware_list = undefined,
                     .endpoint = undefined,
@@ -1312,7 +1313,7 @@ test "routes are formatted as one message, without a trailing newline" {
     };
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
-    try Server(void, void).formatRoutes(testing.allocator, &buf, routing.Compiled(void, void, router).list ++ &[_]routing.RouteInfo{
+    try Server(@Tuple(&.{}), void).formatRoutes(testing.allocator, &buf, routing.Compiled(@Tuple(&.{}), void, router).list ++ &[_]routing.RouteInfo{
         .{ .method = null, .path = "/any" },
     });
     try testing.expectEqualStrings(
@@ -1322,7 +1323,7 @@ test "routes are formatted as one message, without a trailing newline" {
 }
 
 test "workers.processes and workers.threads select the mode" {
-    const TestServer = Server(void, void);
+    const TestServer = Server(@Tuple(&.{}), void);
     const Plan = TestServer.Plan;
     const cpus = try std.Thread.getCpuCount();
     try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .workers = .{ .processes = 0 } }));

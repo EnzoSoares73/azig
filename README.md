@@ -9,7 +9,7 @@ It requires Zig 0.17.1
 * [Installation](#installation)
 * [Basic use](#basic-use)
 * [Handlers](#handlers)
-* [Contexts](#contexts)
+* [Injected values and the request context](#injected-values-and-the-request-context)
 * [Responses and errors](#responses-and-errors)
 * [Routing](#routing)
 * [Middlewares](#middlewares)
@@ -64,7 +64,7 @@ A handler declares the parameters it needs, in any order, and gets them filled f
 | `*azig.Request`                            | The raw request: method, path, headers, query and path params, body.          |
 | `std.Io`                                   | The `Io` to wait through (see [Handlers and std.Io](#handlers-and-stdio)).   |
 | `std.mem.Allocator`                        | The request's arena, freed once the response has been sent.                   |
-| `*AppContext`, `*RequestContext`           | The [contexts](#contexts).                                                    |
+| Injected types, `*RequestContext`          | [Injected values and the request context](#injected-values-and-the-request-context). |
 | `azig.Path(S)`, `azig.Query(S)`, `azig.Body(S)`, `azig.Header(name)` | Parts of the request, [validated](#validation).     |
 | `azig.Next`                              | Only in [middlewares](#middlewares): what continues the request.              |
 
@@ -76,13 +76,17 @@ fn getUser(path: azig.Path(UserId), response: *azig.Response) !void {
 
 A parameter the server cannot fill fails the build, naming the route: `GET /users/:id: can't fill parameter 0 of type u32`.
 
-## Contexts
+## Injected values and the request context
 
-`azig.run` takes both contexts as options; leave out the ones you don't need.
+`azig.run` takes both as options; leave out the ones you don't need.
 
-The **app context** is shared by every request, for database pools or other shared resources. It is
-passed as a pointer in the `.app` option, and handlers take it as `*AppContext`. It must be thread-safe when the
-server runs several threads, or [offloads](#offloading-blocking-and-cpu-heavy-work) handlers.
+**Injected values** are shared by every request, for database pools, configuration or other shared
+resources. Pass them as a tuple in the `.inject` option, and handlers, middlewares and
+[custom extractors](#custom-extractors) take any of them by its exact type: inject `&db` and take
+`*Db`, inject a `Config` and take a `Config` (a copy). Each type may appear once; to inject two
+values of the same type, wrap one in its own struct. Anything a handler changes must be thread-safe
+when the server runs several threads, or [offloads](#offloading-blocking-and-cpu-heavy-work)
+handlers.
 
 The **request context** belongs to one request, and its type is passed in the `.RequestContext`
 option. Middlewares usually fill it in (the current user, a request ID, ...), and handlers take it
@@ -93,16 +97,17 @@ have default values: each request starts with `RequestContext{}`.
 const std = @import("std");
 const azig = @import("azig");
 
-const AppContext = struct { greeting: []const u8 };
+const Greeting = struct { text: []const u8 };
+const Visits = struct { count: std.atomic.Value(u32) = .init(0) };
 const RequestContext = struct { user: []const u8 = "" };
 
 pub fn main(init: std.process.Init) !void {
-    var app_context: AppContext = .{ .greeting = "Hello" };
+    var visits: Visits = .{};
 
     try azig.run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
-    }, .{ .app = &app_context, .RequestContext = RequestContext });
+    }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } }, .RequestContext = RequestContext });
 }
 
 fn authenticate(user: azig.Header("X-User"), context: *RequestContext, next: azig.Next) !void {
@@ -110,8 +115,9 @@ fn authenticate(user: azig.Header("X-User"), context: *RequestContext, next: azi
     try next.run();
 }
 
-fn greet(app: *AppContext, context: *RequestContext, response: *azig.Response) !void {
-    try response.print("{s}, {s}!", .{ app.greeting, context.user });
+fn greet(greeting: Greeting, visits: *Visits, context: *RequestContext, response: *azig.Response) !void {
+    const count = visits.count.fetchAdd(1, .monotonic) + 1;
+    try response.print("{s}, {s}! Visit {d}.", .{ greeting.text, context.user, count });
 }
 ```
 
@@ -380,9 +386,9 @@ See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for eve
 ### Custom extractors
 
 Any type with an `extract` function can be a parameter. `extract` gets an `azig.ExtractContext`
-(`request`, `arena`, `io`, and the [app context](#contexts) through `ctx.app(AppContext)`) and
-returns an `azig.Extraction(T)`: `.{ .ok = value }`, `.missing` (a `400` with "is required", or
-`null` for an optional parameter), or `.invalid` after adding its issues:
+(`request`, `arena`, `io`), an `*azig.Issues`, then any [injected values](#injected-values-and-the-request-context)
+it declares, and returns an `azig.Extraction(T)`: `.{ .ok = value }`, `.missing` (a `400` with
+"is required", or `null` for an optional parameter), or `.invalid` after adding its issues:
 
 ```zig
 const CurrentUser = struct {
@@ -391,9 +397,9 @@ const CurrentUser = struct {
 
     id: u32,
 
-    pub fn extract(ctx: azig.ExtractContext, issues: *azig.Issues) !azig.Extraction(CurrentUser) {
+    pub fn extract(ctx: azig.ExtractContext, issues: *azig.Issues, sessions: *Sessions) !azig.Extraction(CurrentUser) {
         const token = ctx.request.getHeader("Authorization") orelse return .missing;
-        const id = ctx.app(AppContext).sessions.lookup(token) orelse {
+        const id = sessions.lookup(token) orelse {
             try issues.add("is not a valid token");
             return .invalid;
         };
@@ -542,7 +548,7 @@ blocking calls are fine there. Validation and middlewares still run on the loop 
 
 Offloaded code runs in parallel with the loop and with other offloaded code:
 
-* **Anything it shares must be thread-safe**, like the app context (as with `workers.threads > 1`).
+* **Anything it shares must be thread-safe**, like injected values (as with `workers.threads > 1`).
   The request, response and arena are its own until it returns.
 
 ## Configuration
@@ -593,8 +599,8 @@ try azig.run(init.gpa, router, .{ .config = .{
 ## Stopping the server
 
 `azig.run` is `init`, `start` and `deinit` on an `azig.Server`; use them to stop the server. `azig.Server`
-takes the context types (`azig.Server(.{ .AppContext = App, .RequestContext = Ctx })`, or
-`azig.Server(.{})` for none), and `init` the `.config` and `.app` options. `stop()` can be called
+takes the injected and request context types (`azig.Server(.{ .Injected = struct { *Db, Config },
+.RequestContext = Ctx })`, or `azig.Server(.{})` for none), and `init` the `.config` and `.inject` options. `stop()` can be called
 from any thread. It returns immediately; `start()` returns once open connections have been closed
 
 ```zig
