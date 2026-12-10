@@ -1,4 +1,4 @@
-# A fast, asynchronous HTTP server and API framemork written in Zig, using the new std.Io interface
+# A fast, asynchronous HTTP server and API framework written in Zig, using the new std.Io interface
 
 This is an implementation of an HTTP/1.1 server in Zig built upon the amazing [libuv](https://github.com/libuv/libuv).
 
