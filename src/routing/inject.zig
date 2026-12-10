@@ -1,0 +1,1076 @@
+//! Fills handler and middleware parameters by type. A route validates the extractors of its
+//! handler and its own middlewares before those middlewares run, reporting every issue in one
+//! 400; router middlewares run earlier and extract their own.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const sv = @import("schema_validator");
+const Response = @import("../http/response.zig").Response;
+const GenericRequest = @import("../http/request.zig").GenericRequest;
+const HttpError = @import("../http/http_error.zig").HttpError;
+const negotiation = @import("../http/negotiation.zig");
+const GenericAction = @import("action.zig").GenericAction;
+const RouteConfig = @import("router.zig").RouteConfig;
+const comptimeJoin = @import("../util.zig").comptimeJoin;
+const libuv_io = @import("../io/libuv.zig");
+
+const logger = std.log.scoped(.route);
+const json_media_type = "application/json";
+
+pub const Issue = struct {
+    location: []const u8,
+    path: []const u8,
+    message: []const u8,
+};
+
+pub const Issues = struct {
+    list: std.ArrayList(Issue) = .empty,
+    malformed: bool = false,
+
+    pub fn add(self: *Issues, arena: std.mem.Allocator, location: []const u8, path: []const u8, message: []const u8) !void {
+        try self.list.append(arena, .{ .location = location, .path = path, .message = message });
+    }
+
+    fn addAll(self: *Issues, arena: std.mem.Allocator, location: []const u8, found: []const sv.Issue) !void {
+        for (found) |issue| {
+            var message: std.Io.Writer.Allocating = .init(arena);
+            sv.English.writeCode(issue.code, &message.writer) catch return error.OutOfMemory;
+            try self.add(arena, location, try std.fmt.allocPrint(arena, "{f}", .{issue.path("")}), message.written());
+        }
+    }
+
+    fn reject(self: *const Issues, response: *Response) !void {
+        var out: std.Io.Writer.Allocating = .init(response.arena.allocator());
+        try std.json.Stringify.value(.{ .errors = self.list.items }, .{}, &out.writer);
+        response.status_code = if (self.malformed) 422 else 400;
+        response.content_type = json_media_type;
+        response.body = out.written();
+    }
+};
+
+/// `missing` is a 400 for a required parameter and null for an optional one.
+pub fn Extraction(comptime T: type) type {
+    return union(enum) { ok: T, missing, invalid };
+}
+
+/// Comptime field linking an extractor type to its implementation, so it takes no space.
+const marker = "azig.extractor";
+const FieldAttributes = std.lang.Type.Struct.FieldAttributes;
+
+/// Has the fields of `Value` so handlers read `path.id`; a non-struct value is in `.value`.
+fn Extractor(comptime Value: type, comptime Impl: type) type {
+    const m: FieldAttributes = .{ .@"comptime" = true, .default_value_ptr = &@as(Impl, .{}) };
+    switch (@typeInfo(Value)) {
+        .@"struct" => |s| if (!s.is_tuple) return @Struct(
+            .auto,
+            null,
+            s.field_names ++ &[_][:0]const u8{marker},
+            s.field_types ++ &[_]type{Impl},
+            s.field_attrs ++ &[_]FieldAttributes{m},
+        ),
+        else => {},
+    }
+    return @Struct(.auto, null, &.{ "value", marker }, &.{ Value, Impl }, &.{ .{}, m });
+}
+
+fn wrap(comptime T: type, value: anytype) T {
+    var out: T = undefined;
+    if (comptime @hasField(T, "value") and !(@typeInfo(@TypeOf(value)) == .@"struct" and @hasField(@TypeOf(value), "value"))) {
+        out.value = value;
+    } else {
+        inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| @field(out, name) = @field(value, name);
+    }
+    return out;
+}
+
+fn isForm(comptime B: type) bool {
+    return @hasDecl(B, "form_schema");
+}
+
+fn bodyType(request: anytype, response: *Response, comptime accepted: []const []const u8) ![]const u8 {
+    const value = try request.bodyContentType();
+    _ = negotiation.matchContentType(accepted, value) catch |err| switch (err) {
+        error.Malformed => return HttpError.BadRequest,
+        error.Unsupported => {
+            const header = comptimeJoin(accepted, ", ");
+            if (std.mem.eql(u8, request.method, "POST")) try response.addHeader("Accept-Post", header);
+            if (std.mem.eql(u8, request.method, "PATCH")) try response.addHeader("Accept-Patch", header);
+            return HttpError.UnsupportedMediaType;
+        },
+    };
+    return value;
+}
+
+pub fn Path(comptime S: type) type {
+    if (!@hasDecl(S, "parseFieldsLeaky")) @compileError("Path takes a schema-validator Schema, got " ++ @typeName(S));
+    return Extractor(S.Type, struct {
+        pub const location = "path_params";
+        pub const order = 1;
+        pub fn extract(action: anytype, issues: *Issues) !Extraction(S.Type) {
+            const arena = action.response.arena.allocator();
+            switch (try S.parseFieldsLeaky(arena, action.request.path_params.items())) {
+                .ok => |v| return .{ .ok = v },
+                .invalid => |found| {
+                    try issues.addAll(arena, location, found);
+                    return .invalid;
+                },
+            }
+        }
+    });
+}
+
+pub fn Query(comptime S: type) type {
+    if (!@hasDecl(S, "parseFieldsLeaky")) @compileError("Query takes a schema-validator Schema, got " ++ @typeName(S));
+    return Extractor(S.Type, struct {
+        pub const location = "query_params";
+        pub const order = 0;
+        pub fn extract(action: anytype, issues: *Issues) !Extraction(S.Type) {
+            const arena = action.response.arena.allocator();
+            switch (try S.parseFieldsLeaky(arena, action.request.query_params.list.items)) {
+                .ok => |v| return .{ .ok = v },
+                .invalid => |found| {
+                    try issues.addAll(arena, location, found);
+                    return .invalid;
+                },
+            }
+        }
+    });
+}
+
+/// A JSON body, or a form body (`azig.Form`), which sets the route's `consumes`.
+pub fn Body(comptime B: type) type {
+    if (!isForm(B) and !@hasDecl(B, "parseJsonLeaky"))
+        @compileError("Body takes a schema-validator validator or an azig.Form, got " ++ @typeName(B));
+    return Extractor(B.Type, struct {
+        pub const location = "body";
+        pub const order = 3;
+        pub const body_schema = B;
+        pub fn extract(action: anytype, issues: *Issues) !Extraction(B.Type) {
+            const arena = action.response.arena.allocator();
+            const body = action.request.body orelse "";
+            if (body.len == 0) return .missing;
+            if (comptime isForm(B)) {
+                const content_type = try bodyType(action.request, action.response, B.media_types);
+                const outcome = B.parseLeaky(arena, content_type, body) catch |err| return switch (err) {
+                    error.InvalidContentType => error.BadRequest,
+                    error.Unsupported => error.UnsupportedMediaType,
+                    error.TooLarge => error.PayloadTooLarge,
+                    error.OutOfMemory => error.OutOfMemory,
+                };
+                if (outcome.value) |v| return .{ .ok = v };
+                issues.malformed = issues.malformed or outcome.malformed;
+                try issues.addAll(arena, location, outcome.issues);
+                return .invalid;
+            }
+            _ = try bodyType(action.request, action.response, &.{json_media_type});
+            switch (try B.parseJsonLeaky(arena, body)) {
+                .ok => |v| return .{ .ok = v },
+                .invalid => |found| {
+                    issues.malformed = issues.malformed or found[0].code == .invalid_json;
+                    try issues.addAll(arena, location, found);
+                    return .invalid;
+                },
+            }
+        }
+    });
+}
+
+/// `name` must be canonical (`X-User`).
+pub fn Header(comptime name: []const u8) type {
+    return Extractor([]const u8, struct {
+        pub const location = "headers";
+        pub const missing_path = name;
+        pub const order = 2;
+        pub fn extract(action: anytype, _: *Issues) !Extraction([]const u8) {
+            return if (action.request.getHeader(name)) |v| .{ .ok = v } else .missing;
+        }
+    });
+}
+
+/// A handler's return value, sent as JSON. Build it with `.from(value)`.
+pub fn Json(comptime S: type) type {
+    if (!@hasDecl(S, "Type") or !@hasDecl(S, "stringify"))
+        @compileError("Json takes a schema-validator validator, got " ++ @typeName(S));
+
+    return struct {
+        const Self = @This();
+
+        pub const schema = S;
+
+        value: S.Type,
+
+        pub fn from(value: S.Type) Self {
+            return .{ .value = value };
+        }
+
+        fn write(self: Self, response: *Response, method: []const u8, path: []const u8) !void {
+            const arena = response.arena.allocator();
+            if (comptime builtin.mode == .debug) try checkConstraints(arena, self.value, method, path);
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try S.stringify(self.value, .{}, &out.writer);
+            response.body = out.written();
+            response.content_type = json_media_type;
+        }
+
+        fn checkConstraints(arena: std.mem.Allocator, value: S.Type, method: []const u8, path: []const u8) !void {
+            const result = try S.validateLeaky(arena, value);
+            if (result == .ok) return;
+            for (result.issues()) |issue| {
+                logger.warn("{s} {s}: the response body does not match its schema: {f}", .{
+                    method, path, issue.formatWith(sv.English{}),
+                });
+            }
+            return HttpError.InternalServerError;
+        }
+    };
+}
+
+fn FnType(comptime f: anytype) type {
+    const F = @TypeOf(f);
+    return switch (@typeInfo(F)) {
+        .@"fn" => F,
+        .pointer => |p| if (@typeInfo(p.child) == .@"fn") p.child else @compileError("expected a function, got " ++ @typeName(F)),
+        else => @compileError("expected a function, got " ++ @typeName(F)),
+    };
+}
+
+fn paramTypes(comptime f: anytype) []const ?type {
+    return @typeInfo(FnType(f)).@"fn".param_types;
+}
+
+/// A type with its own `extract` is its own implementation.
+fn ImplOf(comptime T: type) ?type {
+    return comptime switch (@typeInfo(T)) {
+        .@"struct" => if (@hasField(T, marker)) @FieldType(T, marker) else if (@hasDecl(T, "extract")) T else null,
+        else => null,
+    };
+}
+
+fn extractorOf(comptime P: type) ?type {
+    const T = switch (@typeInfo(P)) {
+        .optional => |o| o.child,
+        else => P,
+    };
+    return if (ImplOf(T) != null) T else null;
+}
+
+fn isJson(comptime T: type) bool {
+    return comptime @typeInfo(T) == .@"struct" and @hasDecl(T, "schema") and Json(T.schema) == T;
+}
+
+/// The return type of `f` without its error set.
+fn Payload(comptime f: anytype) type {
+    const R = @typeInfo(FnType(f)).@"fn".return_type orelse
+        @compileError("the return type of " ++ @typeName(FnType(f)) ++ " must not be generic");
+    return switch (@typeInfo(R)) {
+        .error_union => |e| e.payload,
+        else => R,
+    };
+}
+
+/// The `Json(S)` a handler returns, through `?`, or null.
+fn JsonOf(comptime f: anytype) ?type {
+    const P = Payload(f);
+    const T = switch (@typeInfo(P)) {
+        .optional => |o| o.child,
+        else => P,
+    };
+    return if (isJson(T)) T else null;
+}
+
+fn checkReturn(comptime f: anytype, comptime where: []const u8, comptime is_handler: bool) void {
+    const P = Payload(f);
+    if (P == void) return;
+    if (!is_handler) @compileError(where ++ ": a middleware returns void, got " ++ @typeName(P));
+    if (P != []const u8 and P != []u8 and JsonOf(f) == null)
+        @compileError(where ++ ": a handler returns void, []const u8, azig.Json(S) or ?azig.Json(S), got " ++ @typeName(P));
+}
+
+/// Sends what a handler returned: a slice as is, a `Json` as JSON, a null `?Json` as no body.
+fn respond(comptime P: type, result: P, response: *Response, method: []const u8, path: []const u8) !void {
+    if (P == void) return;
+    if (P == []const u8 or P == []u8) {
+        response.body = result;
+    } else if (comptime isJson(P)) {
+        try result.write(response, method, path);
+    } else if (result) |value| {
+        try value.write(response, method, path);
+    } else {
+        response.body = null;
+    }
+}
+
+fn checkConcrete(comptime f: anytype, comptime where: []const u8) void {
+    inline for (comptime paramTypes(f), 0..) |maybe_t, i| {
+        if (maybe_t == null) @compileError(where ++ ": parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " is anytype or generic; handler parameters need concrete types");
+    }
+}
+
+fn orderOf(comptime T: type) comptime_int {
+    const Impl = ImplOf(T).?;
+    return if (@hasDecl(Impl, "order")) Impl.order else 4;
+}
+
+/// Each extractor once, optional only if every parameter taking it is, so `Path(S)` and
+/// `?Path(S)` share one extraction. Sorted by `order` so issues are listed the same way
+/// whatever the declaration order.
+fn extractorParams(comptime f: anytype, comptime middlewares: anytype) []const type {
+    comptime {
+        var all: []const type = &.{};
+        for (0..middlewares.len + 1) |i| {
+            const params = if (i == 0) paramTypes(f) else paramTypes(middlewares[i - 1]);
+            for (params) |maybe_t| {
+                if (maybe_t) |P| if (extractorOf(P) != null) {
+                    all = all ++ &[_]type{P};
+                };
+            }
+        }
+        var distinct: []const type = &.{};
+        for (all) |P| {
+            const T = extractorOf(P).?;
+            if (std.mem.indexOfScalar(type, distinct, T) == null) distinct = distinct ++ &[_]type{T};
+        }
+        var sorted = distinct[0..distinct.len].*;
+        for (0..sorted.len) |i| {
+            var j = i;
+            while (j > 0 and orderOf(sorted[j - 1]) > orderOf(sorted[j])) : (j -= 1) {
+                std.mem.swap(type, &sorted[j - 1], &sorted[j]);
+            }
+        }
+        var out: [sorted.len]type = undefined;
+        for (sorted, 0..) |T, i| {
+            out[i] = if (std.mem.indexOfScalar(type, all, T) != null) T else ?T;
+        }
+        const final = out;
+        return &final;
+    }
+}
+
+fn slotOf(comptime params: []const type, comptime T: type) usize {
+    for (params, 0..) |P, i| {
+        if (extractorOf(P).? == T) return i;
+    }
+    unreachable;
+}
+
+/// Router middlewares that take extractors are left out of 404 and 405 responses, which
+/// have no route parameters to extract.
+pub fn takesExtractors(comptime f: anytype) bool {
+    for (paramTypes(f)) |maybe_t| {
+        if (maybe_t) |P| if (extractorOf(P) != null) return true;
+    }
+    return false;
+}
+
+fn Store(comptime params: []const type) type {
+    return @Tuple(params);
+}
+
+/// A Body sets `consumes` (an explicit one may only narrow it); a Json return sets `produces`.
+pub fn configFor(comptime f: anytype, comptime middlewares: anytype, comptime config: RouteConfig, comptime where: []const u8) RouteConfig {
+    comptime {
+        var out = config;
+        var body: ?type = null;
+        for (extractorParams(f, middlewares)) |P| {
+            const Impl = ImplOf(extractorOf(P).?).?;
+            if (!@hasDecl(Impl, "body_schema")) continue;
+            if (body != null and body.? != Impl.body_schema) @compileError(where ++ ": takes more than one Body");
+            body = Impl.body_schema;
+        }
+        if (body) |B| if (isForm(B)) {
+            if (config.consumes) |consumes| {
+                if (consumes.len == 0) @compileError(where ++ ": a form body cannot turn consumes off");
+                for (consumes) |media_type| {
+                    if (!B.accepts(media_type))
+                        @compileError(where ++ ": a form body cannot be \"" ++ media_type ++ "\", only " ++ comptimeJoin(B.media_types, ", "));
+                }
+            } else out.consumes = B.media_types;
+        } else {
+            if (config.consumes) |consumes| {
+                for (consumes) |media_type| {
+                    _ = negotiation.matchContentType(&.{media_type}, json_media_type) catch
+                        @compileError(where ++ ": a JSON body cannot be \"" ++ media_type ++ "\"");
+                }
+            } else out.consumes = &.{json_media_type};
+        };
+        if (JsonOf(f) != null) {
+            if (config.produces) |produces| {
+                for (produces) |media_type| {
+                    if (!std.ascii.eqlIgnoreCase(media_type, json_media_type))
+                        @compileError(where ++ ": a Json response is sent as " ++ json_media_type ++ ", so produces cannot offer \"" ++ media_type ++ "\"");
+                }
+            } else out.produces = &.{json_media_type};
+        }
+        return out;
+    }
+}
+
+pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
+    const Request = GenericRequest(RequestContext);
+    const Action = GenericAction(AppContext, RequestContext);
+
+    return struct {
+        /// False when the request was rejected; the response then holds the 400 or 422.
+        fn extractAll(comptime params: []const type, store: *Store(params), action: Action) !bool {
+            var issues: Issues = .{};
+            var rejected = false;
+            inline for (params, 0..) |P, i| {
+                const T = comptime extractorOf(P).?;
+                const Impl = comptime ImplOf(T).?;
+                switch (try Impl.extract(action, &issues)) {
+                    .ok => |v| store[i] = if (comptime Impl == T) v else wrap(T, v),
+                    .missing => if (comptime @typeInfo(P) == .optional) {
+                        store[i] = null;
+                    } else {
+                        const location = if (@hasDecl(Impl, "location")) Impl.location else "request";
+                        const path = if (@hasDecl(Impl, "missing_path")) Impl.missing_path else "";
+                        try issues.add(action.response.arena.allocator(), location, path, "is required");
+                        rejected = true;
+                    },
+                    .invalid => rejected = true,
+                }
+            }
+            if (!rejected) return true;
+            try issues.reject(action.response);
+            return false;
+        }
+
+        fn argsFor(
+            comptime f: anytype,
+            comptime where: []const u8,
+            comptime is_handler: bool,
+            comptime params: []const type,
+            store: *const Store(params),
+            action: Action,
+            io: std.Io,
+        ) std.meta.ArgsTuple(FnType(f)) {
+            var args: std.meta.ArgsTuple(FnType(f)) = undefined;
+            inline for (comptime paramTypes(f), 0..) |maybe_t, i| {
+                const T = maybe_t.?;
+                if (comptime extractorOf(T)) |E| {
+                    args[i] = store[comptime slotOf(params, E)];
+                } else if (comptime T == std.Io) {
+                    args[i] = io;
+                } else if (comptime T == *Request) {
+                    args[i] = action.request;
+                } else if (comptime T == *Response) {
+                    args[i] = action.response;
+                } else if (comptime AppContext != void and T == *AppContext) {
+                    args[i] = action.app_context;
+                } else if (comptime RequestContext != void and T == *RequestContext) {
+                    args[i] = &action.request.context;
+                } else if (comptime T == Action) {
+                    if (is_handler) @compileError(where ++ ": only middlewares can take an Action, to call next");
+                    args[i] = action;
+                } else {
+                    @compileError(where ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T));
+                }
+            }
+            return args;
+        }
+
+        fn Caller(comptime f: anytype) type {
+            return struct {
+                fn call(args: std.meta.ArgsTuple(FnType(f))) anyerror!Payload(f) {
+                    return @call(.auto, f, args);
+                }
+            };
+        }
+
+        pub fn endpoint(comptime f: anytype, comptime middlewares: anytype, comptime where: []const u8) Action.Fn {
+            comptime checkConcrete(f, where);
+            comptime checkReturn(f, where, true);
+            inline for (0..middlewares.len) |k| {
+                comptime checkConcrete(middlewares[k], where ++ " middleware");
+                comptime checkReturn(middlewares[k], where ++ " middleware", false);
+            }
+            return struct {
+                const params = extractorParams(f, middlewares);
+                const S = Store(params);
+
+                fn run(action: Action) anyerror!void {
+                    try action.checkRoute();
+                    var store: S = undefined;
+                    if (!try extractAll(params, &store, action)) return;
+                    var inner = action;
+                    inner.middleware_list = &.{};
+                    inner.index = 0;
+                    inner.extracted = @ptrCast(&store);
+                    return step(0)(inner);
+                }
+
+                fn step(comptime k: usize) Action.Fn {
+                    return struct {
+                        fn run(action: Action) anyerror!void {
+                            const store: *const S = @ptrCast(@alignCast(action.extracted.?));
+                            if (k == middlewares.len) return finish(action, store);
+                            var next = action;
+                            next.endpoint = step(k + 1);
+                            try Caller(middlewares[k]).call(argsFor(middlewares[k], where ++ " middleware", false, params, store, next, action.io));
+                        }
+                    }.run;
+                }
+
+                fn finish(action: Action, store: *const S) anyerror!void {
+                    const offloaded = action.config.offload;
+                    const io = if (offloaded) libuv_io.threadedIo(action.io) else action.io;
+                    const args = argsFor(f, where, true, params, store, action, io);
+                    const result = if (offloaded)
+                        try libuv_io.offload(action.io, Caller(f).call, .{args})
+                    else
+                        try Caller(f).call(args);
+                    try respond(Payload(f), result, action.response, action.request.method, action.request.path);
+                }
+            }.run;
+        }
+
+        pub fn middleware(comptime f: anytype) Action.Fn {
+            if (comptime FnType(f) == @typeInfo(Action.Fn).pointer.child) return f;
+            const where = "middleware " ++ @typeName(FnType(f));
+            comptime checkConcrete(f, where);
+            comptime checkReturn(f, where, false);
+            return struct {
+                const params = extractorParams(f, .{});
+
+                fn run(next: Action) anyerror!void {
+                    var store: Store(params) = undefined;
+                    if (!try extractAll(params, &store, next)) return;
+                    try Caller(f).call(argsFor(f, where, false, params, &store, next, next.io));
+                }
+            }.run;
+        }
+    };
+}
+
+const testing = std.testing;
+const form_schema = @import("form_schema.zig");
+const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
+const TestContext = struct { user: u32 = 0 };
+const TestRequest = GenericRequest(TestContext);
+const TestAction = GenericAction(void, TestContext);
+const TestInjector = Injector(void, TestContext);
+
+const Search = sv.Schema(.{
+    .q = sv.String(.{ .min = 1 }),
+    .page = sv.Number(u32, .{ .required = false, .min = 1 }),
+}, .{});
+const UserPath = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
+const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 5 }) }, .{});
+
+const Harness = struct {
+    arena: std.heap.ArenaAllocator,
+    request: TestRequest,
+    response: Response,
+
+    fn run(self: *Harness, endpoint: TestAction.Fn, raw: []const u8, id: ?[]const u8, body: ?[]const u8) !void {
+        self.arena = .init(testing.allocator);
+        const allocator = self.arena.allocator();
+        self.response = Response.init(allocator);
+        self.request = TestRequest.init(allocator);
+        self.request.context = .{};
+        try self.request.parseRequest(try allocator.dupe(u8, raw), test_allowed_methods);
+        if (id) |v| {
+            self.request.path_params.fields[0] = .{ .name = "id", .value = v };
+            self.request.path_params.len = 1;
+        }
+        self.request.body = body;
+        const action: TestAction = .{
+            .io = testing.io,
+            .request = &self.request,
+            .response = &self.response,
+            .app_context = undefined,
+            .middleware_list = &.{},
+            .endpoint = endpoint,
+        };
+        try action.next();
+    }
+
+    fn deinit(self: *Harness) void {
+        self.arena.deinit();
+    }
+};
+
+const Seen = struct { page: ?u32, id: u32, name: [5]u8, name_len: usize, user: u32 };
+
+const Rename = struct {
+    var seen: ?Seen = null;
+    var seen_by_middleware = false;
+
+    fn middleware(path: Path(UserPath), context: *TestContext, action: TestAction) !void {
+        seen_by_middleware = true;
+        context.user = path.id * 10;
+        try action.next();
+    }
+
+    fn handler(query: Query(Search), path: Path(UserPath), body: Body(NewName), request: *TestRequest) !void {
+        var s: Seen = .{ .page = query.page, .id = path.id, .name = undefined, .name_len = body.name.len, .user = request.context.user };
+        @memcpy(s.name[0..s.name_len], body.name);
+        seen = s;
+        try testing.expectEqualStrings("zig", query.q);
+    }
+
+    const endpoint = TestInjector.endpoint(handler, .{middleware}, "PUT /users/:id");
+
+    fn run(h: *Harness, raw: []const u8, id: []const u8, body: ?[]const u8) !void {
+        seen = null;
+        seen_by_middleware = false;
+        try h.run(endpoint, raw, id, body);
+    }
+};
+
+const json_put = "PUT /users/7?q=zig&page=2 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n";
+
+test "extractors have the fields of their schema's type, and no more bytes" {
+    try testing.expectEqual(u32, @FieldType(Path(UserPath), "id"));
+    try testing.expectEqual(?u32, @FieldType(Query(Search), "page"));
+    try testing.expectEqual(@sizeOf(UserPath.Type), @sizeOf(Path(UserPath)));
+    try testing.expectEqual([]const u8, @FieldType(Header("X-Id"), "value"));
+    try testing.expect(Path(UserPath) == Path(UserPath));
+    try testing.expect(Path(UserPath) != Query(UserPath));
+}
+
+test "valid input reaches the route's middlewares, then the handler" {
+    var h: Harness = undefined;
+    try Rename.run(&h, json_put, "7", "{\"name\": \"Ana\"}");
+    defer h.deinit();
+    try testing.expect(Rename.seen_by_middleware);
+    const seen = Rename.seen.?;
+    try testing.expectEqual(@as(?u32, 2), seen.page);
+    try testing.expectEqual(@as(u32, 7), seen.id);
+    try testing.expectEqualStrings("Ana", seen.name[0..seen.name_len]);
+    try testing.expectEqual(@as(u32, 70), seen.user);
+    try testing.expectEqual(@as(u16, 200), h.response.status_code);
+}
+
+test "every invalid part is reported in one 400, before the route's middlewares run" {
+    var h: Harness = undefined;
+    try Rename.run(&h, "PUT /users/0?page=x HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "0", "{\"name\": \"too long\"}");
+    defer h.deinit();
+    try testing.expect(Rename.seen == null);
+    try testing.expect(!Rename.seen_by_middleware);
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqualStrings("application/json", h.response.content_type.?);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"query_params","path":"q","message":"is required"},{"location":"query_params","path":"page","message":"must be a number"},{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at most 5 characters"}]}
+    , h.response.body.?);
+}
+
+test "malformed JSON is a 422, even with other issues" {
+    var h: Harness = undefined;
+    try Rename.run(&h, json_put, "7", "{\"name\": ");
+    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"must be valid JSON"}]}
+    , h.response.body.?);
+    h.deinit();
+
+    try Rename.run(&h, "PUT /users/0 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "0", "{");
+    defer h.deinit();
+    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, h.response.body.?, "\"location\""));
+}
+
+test "valid JSON of the wrong shape is a 400" {
+    var h: Harness = undefined;
+    try Rename.run(&h, json_put, "7", "[1]");
+    defer h.deinit();
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"must be an object"}]}
+    , h.response.body.?);
+}
+
+test "a missing required body or header is reported" {
+    var h: Harness = undefined;
+    try Rename.run(&h, json_put, "7", null);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"is required"}]}
+    , h.response.body.?);
+    h.deinit();
+
+    const S = struct {
+        fn handler(_: Header("X-Id")) void {}
+    };
+    try h.run(TestInjector.endpoint(S.handler, .{}, "GET /"), "GET / HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
+    defer h.deinit();
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"headers","path":"X-Id","message":"is required"}]}
+    , h.response.body.?);
+}
+
+test "a body that is not JSON is a 415" {
+    var h: Harness = undefined;
+    defer h.deinit();
+    try testing.expectError(HttpError.UnsupportedMediaType, Rename.run(&h, "PUT /users/7?q=zig HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\n", "7", "{\"name\": \"Ana\"}"));
+}
+
+test "optional extractors are null when their part is missing" {
+    const S = struct {
+        var body: ?NewName.Type = undefined;
+        var nick: ?[]const u8 = undefined;
+        var page: ?[]const u8 = null;
+        fn handler(b: ?Body(NewName), n: ?Header("X-Nick"), request: *TestRequest) void {
+            body = if (b) |v| .{ .name = v.name } else null;
+            nick = if (n) |v| v.value else null;
+            page = request.query_params.get("page");
+        }
+    };
+    var h: Harness = undefined;
+    defer h.deinit();
+    try h.run(TestInjector.endpoint(S.handler, .{}, "GET /x"), "GET /x?page=3 HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
+    try testing.expectEqual(@as(?NewName.Type, null), S.body);
+    try testing.expectEqual(@as(?[]const u8, null), S.nick);
+    try testing.expectEqualStrings("3", S.page.?);
+}
+
+test "a route middleware that does not call next ends the chain" {
+    const S = struct {
+        var called = false;
+        fn stop(_: Path(UserPath), response: *Response) void {
+            response.status_code = 403;
+        }
+        fn handler(_: Path(UserPath)) void {
+            called = true;
+        }
+    };
+    var h: Harness = undefined;
+    defer h.deinit();
+    try h.run(TestInjector.endpoint(S.handler, .{S.stop}, "GET /u/:id"), "GET /u/1 HTTP/1.1\r\nHost: x\r\n\r\n", "1", null);
+    try testing.expect(!S.called);
+    try testing.expectEqual(@as(u16, 403), h.response.status_code);
+}
+
+test "router middlewares extract their own parameters" {
+    const S = struct {
+        var id: u32 = 0;
+        fn mw(path: Path(UserPath), action: TestAction) !void {
+            id = path.id;
+            try action.next();
+        }
+        fn handler() void {}
+    };
+    var h: Harness = undefined;
+    defer h.deinit();
+    h.arena = .init(testing.allocator);
+    h.response = Response.init(h.arena.allocator());
+    h.request = TestRequest.init(h.arena.allocator());
+    try h.request.parseRequest(try h.arena.allocator().dupe(u8, "GET /u/0 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    h.request.path_params.fields[0] = .{ .name = "id", .value = "0" };
+    h.request.path_params.len = 1;
+    const action: TestAction = .{
+        .io = testing.io,
+        .request = &h.request,
+        .response = &h.response,
+        .app_context = undefined,
+        .middleware_list = &.{TestInjector.middleware(S.mw)},
+        .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id"),
+    };
+    try action.next();
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+
+    h.request.path_params.fields[0].value = "6";
+    h.response.status_code = 200;
+    try action.next();
+    try testing.expectEqual(@as(u32, 6), S.id);
+}
+
+test "handlers and middlewares get the app context" {
+    const App = struct { hits: u32 = 0 };
+    const S = struct {
+        fn mw(app: *App, path: Path(UserPath), action: GenericAction(App, void)) !void {
+            app.hits += path.id;
+            try action.next();
+        }
+        fn handler(path: Path(UserPath), app: *App) void {
+            app.hits += path.id;
+        }
+    };
+    var app: App = .{};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = Response.init(arena.allocator());
+    var request = GenericRequest(void).init(arena.allocator());
+    try request.parseRequest(try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    request.path_params.fields[0] = .{ .name = "id", .value = "4" };
+    request.path_params.len = 1;
+    const action: GenericAction(App, void) = .{
+        .io = testing.io,
+        .request = &request,
+        .response = &response,
+        .app_context = &app,
+        .middleware_list = &.{},
+        .endpoint = Injector(App, void).endpoint(S.handler, .{S.mw}, "GET /u/:id"),
+    };
+    try action.next();
+    try testing.expectEqual(@as(u32, 8), app.hits);
+}
+
+const UserOut = sv.Schema(.{
+    .id = sv.Number(u32, .{}),
+    .name = sv.String(.{}),
+    .nickname = sv.String(.{ .required = false }),
+    .tags = sv.Array(sv.String(.{}), .{}),
+}, .{});
+
+fn runGet(comptime handler: anytype, h: *Harness) !void {
+    try h.run(TestInjector.endpoint(handler, .{}, "GET /u"), "GET /u HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
+}
+
+test "a returned Json is sent as JSON, with the response's status and headers" {
+    const S = struct {
+        fn handler(response: *Response) !Json(UserOut) {
+            response.status_code = 201;
+            try response.addHeader("Location", "/u/7");
+            return .from(.{ .id = 7, .name = "Ana", .tags = &.{ "a", "b" } });
+        }
+    };
+    var h: Harness = undefined;
+    defer h.deinit();
+    try runGet(S.handler, &h);
+    try testing.expectEqual(@as(u16, 201), h.response.status_code);
+    try testing.expectEqualStrings("/u/7", h.response.headers.get("Location").?);
+    try testing.expectEqualStrings("application/json", h.response.content_type.?);
+    try testing.expectEqualStrings(
+        \\{"id":7,"name":"Ana","nickname":null,"tags":["a","b"]}
+    , h.response.body.?);
+}
+
+test "a returned null sends no body, and a returned slice is the body" {
+    const S = struct {
+        fn none(response: *Response) ?Json(UserOut) {
+            response.status_code = 204;
+            return null;
+        }
+        fn text() []const u8 {
+            return "hello";
+        }
+    };
+    var h: Harness = undefined;
+    try runGet(S.none, &h);
+    try testing.expectEqual(@as(u16, 204), h.response.status_code);
+    try testing.expect(h.response.body == null);
+    h.deinit();
+
+    try runGet(S.text, &h);
+    defer h.deinit();
+    try testing.expectEqualStrings("hello", h.response.body.?);
+}
+
+test "debug builds check a returned Json against the schema's constraints" {
+    if (builtin.mode != .debug) return error.SkipZigTest;
+    const Out = sv.Schema(.{
+        .name = sv.String(.{ .min = 1 }),
+        .items = sv.Array(sv.Number(u8, .{ .max = 9 }), .{}),
+    }, .{});
+    const S = struct {
+        var name: []const u8 = "";
+        fn handler() Json(Out) {
+            const value: Out.Type = .{ .name = name, .items = &.{ 1, 2 } };
+            return .from(value);
+        }
+    };
+    var h: Harness = undefined;
+    S.name = "";
+    try testing.expectError(HttpError.InternalServerError, runGet(S.handler, &h));
+    h.deinit();
+    S.name = "ok";
+    try runGet(S.handler, &h);
+    defer h.deinit();
+    try testing.expectEqualStrings(
+        \\{"name":"ok","items":[1,2]}
+    , h.response.body.?);
+}
+
+test "a Json return makes the route produce JSON" {
+    const S = struct {
+        fn handler() ?Json(UserOut) {
+            return null;
+        }
+        fn plain(_: *Response) void {}
+    };
+    const produces = comptime configFor(S.handler, .{}, .{}, "GET /u").produces.?;
+    try testing.expectEqualSlices([]const u8, &.{"application/json"}, produces);
+    try testing.expectEqual(@as(usize, 0), comptime configFor(S.handler, .{}, .{ .produces = &.{} }, "GET /u").produces.?.len);
+    try testing.expect(comptime configFor(S.plain, .{}, .{}, "GET /u").produces == null);
+}
+
+const UploadForm = form_schema.Form(.{
+    .title = sv.String(.{ .min = 1 }),
+    .photo = form_schema.FormFile(.{ .types = &.{"image/*"} }),
+}, .{});
+
+const Upload = struct {
+    var title: ?[]const u8 = null;
+    var photo: ?[]const u8 = null;
+
+    fn handler(form: Body(UploadForm)) void {
+        title = form.title;
+        photo = form.photo.data;
+    }
+
+    fn run(h: *Harness, head: []const u8, body: []const u8) !void {
+        title = null;
+        photo = null;
+        try h.run(TestInjector.endpoint(handler, .{}, "POST /upload"), head, null, if (body.len > 0) body else null);
+    }
+};
+
+const form_head = "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=B\r\n\r\n";
+const form_body =
+    "--B\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nBeach\r\n" ++
+    "--B\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"b.png\"\r\nContent-Type: image/png\r\n\r\nPNG\r\n" ++
+    "--B--";
+
+test "a form body reaches the handler" {
+    var h: Harness = undefined;
+    defer h.deinit();
+    try Upload.run(&h, form_head, form_body);
+    try testing.expectEqualStrings("Beach", Upload.title.?);
+    try testing.expectEqualStrings("PNG", Upload.photo.?);
+    try testing.expectEqual(@as(u16, 200), h.response.status_code);
+}
+
+test "an invalid form is a 400 and a malformed one a 422" {
+    var h: Harness = undefined;
+    try Upload.run(&h, form_head, "--B\r\nContent-Disposition: form-data; name=\"photo\"\r\n\r\ntext\r\n--B--");
+    try testing.expect(Upload.title == null);
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"title","message":"is required"},{"location":"body","path":"photo","message":"must be a file"}]}
+    , h.response.body.?);
+    h.deinit();
+
+    try Upload.run(&h, form_head, "--B\r\ngarbage");
+    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"must be valid multipart/form-data"}]}
+    , h.response.body.?);
+    h.deinit();
+
+    try Upload.run(&h, form_head, "");
+    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    h.deinit();
+}
+
+test "a form route rejects other media types and broken boundaries" {
+    var h: Harness = undefined;
+    try testing.expectError(HttpError.UnsupportedMediaType, Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "{}"));
+    try testing.expectEqualStrings("multipart/form-data", h.response.headers.get("Accept-Post").?);
+    h.deinit();
+
+    // Files can only be sent as multipart.
+    try testing.expectError(HttpError.UnsupportedMediaType, Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "title=x"));
+    h.deinit();
+
+    try testing.expectError(HttpError.BadRequest, Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data\r\n\r\n", form_body));
+    h.deinit();
+}
+
+test "a form body sets the route's consumes, and checks the one it is given" {
+    try testing.expectEqualSlices([]const u8, &.{"multipart/form-data"}, comptime configFor(Upload.handler, .{}, .{}, "POST /u").consumes.?);
+    const S = struct {
+        fn handler(_: Body(form_schema.Form(.{ .q = sv.String(.{}) }, .{}))) void {}
+    };
+    try testing.expectEqual(@as(usize, 2), comptime configFor(S.handler, .{}, .{}, "POST /s").consumes.?.len);
+    try testing.expectEqual(@as(usize, 1), comptime configFor(S.handler, .{}, .{ .consumes = &.{"application/x-www-form-urlencoded"} }, "POST /s").consumes.?.len);
+}
+
+const CurrentUser = struct {
+    pub const location = "headers";
+    pub const missing_path = "Authorization";
+
+    id: u32,
+
+    pub fn extract(action: TestAction, issues: *Issues) !Extraction(CurrentUser) {
+        const token = action.request.getHeader("Authorization") orelse return .missing;
+        if (!std.mem.eql(u8, token, "secret")) {
+            try issues.add(action.response.arena.allocator(), location, missing_path, "is not a valid token");
+            return .invalid;
+        }
+        return .{ .ok = .{ .id = 42 } };
+    }
+};
+
+test "custom extractors" {
+    const S = struct {
+        var id: u32 = 0;
+        fn handler(user: CurrentUser) void {
+            id = user.id;
+        }
+    };
+    const endpoint = TestInjector.endpoint(S.handler, .{}, "GET /me");
+    var h: Harness = undefined;
+    try h.run(endpoint, "GET /me HTTP/1.1\r\nHost: x\r\nAuthorization: secret\r\n\r\n", null, null);
+    try testing.expectEqual(@as(u32, 42), S.id);
+    h.deinit();
+
+    try h.run(endpoint, "GET /me HTTP/1.1\r\nHost: x\r\nAuthorization: nope\r\n\r\n", null, null);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"headers","path":"Authorization","message":"is not a valid token"}]}
+    , h.response.body.?);
+    h.deinit();
+
+    try h.run(endpoint, "GET /me HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
+    defer h.deinit();
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"headers","path":"Authorization","message":"is required"}]}
+    , h.response.body.?);
+}
+
+test "an extractor taken required and optional is extracted once" {
+    const S = struct {
+        var id: ?u32 = null;
+        fn mw(_: ?Path(UserPath), _: Body(NewName), action: TestAction) !void {
+            try action.next();
+        }
+        fn handler(path: ?Path(UserPath), _: ?Body(NewName)) void {
+            id = if (path) |p| p.id else null;
+        }
+    };
+    const endpoint = TestInjector.endpoint(S.handler, .{S.mw}, "PUT /u/:id");
+    var h: Harness = undefined;
+    try h.run(endpoint, json_put, "0", "{\"name\": \"\"}");
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
+    , h.response.body.?);
+    h.deinit();
+
+    try h.run(endpoint, json_put, "7", null);
+    try testing.expectEqualStrings(
+        \\{"errors":[{"location":"body","path":"","message":"is required"}]}
+    , h.response.body.?);
+    h.deinit();
+
+    try h.run(endpoint, json_put, "7", "{\"name\": \"Ana\"}");
+    defer h.deinit();
+    try testing.expectEqual(@as(?u32, 7), S.id);
+}
+
+test "custom extractors may declare any order" {
+    const Last = struct {
+        pub const order = 9;
+        pub fn extract(_: TestAction, _: *Issues) !Extraction(@This()) {
+            return .{ .ok = .{} };
+        }
+    };
+    const S = struct {
+        var ran = false;
+        fn handler(_: Last) void {
+            ran = true;
+        }
+    };
+    var h: Harness = undefined;
+    defer h.deinit();
+    try h.run(TestInjector.endpoint(S.handler, .{}, "GET /"), "GET / HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
+    try testing.expect(S.ran);
+}
+
+test "a JSON body sets the route's consumes, and checks the one it is given" {
+    const S = struct {
+        fn handler(_: Body(NewName)) void {}
+    };
+    try testing.expectEqualSlices([]const u8, &.{"application/json"}, comptime configFor(S.handler, .{}, .{}, "PUT /s").consumes.?);
+    try testing.expectEqualSlices([]const u8, &.{"*/*"}, comptime configFor(S.handler, .{}, .{ .consumes = &.{"*/*"} }, "PUT /s").consumes.?);
+    try testing.expectEqual(@as(usize, 0), comptime configFor(S.handler, .{}, .{ .consumes = &.{} }, "PUT /s").consumes.?.len);
+}

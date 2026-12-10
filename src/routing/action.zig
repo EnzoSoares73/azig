@@ -1,60 +1,40 @@
 const std = @import("std");
 const GenericRequest = @import("../http/request.zig").GenericRequest;
 const Response = @import("../http/response.zig").Response;
-const Middleware = @import("handler.zig").Middleware;
-const Callback = @import("handler.zig").Callback;
-const Endpoint = @import("handler.zig").Endpoint;
-const invoke = @import("handler.zig").invoke;
 const negotiation = @import("../http/negotiation.zig");
 const HttpError = @import("../http/http_error.zig").HttpError;
 const ResolvedRouteConfig = @import("router.zig").ResolvedRouteConfig;
-const libuv_io = @import("../io/libuv.zig");
 
 pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) type {
     const Request = GenericRequest(RequestContext);
-    const CallbackFn = Callback(AppContext, RequestContext);
 
     return struct {
         const Self = @This();
 
+        pub const Fn = *const fn (Self) anyerror!void;
+
         io: std.Io,
         request: *Request,
         response: *Response,
-        index: u8,
+        index: u8 = 0,
         allow: []const u8 = "",
         app_context: *AppContext,
-        middleware_list: []const Middleware(AppContext, RequestContext),
+        middleware_list: []const Fn,
         /// Runs once every middleware has called `next`.
-        endpoint: Endpoint(AppContext, RequestContext),
-        /// `consumes` and `produces` are checked after the middlewares run.
+        endpoint: Fn,
+        /// `consumes` and `produces` are checked after the router's middlewares, before the route's
+        /// parameters are validated.
         config: *const ResolvedRouteConfig = &ResolvedRouteConfig.default,
+        /// Internal: a route's extracted parameters, while its own middlewares run.
+        extracted: ?*anyopaque = null,
 
         pub fn next(self: Self) !void {
             if (self.index == self.middleware_list.len) return self.endpoint(self);
-            const middleware = self.middleware_list[self.index];
             var action = self;
             action.index += 1;
-            try invoke(AppContext, middleware, self.app_context, .{ self.io, self.request, self.response, action });
+            return self.middleware_list[self.index](action);
         }
 
-        pub fn fromCallback(comptime callback: CallbackFn) Endpoint(AppContext, RequestContext) {
-            return struct {
-                fn run(self: Self) anyerror!void {
-                    try self.checkRoute();
-                    if (self.config.offload) {
-                        try libuv_io.offload(self.io, call, .{ self, libuv_io.threadedIo(self.io) });
-                    } else {
-                        try call(self, self.io);
-                    }
-                }
-
-                fn call(self: Self, io: std.Io) anyerror!void {
-                    return invoke(AppContext, callback, self.app_context, .{ io, self.request, self.response });
-                }
-            }.run;
-        }
-
-        /// The route's `consumes` and `produces` checks, run right before its handler.
         pub fn checkRoute(self: Self) !void {
             if (self.config.consumes.len > 0) try self.checkContentType();
             if (self.config.produces.len > 0) try self.negotiate();
@@ -87,206 +67,55 @@ pub fn GenericAction(comptime AppContext: type, comptime RequestContext: type) t
 }
 
 const testing = std.testing;
-const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
+const TestAction = GenericAction(void, void);
 
-test "GenericAction with void AppContext calls callback when no middlewares" {
-    const TestRequestContext = void;
-    const AppContext = void;
+const Trace = struct {
+    var log: [8]u8 = undefined;
+    var len: usize = 0;
 
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
+    fn add(c: u8) void {
+        log[len] = c;
+        len += 1;
+    }
 
-    var response = Response.init(allocator);
+    fn first(action: TestAction) anyerror!void {
+        add('1');
+        try action.next();
+        add('3');
+    }
 
-    const Request = GenericRequest(TestRequestContext);
-    var request = Request.init(allocator);
+    fn stop(_: TestAction) anyerror!void {
+        add('s');
+    }
 
-    const request_raw: []const u8 =
-        "GET /index.html HTTP/1.1\r\n" ++
-        "host: example.com\r\n" ++
-        "User-Agent: test-agent\r\n" ++
-        "\r\n";
+    fn endpoint(_: TestAction) anyerror!void {
+        add('e');
+    }
 
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    fn failing(_: TestAction) anyerror!void {
+        return HttpError.Forbidden;
+    }
 
-    const CallbackFn = Callback(AppContext, TestRequestContext);
-    const callback: CallbackFn = struct {
-        fn cb(_: std.Io, inner_request: *Request, _: *Response) !void {
-            inner_request.version = "HTTP/1.2";
-        }
-    }.cb;
+    fn run(middlewares: []const TestAction.Fn, endpoint_fn: TestAction.Fn) ![]const u8 {
+        len = 0;
+        var request: GenericRequest(void) = undefined;
+        var response: Response = undefined;
+        const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .app_context = undefined, .middleware_list = middlewares, .endpoint = endpoint_fn };
+        try action.next();
+        return log[0..len];
+    }
+};
 
-    var action = GenericAction(AppContext, TestRequestContext){
-        .io = testing.io,
-        .request = &request,
-        .response = &response,
-        .index = 0,
-        .app_context = undefined,
-        .middleware_list = &.{},
-        .endpoint = GenericAction(AppContext, TestRequestContext).fromCallback(callback),
-    };
-
-    try action.next();
-
-    try testing.expectEqualStrings("HTTP/1.2", request.version);
+test "next runs the middlewares in order, then the endpoint" {
+    try testing.expectEqualStrings("e", try Trace.run(&.{}, Trace.endpoint));
+    try testing.expectEqualStrings("11e33", try Trace.run(&.{ Trace.first, Trace.first }, Trace.endpoint));
 }
 
-test "should return early if middleware does not call next()" {
-    const TestRequestContext = struct { counter: u8 };
-    const AppContext = void;
-    const Action = GenericAction(AppContext, TestRequestContext);
-
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var response = Response.init(allocator);
-
-    const Request = GenericRequest(TestRequestContext);
-    var request = Request.init(allocator);
-    request.context.counter = 0;
-
-    const request_raw: []const u8 =
-        "GET /index.html HTTP/1.1\r\n" ++
-        "host: example.com\r\n" ++
-        "User-Agent: test-agent\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
-
-    const CallbackFn = Callback(AppContext, TestRequestContext);
-    const callback: CallbackFn = struct {
-        fn cb(_: std.Io, inner_request: *Request, _: *Response) !void {
-            inner_request.context.counter = 2;
-        }
-    }.cb;
-
-    const middleware1 = struct {
-        fn mw(_: std.Io, inner_request: *Request, _: *Response, _: Action) !void {
-            try testing.expectEqual(inner_request.context.counter, 0);
-            inner_request.context.counter = 1;
-        }
-    }.mw;
-
-    const middlewares = [_]Middleware(AppContext, TestRequestContext){middleware1};
-
-    var action = Action{
-        .io = testing.io,
-        .request = &request,
-        .response = &response,
-        .index = 0,
-        .app_context = undefined,
-        .middleware_list = &middlewares,
-        .endpoint = Action.fromCallback(callback),
-    };
-
-    try action.next();
-    try testing.expectEqual(request.context.counter, 1);
+test "a middleware that does not call next ends the chain" {
+    try testing.expectEqualStrings("1s3", try Trace.run(&.{ Trace.first, Trace.stop }, Trace.endpoint));
 }
 
-test "should call middlewares in order" {
-    const TestRequestContext = struct { counter: u8 };
-    const AppContext = void;
-    const Action = GenericAction(AppContext, TestRequestContext);
-
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var response = Response.init(allocator);
-
-    const Request = GenericRequest(TestRequestContext);
-    var request = Request.init(allocator);
-    request.context.counter = 0;
-
-    const request_raw: []const u8 =
-        "GET /index.html HTTP/1.1\r\n" ++
-        "host: example.com\r\n" ++
-        "User-Agent: test-agent\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
-
-    const CallbackFn = Callback(AppContext, TestRequestContext);
-    const callback: CallbackFn = struct {
-        fn cb(_: std.Io, inner_request: *Request, _: *Response) !void {
-            try testing.expectEqual(inner_request.context.counter, 2);
-            inner_request.context.counter = 3;
-        }
-    }.cb;
-
-    const middleware1 = struct {
-        fn mw(_: std.Io, inner_request: *Request, _: *Response, action: Action) !void {
-            try testing.expectEqual(inner_request.context.counter, 0);
-            inner_request.context.counter = 1;
-            try action.next();
-            try testing.expectEqual(inner_request.context.counter, 4);
-            inner_request.context.counter = 5;
-        }
-    }.mw;
-
-    const middleware2 = struct {
-        fn mw(_: std.Io, inner_request: *Request, _: *Response, action: Action) !void {
-            try testing.expectEqual(inner_request.context.counter, 1);
-            inner_request.context.counter = 2;
-            try action.next();
-            try testing.expectEqual(inner_request.context.counter, 3);
-            inner_request.context.counter = 4;
-        }
-    }.mw;
-
-    const middlewares = [_]Middleware(AppContext, TestRequestContext){ middleware1, middleware2 };
-
-    var action = Action{
-        .io = testing.io,
-        .request = &request,
-        .response = &response,
-        .index = 0,
-        .app_context = undefined,
-        .middleware_list = &middlewares,
-        .endpoint = Action.fromCallback(callback),
-    };
-
-    try action.next();
-    try testing.expectEqual(request.context.counter, 5);
-}
-
-test "error raised by callback is captured" {
-    const TestRequestContext = void;
-    const AppContext = void;
-
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var response = Response.init(allocator);
-
-    const Request = GenericRequest(TestRequestContext);
-    var request = Request.init(allocator);
-
-    const CallbackFn = Callback(AppContext, TestRequestContext);
-    const callback: CallbackFn = struct {
-        fn cb(_: std.Io, _: *Request, _: *Response) !void {
-            return error.TestError;
-        }
-    }.cb;
-
-    var action = GenericAction(AppContext, TestRequestContext){
-        .io = testing.io,
-        .request = &request,
-        .response = &response,
-        .index = 0,
-        .app_context = undefined,
-        .middleware_list = &.{},
-        .endpoint = GenericAction(AppContext, TestRequestContext).fromCallback(callback),
-    };
-
-    try testing.expectError(error.TestError, action.next());
+test "errors from the endpoint reach the caller through the middlewares" {
+    try testing.expectError(HttpError.Forbidden, Trace.run(&.{Trace.first}, Trace.failing));
+    try testing.expectEqualStrings("1", Trace.log[0..Trace.len]);
 }

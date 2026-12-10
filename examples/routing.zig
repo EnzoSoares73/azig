@@ -5,19 +5,23 @@
 
 const std = @import("std");
 const azig = @import("azig").Azig(void, void);
+const sv = @import("azig").schema_validator;
+
+const UserId = sv.Schema(.{ .id = sv.Number(u32, .{}) }, .{});
+const PostId = sv.Schema(.{ .id = sv.Number(u32, .{}), .post = sv.Number(u32, .{}) }, .{});
 
 const router: azig.Router = .{
-    .middlewares = &.{logRequest},
+    .middlewares = .of(.{logRequest}),
     .handlers = &.{.get("/", home)},
     .routes = &.{.{
         .path = "/api/v1",
-        .middlewares = &.{authenticate},
+        .middlewares = .of(.{authenticate}),
         .handlers = &.{
             .get("/users", listUsers),
-            .{ .path = "/users", .method = .POST, .callback = createUser, .middlewares = &.{requireAdmin}, .config = .{ .status = .created } },
+            .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .config = .{ .status = .created } }),
             .get("/users/:id", getUser),
             .get("/users/:id/posts/:post", getPost),
-            .{ .path = "/report", .method = .GET, .callback = report, .config = .{ .produces = &.{ "application/json", "text/csv" } } },
+            .on(.GET, "/report", report, .{ .config = .{ .produces = &.{ "application/json", "text/csv" } } }),
         },
     }},
 };
@@ -33,45 +37,44 @@ pub fn main() !void {
 }
 
 /// Runs for every request, including the ones that match no route.
-fn logRequest(_: std.Io, request: *azig.Request, _: *azig.Response, action: azig.Action) !void {
+fn logRequest(request: *azig.Request, action: azig.Action) !void {
     std.log.info("{s} {s}", .{ request.method, request.path });
     try action.next();
 }
 
 /// Runs for every path under /api/v1, so unknown ones get a 401 rather than a 404.
-fn authenticate(_: std.Io, request: *azig.Request, _: *azig.Response, action: azig.Action) !void {
+fn authenticate(request: *azig.Request, action: azig.Action) !void {
     if (request.getHeader("X-User") == null) return error.Unauthorized;
     try action.next();
 }
 
-fn requireAdmin(_: std.Io, request: *azig.Request, _: *azig.Response, action: azig.Action) !void {
-    if (!std.mem.eql(u8, request.getHeader("X-User").?, "admin")) return error.Forbidden;
+/// Runs after the route's parameters are validated, for this route only.
+fn requireAdmin(user: azig.Header("X-User"), action: azig.Action) !void {
+    if (!std.mem.eql(u8, user.value, "admin")) return error.Forbidden;
     try action.next();
 }
 
-fn home(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
+fn home(response: *azig.Response) void {
     response.body = "home";
 }
 
-fn listUsers(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
+fn listUsers(response: *azig.Response) void {
     response.body = "[\"ana\",\"bo\"]";
 }
 
-fn createUser(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
+fn createUser(response: *azig.Response) void {
     response.body = "created"; // 201, from the route config
 }
 
-fn getUser(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {s}", .{request.path_params.get("id").?});
+fn getUser(path: azig.Path(UserId), response: *azig.Response) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {d}", .{path.id});
 }
 
-fn getPost(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const user_id = request.path_params.get("id").?;
-    const post_id = request.path_params.get("post").?;
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "post {s} of user {s}", .{ post_id, user_id });
+fn getPost(path: azig.Path(PostId), response: *azig.Response) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "post {d} of user {d}", .{ path.post, path.id });
 }
 
 /// `response.content_type` holds the type the client's Accept header picked.
-fn report(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
+fn report(response: *azig.Response) void {
     response.body = if (std.mem.eql(u8, response.content_type.?, "text/csv")) "month,total\njan,3\n" else "[{\"month\":\"jan\",\"total\":3}]";
 }

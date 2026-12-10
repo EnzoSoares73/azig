@@ -8,19 +8,17 @@ const std = @import("std");
 const azig = @import("azig").Azig(void, void);
 const sv = @import("azig").schema_validator;
 
-const AddPhoto = azig.Route(.{
-    .body = azig.Form(.{
-        .title = sv.String(.{ .min = 1, .max = 100 }),
-        .tags = sv.Array(sv.String(.{}), .{ .required = false }),
-        .photo = azig.FormFile(.{ .max_size = 5 << 20, .types = &.{ "image/png", "image/jpeg" } }),
-        .extras = azig.FormFiles(.{ .required = false, .max_count = 5 }),
-    }, .{}),
-});
+const Photo = azig.Form(.{
+    .title = sv.String(.{ .min = 1, .max = 100 }),
+    .tags = sv.Array(sv.String(.{}), .{ .required = false }),
+    .photo = azig.FormFile(.{ .max_size = 5 << 20, .types = &.{ "image/png", "image/jpeg" } }),
+    .extras = azig.FormFiles(.{ .required = false, .max_count = 5 }),
+}, .{});
 
 const router: azig.Router = .{
     .handlers = &.{
-        AddPhoto.handler(.{ .path = "/photos", .method = .POST, .callback = addPhoto, .config = .{ .max_payload_size = 32 << 20 } }),
-        .{ .path = "/search", .method = .POST, .callback = search },
+        .on(.POST, "/photos", addPhoto, .{ .config = .{ .max_payload_size = 32 << 20 } }),
+        .post("/search", search),
     },
 };
 
@@ -34,12 +32,12 @@ pub fn main() !void {
     try server.start();
 }
 
-fn addPhoto(_: std.Io, request: *AddPhoto.Request, response: *AddPhoto.Response) !void {
-    const photo: azig.File = request.body.photo;
-    const tags = request.body.tags orelse &.{};
-    const extras = request.body.extras orelse &.{};
+fn addPhoto(form: azig.Body(Photo), response: *azig.Response) !void {
+    const photo: azig.File = form.photo;
+    const tags = form.tags orelse &.{};
+    const extras = form.extras orelse &.{};
     response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}: {d} bytes of {s}, {d} tags, {d} extra files\n", .{
-        request.body.title, photo.data.len, photo.content_type, tags.len, extras.len,
+        form.title, photo.data.len, photo.content_type, tags.len, extras.len,
     });
 }
 

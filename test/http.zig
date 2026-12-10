@@ -630,7 +630,7 @@ const limited_router: Router = .{
         .config = .{ .max_payload_size = 64 },
         .handlers = &.{
             .any("/big", echoPathAndBody),
-            .{ .path = "/tiny", .method = null, .callback = echoPathAndBody, .config = .{ .max_payload_size = 4 } },
+            .on(null, "/tiny", echoPathAndBody, .{ .config = .{ .max_payload_size = 4 } }),
         },
     }},
 };

@@ -1,4 +1,5 @@
 //! An app context shared by every request, and a request context a middleware fills in.
+//! Handlers take them as `*AppContext` and `*RequestContext`.
 //! Run it with `zig build run-contexts`, then: curl localhost:2500/ -H "X-User: ana"
 
 const std = @import("std");
@@ -20,18 +21,19 @@ pub fn main() !void {
     var app_context: AppContext = .{ .greeting = "Hello" };
 
     var server = try azig.Server.init(allocator, .{}, .{
-        .middlewares = &.{authenticate},
+        .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
     }, &app_context);
     defer server.deinit();
     try server.start();
 }
 
-fn authenticate(_: *AppContext, _: std.Io, request: *azig.Request, _: *azig.Response, action: azig.Action) !void {
-    request.context = .{ .user = request.getHeader("X-User") orelse return error.Unauthorized };
+/// Without the header, `Header` answers 400 before this runs.
+fn authenticate(user: azig.Header("X-User"), context: *RequestContext, action: azig.Action) !void {
+    context.* = .{ .user = user.value };
     try action.next();
 }
 
-fn greet(app: *AppContext, _: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}, {s}!", .{ app.greeting, request.context.user });
+fn greet(app: *AppContext, context: *RequestContext, response: *azig.Response) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}, {s}!", .{ app.greeting, context.user });
 }

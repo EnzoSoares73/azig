@@ -32,8 +32,7 @@ test {
 
     _ = @import("routing/action.zig");
     _ = @import("routing/form_schema.zig");
-    _ = @import("routing/handler.zig");
-    _ = @import("routing/route.zig");
+    _ = @import("routing/inject.zig");
     _ = @import("routing/router.zig");
 
     _ = @import("server/server.zig");

@@ -92,9 +92,9 @@ test "offloaded handlers block a pool thread, not the event loop" {
     };
 
     var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{
-        .middlewares = &.{handlers.middleware},
+        .middlewares = .of(.{handlers.middleware}),
         .handlers = &.{
-            .{ .path = "/busy", .method = .GET, .callback = handlers.busy, .config = .{ .offload = true } },
+            .on(.GET, "/busy", handlers.busy, .{ .config = .{ .offload = true } }),
             .get("/fast", handlers.fast),
         },
     }, {});

@@ -1,4 +1,4 @@
-//! End-to-end tests of routing: routers, middlewares, typed routes, and content negotiation.
+//! End-to-end tests of routing: routers, middlewares, injected parameters, and content negotiation.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -68,7 +68,7 @@ test "should call middlewares in order" {
     }.mid;
 
     var server = try TestServer.init(allocator, Config{ .num_workers = 0, .port = 0 }, .{
-        .middlewares = &.{ mid1, mid2, mid3 },
+        .middlewares = .of(.{mid1, mid2, mid3}),
         .handlers = &.{.any("", onResponse)},
     }, {});
     defer server.deinit();
@@ -208,10 +208,10 @@ fn requireUser(_: std.Io, request: *Request, _: *Response, action: Action) !void
 }
 
 const guarded_router: Router = .{
-    .middlewares = &.{countRequests},
+    .middlewares = .of(.{countRequests}),
     .routes = &.{.{
         .path = "/api",
-        .middlewares = &.{requireUser},
+        .middlewares = .of(.{requireUser}),
         .handlers = &.{.get("/users", routedUsers)},
     }},
 };
@@ -257,56 +257,88 @@ test "404 and 405 run the middlewares of the routers the path is under" {
 }
 
 const sv = azig_lib.schema_validator;
-const Rename = azig.Route(.{
-    .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
-    .body = sv.Schema(.{ .name = sv.String(.{ .min = 1 }) }, .{}),
-});
+const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
+const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1 }) }, .{});
+const UserOut = sv.Schema(.{ .id = sv.Number(u32, .{}), .name = sv.String(.{}) }, .{});
 
-fn notThirteen(_: std.Io, request: *Rename.Request, response: *Response, action: Rename.Action) !void {
-    if (request.path_params.id == 13) {
+var not_thirteen_runs = std.atomic.Value(u32).init(0);
+
+fn injectedNotThirteen(path: azig.Path(UserId), response: *Response, action: Action) !void {
+    _ = not_thirteen_runs.fetchAdd(1, .monotonic);
+    if (path.id == 13) {
         response.status_code = 403;
         return;
     }
     try action.next();
 }
 
-fn renameUser(_: std.Io, request: *Rename.Request, response: *Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}:{s}", .{ request.path_params.id, request.body.name });
+fn injectedRename(body: azig.Body(NewName), response: *Response, path: azig.Path(UserId)) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}:{s}", .{ path.id, body.name });
 }
 
-const validated_router: Router = .{
-    .handlers = &.{Rename.handler(.{
-        .path = "/users/:id",
-        .method = .PUT,
-        .callback = renameUser,
-        .middlewares = &.{notThirteen},
-    })},
+fn injectedGetUser(path: azig.Path(UserId)) azig.Json(UserOut) {
+    return .from(.{ .id = path.id, .name = "Ana" });
+}
+
+fn injectedWhoAmI(user: azig.Header("X-User"), nick: ?azig.Header("X-Nick"), response: *Response) !void {
+    response.body = if (nick) |n| try std.fmt.allocPrint(response.arena.allocator(), "{s} ({s})", .{ user.value, n.value }) else user.value;
+}
+
+fn injectedNote(body: ?azig.Body(NewName), response: *Response) void {
+    response.body = if (body) |b| b.name else "none";
+}
+
+fn injectedOffloaded(io: std.Io) ![]const u8 {
+    try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(1) }, io);
+    return "offloaded";
+}
+
+const injected_router: Router = .{
+    .handlers = &.{
+        .on(.PUT, "/users/:id", injectedRename, .{ .middlewares = .of(.{injectedNotThirteen}) }),
+        .get("/users/:id", injectedGetUser),
+        .get("/me", injectedWhoAmI),
+        .post("/notes", injectedNote),
+        .on(.GET, "/slow", injectedOffloaded, .{ .config = .{ .offload = true } }),
+    },
 };
 
-test "typed routes answer 400 with the issues, or pass the input to their middlewares and handler" {
+test "injected handlers get the parameters they declare, validated" {
     const allocator = testing.allocator;
-    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, validated_router, {});
+    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, injected_router, {});
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
 
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
-        .{ "/users/7", "{\"name\":\"Ana\"}", "HTTP/1.1 200 OK\r\n" },
-        .{ "/users/0", "{\"name\":\"\"}", "HTTP/1.1 400 Bad Request\r\n" },
-        .{ "/users/13", "{\"name\":\"Ana\"}", "HTTP/1.1 403 Forbidden\r\n" },
+        .{ "PUT /users/7 HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 14\r\n", "{\"name\":\"Ana\"}", "HTTP/1.1 200 OK\r\n" },
+        .{ "PUT /users/0 HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 11\r\n", "{\"name\":\"\"}", "HTTP/1.1 400 Bad Request\r\n" },
+        .{ "PUT /users/13 HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 14\r\n", "{\"name\":\"Ana\"}", "HTTP/1.1 403 Forbidden\r\n" },
+        .{ "GET /users/7 HTTP/1.1\r\n", "", "HTTP/1.1 200 OK\r\n" },
+        .{ "GET /me HTTP/1.1\r\nX-User: bo\r\n", "", "HTTP/1.1 200 OK\r\n" },
+        .{ "GET /me HTTP/1.1\r\n", "", "HTTP/1.1 400 Bad Request\r\n" },
+        .{ "GET /me HTTP/1.1\r\nX-User: bo\r\nX-Nick: b\r\n", "", "HTTP/1.1 200 OK\r\n" },
+        .{ "POST /notes HTTP/1.1\r\nContent-Length: 0\r\n", "", "HTTP/1.1 200 OK\r\n" },
+        .{ "POST /notes HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 13\r\n", "{\"name\":\"hi\"}", "HTTP/1.1 200 OK\r\n" },
+        .{ "GET /slow HTTP/1.1\r\n", "", "HTTP/1.1 200 OK\r\n" },
     };
     const bodies = [_][]const u8{
         "\r\n\r\n7:Ana",
+        // Validated together, before the route's middleware runs.
         "\r\n\r\n{\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"},{\"location\":\"body\",\"path\":\"name\",\"message\":\"must be at least 1 character\"}]}",
         "\r\n\r\n",
+        "\r\n\r\n{\"id\":7,\"name\":\"Ana\"}",
+        "\r\n\r\nbo",
+        "\r\n\r\n{\"errors\":[{\"location\":\"headers\",\"path\":\"X-User\",\"message\":\"is required\"}]}",
+        "\r\n\r\nbo (b)",
+        "\r\n\r\nnone",
+        "\r\n\r\nhi",
+        "\r\n\r\noffloaded",
     };
     inline for (cases, bodies) |case, body| {
         const stream = try raw_client.connect(running.port);
         defer stream.close(raw_client.io);
-        try raw_client.send(stream, std.fmt.comptimePrint(
-            "PUT {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
-            .{ case[0], case[1].len, case[1] },
-        ));
+        try raw_client.send(stream, case[0] ++ "Host: localhost\r\nConnection: close\r\n\r\n" ++ case[1]);
         const received = try raw_client.receiveAll(stream, allocator);
         defer allocator.free(received);
         testing.expect(mem.startsWith(u8, received, case[2]) and mem.endsWith(u8, received, body)) catch |err| {
@@ -314,6 +346,41 @@ test "typed routes answer 400 with the issues, or pass the input to their middle
             return err;
         };
     }
+    // Not for /users/0, rejected before it.
+    try testing.expectEqual(@as(u32, 2), not_thirteen_runs.load(.monotonic));
+}
+
+const InjApp = struct { greeting: []const u8 };
+const InjState = struct { user: []const u8 = "" };
+const InjAzig = azig_lib.Azig(InjApp, InjState);
+
+fn injectedSetUser(state: *InjState, user: azig.Header("X-User"), action: InjAzig.Action) !void {
+    state.user = user.value;
+    try action.next();
+}
+
+fn injectedGreet(response: *Response, state: *InjState, app: *InjApp) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}, {s}", .{ app.greeting, state.user });
+}
+
+test "injected handlers take the app and request contexts in any order" {
+    const allocator = testing.allocator;
+    var app: InjApp = .{ .greeting = "hi" };
+    var server = try InjAzig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{
+        .middlewares = .of(.{injectedSetUser}),
+        .handlers = &.{.get("/", injectedGreet)},
+    }, &app);
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-User: ana\r\n\r\n");
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(mem.endsWith(u8, received, "\r\n\r\nhi, ana"));
 }
 
 fn negotiatedDoc(_: std.Io, _: *Request, response: *Response) !void {
@@ -329,11 +396,11 @@ const negotiated_router: Router = .{
     .config = .{ .produces = &.{ "application/json", "text/html" } },
     .handlers = &.{
         .get("/doc", negotiatedDoc),
-        .{ .path = "/own", .callback = negotiatedOwnHeader, .config = .{ .produces = &.{"application/json"} } },
+        .on(.GET, "/own", negotiatedOwnHeader, .{ .config = .{ .produces = &.{"application/json"} } }),
     },
     .routes = &.{.{
         .path = "/api",
-        .middlewares = &.{requireUser},
+        .middlewares = .of(.{requireUser}),
         .handlers = &.{.get("/doc", negotiatedDoc)},
     }},
 };
@@ -411,7 +478,7 @@ const consumes_router: Router = .{
         .patch("/items", consumedEcho),
     },
     .routes = &.{
-        .{ .path = "/api", .middlewares = &.{requireUser}, .handlers = &.{.post("/items", consumedEcho)} },
+        .{ .path = "/api", .middlewares = .of(.{requireUser}), .handlers = &.{.post("/items", consumedEcho)} },
         .{ .path = "/raw", .config = .{ .consumes = &.{} }, .handlers = &.{.post("", consumedEcho)} },
     },
 };

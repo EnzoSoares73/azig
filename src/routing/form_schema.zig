@@ -83,7 +83,7 @@ fn nullDefault(comptime T: type) *const anyopaque {
     }.value;
 }
 
-/// A form body for a typed route: schema-validator validators for text fields, `FormFile` and
+/// A form body schema for `Body`: schema-validator validators for text fields, `FormFile` and
 /// `FormFiles` for files.
 pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
     const names = @typeInfo(@TypeOf(definition)).@"struct".field_names;

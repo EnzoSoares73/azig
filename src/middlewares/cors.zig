@@ -1,6 +1,4 @@
 const std = @import("std");
-const Middleware = @import("../routing/handler.zig").Middleware;
-const wrapMiddleware = @import("../routing/handler.zig").wrapMiddleware;
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const Response = @import("../http/response.zig").Response;
 const GenericRequest = @import("../http/request.zig").GenericRequest;
@@ -20,8 +18,7 @@ pub fn CorsMiddleware(
     comptime AppContext: type,
     comptime RequestContext: type,
     comptime opts: CorsOptions,
-) Middleware(AppContext, RequestContext) {
-    const Request = GenericRequest(RequestContext);
+) GenericAction(AppContext, RequestContext).Fn {
     const Action = GenericAction(AppContext, RequestContext);
 
     const Cors = struct {
@@ -55,7 +52,9 @@ pub fn CorsMiddleware(
             return null;
         }
 
-        fn handle(_: std.Io, request: *Request, response: *Response, action: Action) anyerror!void {
+        fn handle(action: Action) anyerror!void {
+            const request = action.request;
+            const response = action.response;
             if (!wildcard) try response.addHeader("Vary", "Origin");
 
             const origin = request.getHeader("Origin") orelse return action.next();
@@ -87,7 +86,7 @@ pub fn CorsMiddleware(
         }
     };
 
-    return wrapMiddleware(AppContext, RequestContext, Cors.handle);
+    return Cors.handle;
 }
 
 const testing = std.testing;
@@ -104,11 +103,11 @@ const Harness = struct {
 
     var handler_called = false;
 
-    fn callback(_: std.Io, _: *TestRequest, _: *Response) anyerror!void {
+    fn endpoint(_: TestAction) anyerror!void {
         handler_called = true;
     }
 
-    fn run(self: *Harness, middleware: Middleware(void, void), raw: []const u8, allow: []const u8) !void {
+    fn run(self: *Harness, middleware: TestAction.Fn, raw: []const u8, allow: []const u8) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
         self.response = Response.init(allocator);
@@ -123,7 +122,7 @@ const Harness = struct {
             .index = 0,
             .app_context = undefined,
             .middleware_list = &.{middleware},
-            .endpoint = TestAction.fromCallback(callback),
+            .endpoint = endpoint,
             .allow = allow,
         };
         try action.next();

@@ -13,7 +13,7 @@ pub fn main() !void {
     try server.start();
 }
 
-fn onResponse(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
+fn onResponse(response: *azig.Response) !void {
     try response.addHeader("Content-Type", "text/plain");
     response.body = "Hello, World!";
 }

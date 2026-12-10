@@ -8,15 +8,15 @@ It requires Zig 0.17.1
 
 * [Installation](#installation)
 * [Basic use](#basic-use)
-* [Global Context](#global-context)
-* [Request Context](#request-context)
+* [Handlers](#handlers)
+* [Contexts](#contexts)
 * [Responses and errors](#responses-and-errors)
 * [Routing](#routing)
+* [Middlewares](#middlewares)
+* [Validation](#validation)
 * [Handlers and std.Io](#handlers-and-stdio)
 * [Configuration](#configuration)
 * [Stopping the server](#stopping-the-server)
-* [Middlewares](#middlewares)
-* [Validation](#validation)
 * [Examples](#examples)
 
 ## Installation
@@ -48,13 +48,13 @@ pub fn main() !void {
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
-    var server = try azig.Server.init(allocator, .{}, .{ .handlers = &.{.get("/", onResponse)} }, {});
+    var server = try azig.Server.init(allocator, .{}, .{ .handlers = &.{.get("/", hello)} }, {});
     defer server.deinit();
-    
+
     try server.start();
 }
 
-fn onResponse(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
+fn hello(response: *azig.Response) !void {
     try response.addHeader("Content-Type", "text/plain");
     response.body = "Hello, World!";
 }
@@ -62,86 +62,85 @@ fn onResponse(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
 
 `start()` blocks until the server is stopped. The allocator passed to `init` must be thread-safe.
 
-## Global Context
+## Handlers
 
-In case you want to pass data to all the requests, you can use the global AppContext.
-Handlers then receive it as their first argument. This can be useful for sharing database connections or other shared resources.
+A handler declares the parameters it needs, in any order, and gets them filled for each request:
+
+| Parameter                                  | What it gets                                                                  |
+|--------------------------------------------|-------------------------------------------------------------------------------|
+| `*azig.Response`                           | The response to fill in.                                                      |
+| `*azig.Request`                            | The raw request: method, path, headers, query and path params, body.          |
+| `std.Io`                                   | The `Io` to wait through (see [Handlers and std.Io](#handlers-and-stdio)).   |
+| `*AppContext`, `*RequestContext`           | The [contexts](#contexts).                                                    |
+| `azig.Path(S)`, `azig.Query(S)`, `azig.Body(S)`, `azig.Header(name)` | Parts of the request, [validated](#validation).     |
+| `azig.Action`                              | Only in [middlewares](#middlewares): what continues the request.              |
+
+```zig
+fn getUser(path: azig.Path(UserId), response: *azig.Response) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {d}", .{path.id});
+}
+```
+
+A parameter the server cannot fill fails the build, naming the route: `GET /users/:id: can't fill parameter 0 of type u32`.
+
+## Contexts
+
+`azig.Azig(AppContext, RequestContext)` takes two context types; use `void` for the ones you don't need.
+
+The **app context** is shared by every request, for database pools or other shared resources. It is
+passed to `Server.init`, and handlers take it as `*AppContext`. It must be thread-safe when the
+server runs several threads, or [offloads](#offloading-blocking-and-cpu-heavy-work) handlers.
+
+The **request context** belongs to one request. Middlewares usually fill it in (the current user,
+a request ID, ...), and handlers take it as `*RequestContext`.
 
 ```zig
 const std = @import("std");
-const azig = @import("azig").Azig(AppContext, void);
+const azig = @import("azig").Azig(AppContext, RequestContext);
 
-const AppContext = struct {
-    db_connection: u16,
-};
+const AppContext = struct { greeting: []const u8 };
+const RequestContext = struct { user: []const u8 };
 
 pub fn main() !void {
     var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
-    var app_context = AppContext{ .db_connection = 123 };
+    var app_context: AppContext = .{ .greeting = "Hello" };
 
-    var server = try azig.Server.init(allocator, .{}, .{ .handlers = &.{.get("/", onResponse)} }, &app_context);
+    var server = try azig.Server.init(allocator, .{}, .{
+        .middlewares = .of(.{authenticate}),
+        .handlers = &.{.get("/", greet)},
+    }, &app_context);
     defer server.deinit();
     try server.start();
 }
 
-fn onResponse(_: *AppContext, _: std.Io, _: *azig.Request, _: *azig.Response) !void {}
-```
-
-## Request Context
-
-For data that is only meant to be accessed by a single request, use the RequestContext. The data
-here will be set by middleware. This can be useful for sharing data specific to a single request, such as user information or request-specific state.
-
-```zig
-const std = @import("std");
-const azig = @import("azig").Azig(AppContext, RequestContext);
-
-const AppContext = struct {
-  db_connection: u16,
-};
-
-const RequestContext = struct {
-  user: []const u8,
-};
-
-pub fn main() !void {
-  var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-  defer _ = debug_allocator.deinit();
-  const allocator = debug_allocator.allocator();
-
-  var app_context = AppContext{ .db_connection = 123 };
-
-  var server = try azig.Server.init(allocator, .{}, .{
-    .middlewares = &.{authenticate},
-    .handlers = &.{.get("/", onResponse)},
-  }, &app_context);
-  defer server.deinit();
-  try server.start();
+fn authenticate(user: azig.Header("X-User"), context: *RequestContext, action: azig.Action) !void {
+    context.* = .{ .user = user.value };
+    try action.next();
 }
 
-fn authenticate(_: *AppContext, _: std.Io, request: *azig.Request, _: *azig.Response, action: azig.Action) !void {
-  request.context = .{ .user = request.getHeader("X-User") orelse return error.Unauthorized };
-  try action.next();
-}
-
-fn onResponse(_: *AppContext, _: std.Io, request: *azig.Request, response: *azig.Response) !void {
-  response.body = request.context.user;
+fn greet(app: *AppContext, context: *RequestContext, response: *azig.Response) !void {
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}, {s}!", .{ app.greeting, context.user });
 }
 ```
 
 ## Responses and errors
 
-Memory the response needs to outlive the handler, such as a formatted body, can be allocated
-from `response.arena`, which is freed once the response has been sent:
+Set `response.body`, `response.status_code` and headers with `response.addHeader(name, value)`
+(repeated names are all sent) or `response.setHeader(name, value)` (replaces them). Memory the
+response needs to outlive the handler, such as a formatted body, can be allocated from
+`response.arena`, which is freed once the response has been sent:
 
 ```zig
-fn onResponse(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
+fn echoPath(request: *azig.Request, response: *azig.Response) !void {
     response.body = try std.fmt.allocPrint(response.arena.allocator(), "You asked for {s}", .{request.path});
 }
 ```
+
+A handler can also return its body: a `[]const u8` is sent as is, and an `azig.Json(S)` as
+[typed JSON](#typed-responses). Middlewares return `void`.
 
 Returning an error from a handler or middleware sends an error response. Errors from
 `azig.HttpError` map to their status code (`error.NotFound` becomes a `404`, and so on); any
@@ -150,36 +149,38 @@ a middleware adds before calling `action.next()` (CORS, request IDs, ...) are se
 responses too.
 
 ```zig
-fn onResponse(_: std.Io, request: *azig.Request, _: *azig.Response) !void {
+fn onlyRoot(request: *azig.Request) !void {
     if (!std.mem.eql(u8, request.path, "/")) return error.NotFound;
 }
 ```
 
 On the request side, `request.method`, `request.path`, `request.body`, `request.getHeader(name)`,
-`request.getHeaders(name)` (every value of a repeated header) and the query parameters in
-`request.query_params` are available. Header names are normalized (`content-type` becomes
-`Content-Type`), and lookups only match that canonical form: `getHeader("Content-Type")`.
-Form bodies can be read with `request.parseForm` (see [Forms](#forms)).
+`request.getHeaders(name)` (every value of a repeated header), `request.query_params` and
+`request.path_params` (both with `get(name)`) are available. Header names are normalized
+(`content-type` becomes `Content-Type`), and lookups only match that canonical form:
+`getHeader("Content-Type")`. For validated access, use [extractors](#validation) instead.
 
 ## Routing
 
-Routes are declared as a tree of comptime `azig.Router` values. A router has a `path`, `middlewares`, its
-`handlers` and nested routers in `routes`. A handler is a `path`
-(relative to its router), the `method` it answers and a `callback`.
+Routes are declared as a tree of comptime `azig.Router` values. A router has a `path`,
+`middlewares`, its `handlers` and nested routers in `routes`. Handlers are built with `.get`,
+`.post`, `.put`, `.patch`, `.delete`, `.head`, `.options` and `.any` (every method), each taking a
+path (relative to its router) and a handler function. `.on(method, path, handler, options)` also
+takes the handler's own `middlewares` and `config`:
 
 ```zig
 const std = @import("std");
 const azig = @import("azig").Azig(void, void);
 
 const router: azig.Router = .{
-    .middlewares = &.{logRequest},
+    .middlewares = .of(.{logRequest}),
     .handlers = &.{.get("/", home)},
     .routes = &.{.{
         .path = "/api/v1",
-        .middlewares = &.{authenticate},
+        .middlewares = .of(.{authenticate}),
         .handlers = &.{
             .get("/users", listUsers),
-            .{ .path = "/users", .method = .POST, .callback = createUser, .middlewares = &.{requireAdmin} },
+            .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .config = .{ .status = .created } }),
             .get("/users/me", getMe),
             .get("/users/:id", getUser),
             .get("/users/:id/posts/:post", getPost),
@@ -197,15 +198,10 @@ pub fn main() !void {
     defer server.deinit();
     try server.start();
 }
-
-fn getPost(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const user_id = request.path_params.get("id").?;
-    const post_id = request.path_params.get("post").?;
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "post {s} of user {s}", .{ post_id, user_id });
-}
 ```
 
-* A router's middlewares run for every route below it.
+* Segments starting with `:` are path params, read with [`azig.Path`](#validation) or `request.path_params.get(name)`.
+* A static segment wins over a param one: `/users/me` above never reaches `/users/:id`.
 * A root router without `routes`, whose handlers have no path (`.any("", onRequest)`), handles every path.
 * The router must be known at compile time.
 
@@ -220,32 +216,273 @@ const router: azig.Router = .{ .routes = &.{.{
     .config = .{ .status = .accepted },
     .handlers = &.{
         .post("", enqueueJob), // 202
-        .{ .path = "/:id", .method = .PUT, .callback = replaceJob, .config = .{ .status = .ok } }, // 200
+        .on(.PUT, "/:id", replaceJob, .{ .config = .{ .status = .ok } }), // 200
     },
 }} };
 ```
 
-| Field      | Default | Description                                                                                                             |
-|------------|---------|-------------------------------------------------------------------------------------------------------------------------|
-| `status`   | `200`   | Status the response starts with, before middlewares and the handler run; they may still change it. Must be 2xx or 3xx. |
-| `produces` | none    | Media types the route can send, most preferred first. See [Content negotiation](#content-negotiation).                  |
-| `consumes` | none    | Media ranges a request body may have. See [Content negotiation](#content-negotiation).                                  |
-| `offload`  | `false` | Runs the handler on the offload pool instead of the event loop. See [Offloading](#offloading-blocking-and-cpu-heavy-work). |
+| Field              | Default  | Description                                                                                                             |
+|--------------------|----------|-------------------------------------------------------------------------------------------------------------------------|
+| `status`           | `200`    | Status the response starts with, before middlewares and the handler run; they may still change it. Must be 2xx or 3xx. |
+| `produces`         | none     | Media types the route can send, most preferred first. See [Content negotiation](#content-negotiation).                  |
+| `consumes`         | none     | Media ranges a request body may have. See [Content negotiation](#content-negotiation).                                  |
+| `offload`          | `false`  | Runs the handler on the offload pool instead of the event loop. See [Offloading](#offloading-blocking-and-cpu-heavy-work). |
 | `max_payload_size` | server's | Largest accepted request body, in bytes, replacing the server's `max_payload_size` (larger or smaller). See [Body size](#body-size). |
 
+### Content negotiation
+
+Content negotiation is how a client and a route agree on the format of what they exchange. The
+client says what it sends in `Content-Type` and what it wants back in `Accept`. The route declares
+what it handles in its config:
+
+| Config     | Checks the request's | Fails with | The handler finds the result in |
+|------------|----------------------|------------|---------------------------------|
+| `consumes` | `Content-Type`       | `415`      | `request.content_type`          |
+| `produces` | `Accept`             | `406`      | `response.content_type`         |
+
+Both run once the router's middlewares have, before the route's parameters are validated,
+`consumes` first. A failed check stops the request there, so the handler only runs when both
+sides agree. Like every config field, both are inherited by the
+routes below a router, and `&.{}` turns them off for a subtree.
+
+```zig
+const router: azig.Router = .{
+    .config = .{ .produces = &.{ "application/json", "text/html" } },
+    .handlers = &.{.get("/report", report)},
+};
+
+fn report(response: *azig.Response) void {
+    response.body = if (std.mem.eql(u8, response.content_type.?, "text/html")) "<h1>Report</h1>" else "{\"report\":1}";
+}
+```
+
+With `consumes`, a request body's `Content-Type` must match one of the listed ranges
+(`"application/json"`, `"image/*"`, `"*/*"`); requests without a body pass. The handler finds the
+body's media type, without parameters, in `request.content_type`.
+
+### Body size
+
+The server's `max_payload_size` (1 MiB by default) applies to every request, unless the route
+it matches sets its own in its config. Like every config field, a router's value covers the routes
+below it:
+
+```zig
+const router: azig.Router = .{
+    .handlers = &.{.post("/comments", addComment)}, // 1 MiB
+    .routes = &.{.{
+        .path = "/uploads",
+        .config = .{ .max_payload_size = 100 << 20 }, // 100 MiB
+        .handlers = &.{ .post("/videos", addVideo), .post("/avatars", setAvatar) },
+    }},
+};
+```
+
+## Middlewares
+
+A middleware is a function that takes, besides any [handler parameter](#handlers), an
+`azig.Action`. `action.next()` runs the rest of the request: the next middleware, or the handler
+when there are none left. A middleware that does not call it ends the request there.
+
+```zig
+fn logRequest(request: *azig.Request, response: *azig.Response, action: azig.Action) !void {
+    try action.next();
+    std.log.info("{s} {s}: {d}", .{ request.method, request.path, response.status_code });
+}
+```
+
+Middlewares are listed with `.of(.{ ... })`, on a router or in a handler's `on` options:
+
+* **A router's middlewares** run for every route below it, before the route's parameters are
+  validated, and for paths that match no route (`404`, `405`) too, except those that take
+  extractors, as such paths have no parameters to extract. Middlewares of nested routers
+  come after their parents' ones.
+* **A handler's own middlewares** run once the route's parameters, theirs and the handler's,
+  have been [validated](#validation), so they never see an invalid request. Extractors they share
+  with the handler are only parsed once.
+
+```zig
+const router: azig.Router = .{
+    .middlewares = .of(.{ logRequest, authenticate }),
+    .handlers = &.{
+        .on(.PUT, "/users/:id", renameUser, .{ .middlewares = .of(.{ownAccountOnly}) }),
+    },
+};
+
+fn ownAccountOnly(path: azig.Path(UserId), context: *RequestContext, action: azig.Action) !void {
+    if (path.id != context.user_id) return error.Forbidden;
+    try action.next();
+}
+```
+
+### CORS
+
+`azig.cors(options)` is a middleware answering preflight requests and adding the CORS headers.
+Register it first on the root router:
+
+```zig
+const router: azig.Router = .{
+    .middlewares = .of(.{azig.cors(.{ .origins = &.{"https://app.example.com"}, .credentials = true })}),
+    .handlers = &.{...},
+};
+```
+
+| Option           | Default | Description                                                     |
+|------------------|---------|-----------------------------------------------------------------|
+| `origins`        | `"*"`   | Allowed origins.                                                |
+| `credentials`    | `false` | Sends `Access-Control-Allow-Credentials`. Needs listed origins. |
+| `allow_headers`  | echoed  | Request headers a preflight allows; by default, the ones asked. |
+| `expose_headers` | none    | Response headers the browser may read.                          |
+| `max_age`        | none    | Seconds a preflight may be cached.                              |
+
+## Validation
+
+Extractors take a part of the request, check it against a
+[schema-validator](https://github.com/EnzoSoares73/schema-validator) schema and hand it to the
+handler typed. azig re-exports the library, so there is nothing else to install:
+
+| Extractor           | Reads                  | Fields                                         |
+|---------------------|------------------------|------------------------------------------------|
+| `azig.Path(S)`      | Path params            | The schema's: `path.id`                        |
+| `azig.Query(S)`     | Query params           | The schema's: `query.page`                     |
+| `azig.Body(S)`      | A JSON or form body    | The schema's: `body.name` (`.value` when the schema is not an object) |
+| `azig.Header(name)` | A header               | `.value`                                       |
+
+```zig
+const std = @import("std");
+const azig = @import("azig").Azig(void, void);
+const sv = @import("azig").schema_validator;
+
+const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
+const Notify = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{});
+const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 50 }) }, .{});
+
+const router: azig.Router = .{ .handlers = &.{.put("/users/:id", renameUser)} };
+
+fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Body(NewName), response: *azig.Response) !void {
+    const notify = query.notify orelse false;
+    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {d} is now {s} (notify: {})", .{ path.id, body.name, notify });
+}
+```
+
+Every extractor of a route, its handler's and its own middlewares', is checked before those
+middlewares run. When any fails, the request gets a `400` listing every issue, and neither the
+middlewares nor the handler run:
+
+```json
+{"errors":[{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
+```
+
+* A body that is not valid JSON is a `422`, and one with another `Content-Type` a `415`: a JSON
+  `Body` sets the route's `consumes` to `application/json`.
+* A required part that is missing (no body, no header) is reported as `"is required"`. Take the
+  extractor as an optional to allow it: `?azig.Body(S)` and `?azig.Header(name)` are `null` then.
+* A [router's middlewares](#middlewares) run before validation; when they take extractors, they
+  check them themselves, and a failure answers before the route is reached.
+
+See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for every validator and its options.
+
+### Custom extractors
+
+Any type with an `extract` function can be a parameter. It returns an `azig.Extraction(T)`:
+`.{ .ok = value }`, `.missing` (a `400` with "is required", or `null` for an optional parameter),
+or `.invalid` after adding its issues:
+
+```zig
+const CurrentUser = struct {
+    pub const location = "headers";
+    pub const missing_path = "Authorization";
+
+    id: u32,
+
+    pub fn extract(action: azig.Action, issues: *azig.Issues) !azig.Extraction(CurrentUser) {
+        const token = action.request.getHeader("Authorization") orelse return .missing;
+        const id = sessions.lookup(token) orelse {
+            try issues.add(action.response.arena.allocator(), location, missing_path, "is not a valid token");
+            return .invalid;
+        };
+        return .{ .ok = .{ .id = id } };
+    }
+};
+
+fn getMe(user: CurrentUser, response: *azig.Response) !void { ... }
+```
+
+`location` and `missing_path` name the part in the "is required" issue.
+
+### Typed responses
+
+A handler that returns an `azig.Json(S)` has the value sent as JSON. Build it with `.from`, from
+a literal or a value of the schema's type; status and headers are still set on the response:
+
+```zig
+const User = sv.Schema(.{
+    .id = sv.Number(u32, .{}),
+    .name = sv.String(.{}),
+    .nickname = sv.String(.{ .required = false }),
+}, .{});
+
+fn getUser(path: azig.Path(UserId)) azig.Json(User) {
+    return .from(.{ .id = path.id, .name = "Ana" });
+}
+
+fn createUser(body: azig.Body(NewUser), response: *azig.Response) !azig.Json(User) {
+    const user: User.Type = try db.insert(body);
+    response.status_code = 201;
+    return .from(user);
+}
+```
+
+* Return `?azig.Json(S)` to be able to send no body: `null` leaves it empty (e.g. with a `204`).
+* The route's `produces` defaults to `application/json`.
+* Debug builds also check the body against the schema's constraints (`min`, `max`, `regex`, ...).
+
+### Forms
+
+`azig.Body` also takes an `azig.Form`. Text fields use schema-validator validators, and files use
+`azig.FormFile` (one file) or `azig.FormFiles` (several):
+
+```zig
+const Photo = azig.Form(.{
+    .title = sv.String(.{ .min = 1, .max = 100 }),
+    .tags = sv.Array(sv.String(.{}), .{ .required = false }),
+    .photo = azig.FormFile(.{ .max_size = 5 << 20, .types = &.{ "image/png", "image/jpeg" } }),
+    .extras = azig.FormFiles(.{ .required = false, .max_count = 5 }),
+}, .{});
+
+fn addPhoto(form: azig.Body(Photo), response: *azig.Response) !void {
+    const photo: azig.File = form.photo; // .filename, .content_type, .data
+    for (form.extras orelse &.{}) |file| { ... }
+}
+```
+
+The body can be `multipart/form-data`, or `application/x-www-form-urlencoded` when the form has no
+files. The route's `consumes` defaults to those types. The whole body is read before validation,
+so an upload route usually needs a larger [`max_payload_size`](#body-size) than the server's.
+
+Without a schema, read a form with `request.parseForm`:
+
+```zig
+fn search(request: *azig.Request, response: *azig.Response) !void {
+    const form = try request.parseForm(response.arena.allocator(), .{});
+    const q = form.fields.get("q") orelse return error.BadRequest;
+    const attachment: ?azig.File = form.file("attachment");
+    ...
+}
+```
+
+It returns an `azig.FormData`, with the text fields in `fields` (like `query_params`) and the files
+in `file(name)`, `files(name)` and `file_list`.
 
 ## Handlers and std.Io
 
-Every handler (and middleware) receives a `std.Io`. Use it as you would any other `Io`, for
-I/O, sleeping, synchronization and concurrency, with the usual `io.async` / `await`:
+Handlers and middlewares that take a `std.Io` use it as they would any other `Io`, for I/O,
+sleeping, synchronization and concurrency, with the usual `io.async` / `await`:
 
 ```zig
-fn getUser(io: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const id = request.query_params.get("id") orelse return error.BadRequest;
-
-    var user = io.async(db.fetchUser, .{ io, id });
+fn getUser(io: std.Io, path: azig.Path(UserId), response: *azig.Response) !void {
+    var user = io.async(db.fetchUser, .{ io, path.id });
     defer _ = user.cancel(io) catch {};
-    var orders = io.async(db.fetchOrders, .{ io, id });
+    var orders = io.async(db.fetchOrders, .{ io, path.id });
     defer _ = orders.cancel(io) catch {};
 
     response.body = try render(response.arena.allocator(), try user.await(io), try orders.await(io));
@@ -270,7 +507,7 @@ notices. Calling it every few milliseconds of work is enough:
 ```zig
 fn checksum(io: std.Io, request: *azig.Request, response: *azig.Response) !void {
     var sum: u64 = 0;
-    for (request.body.?, 0..) |byte, i| {
+    for (request.body orelse "", 0..) |byte, i| {
         sum +%= byte;
         if (i % 65536 == 0) try azig.yield(io);
     }
@@ -291,99 +528,24 @@ meanwhile. There are two ways to use it.
 returns its result once it is done:
 
 ```zig
-fn report(io: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const rows = try db.fetchRows(io, request.query_params.get("month")); // waits through io
-    const summary = try azig.offload(io, summarize, .{ response.arena.allocator(), rows }); // CPU-heavy
-    response.body = summary;
+fn report(io: std.Io, query: azig.Query(Month), response: *azig.Response) !void {
+    const rows = try db.fetchRows(io, query.month); // waits through io
+    response.body = try azig.offload(io, summarize, .{ response.arena.allocator(), rows }); // CPU-heavy
 }
 ```
 
 **A whole handler:** with `.offload = true` in its [route config](#route-config), the handler
-runs on the pool. It receives a `std.Io.Threaded` instead of the loop's `io`, so blocking calls
-are fine there. Middlewares still run on the loop first.
+runs on the pool. Its `std.Io` parameter gets a `std.Io.Threaded` instead of the loop's `io`, so
+blocking calls are fine there. Validation and middlewares still run on the loop first.
 
 ```zig
-.{ .path = "/legacy", .method = .GET, .callback = callsBlockingDriver, .config = .{ .offload = true } },
+.on(.GET, "/legacy", callsBlockingDriver, .{ .config = .{ .offload = true } }),
 ```
 
 Offloaded code runs in parallel with the loop and with other offloaded code:
 
-* **Anything it shares must be thread-safe**, like the `AppContext` (as with `threads > 1`).
+* **Anything it shares must be thread-safe**, like the app context (as with `threads > 1`).
   The request and response are its own until it returns.
-
-### Content negotiation
-
-Content negotiation is how a client and a route agree on the format of what they exchange. The
-client says what it sends in `Content-Type` and what it wants back in `Accept`. The route declares
-what it handles in its config:
-
-| Config     | Checks the request's | Fails with | The handler finds the result in |
-|------------|----------------------|------------|---------------------------------|
-| `consumes` | `Content-Type`       | `415`      | `request.content_type`          |
-| `produces` | `Accept`             | `406`      | `response.content_type`         |
-
-Both run after the middlewares and right before the handler, `consumes` first. A failed check stops
-the request there, so the handler only runs when both sides agree. Like every config field, both
-are inherited by the routes below a router, and `&.{}` turns them off for a subtree.
-
-```zig
-const router: azig.Router = .{ .routes = &.{.{
-    .path = "/api",
-    .config = .{ .consumes = &.{"application/json"}, .produces = &.{ "application/json", "text/csv" } },
-    .handlers = &.{ .get("/orders", listOrders), .post("/orders", createOrder) },
-}} };
-```
-
-#### Response types (`produces`)
-
-With `produces`, the request's `Accept` header picks one of the types after the middlewares run
-and before the handler does. The handler finds it in `response.content_type`:
-
-```zig
-const router: azig.Router = .{
-    .config = .{ .produces = &.{ "application/json", "text/html" } },
-    .handlers = &.{.get("/report", report)},
-};
-
-fn report(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
-    response.body = if (std.mem.eql(u8, response.content_type.?, "text/html")) "<h1>Report</h1>" else "{\"report\":1}";
-}
-```
-
-#### Request body types (`consumes`)
-
-With `consumes`, a request body's `Content-Type` must match one of the listed ranges before the
-handler runs. The handler finds the body's media type, without parameters, in `request.content_type`:
-
-```zig
-const router: azig.Router = .{
-    .config = .{ .consumes = &.{ "application/json", "image/*" } },
-    .handlers = &.{ .get("/files", listFiles), .post("/files", upload) },
-};
-
-fn upload(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    // "application/json" for `Content-Type: application/json; charset=utf-8`, "image/png", ...
-    const kind = request.content_type.?;
-    ...
-}
-```
-
-### Body size
-
-The server's `max_payload_size` (1 MiB by default) applies to every request, unless the route
-it matches sets its own in its config. Like every config field, a router's value covers the routes
-below it:
-
-```zig
-const router: azig.Router = .{
-    .handlers = &.{.post("/comments", addComment)}, // 1 MiB
-    .routes = &.{.{
-        .path = "/uploads",
-        .config = .{ .max_payload_size = 100 << 20 }, // 100 MiB
-        .handlers = &.{ .post("/videos", addVideo), .post("/avatars", setAvatar) },
-    }},
-};
-```
 
 ## Configuration
 
@@ -396,11 +558,15 @@ const router: azig.Router = .{
 | `backlog_size`     | `128`                                            | Maximum number of pending connections.                                                                  |
 | `pool_size`        | `1024`                                           | Number of objects (buffers, requests, responses, ...) preallocated per pool. The pools grow as needed.   |
 | `timeout`          | `15000`                                          | Milliseconds a connection may stay idle, or a handler may run, before the client gets a `408` (and the handler is canceled). |
-| `max_payload_size` | `1048576`                                        | Largest accepted request body, in bytes. Larger bodies get a `413`. Routes can override it.                                     |
+| `max_payload_size` | `1048576`                                        | Largest accepted request body, in bytes. Larger bodies get a `413`. Routes can override it.             |
 | `allowed_methods`  | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`  | Requests with any other method get a `405`.                                                             |
 | `task_stack_size`  | `4194304`                                        | Stack size of each handler task, in bytes. On Linux and macOS it is only committed as it is used.       |
 | `stall_threshold`  | `100`                                            | Milliseconds a handler may run without waiting through its `io` before a warning names its route (see [Handlers and std.Io](#handlers-and-stdio)). `null` turns it off. |
 | `offload_threads`  | CPU cores                                        | Threads per process that run [offloaded](#offloading-blocking-and-cpu-heavy-work) work. They start as work arrives. |
+| `num_workers`      | CPU cores                                        | Worker processes, restarted when they crash. `0` runs the event loops in-process (tests, debugging).    |
+| `threads`          | `1`                                              | Event loops (threads) per worker process. `null` is the number of CPU cores.                            |
+| `max_connections`  | `1024`                                           | Open connections per event loop.                                                                        |
+| `reuse_port`       | `true`                                           | Linux only: each event loop gets its own listener on the port (`SO_REUSEPORT`).                         |
 
 ```zig
 var server = try azig.Server.init(allocator, .{
@@ -424,7 +590,7 @@ pub fn main() !void {
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
-    var server = try azig.Server.init(allocator, .{}, .{ .handlers = &.{.get("/", onResponse)} }, {});
+    var server = try azig.Server.init(allocator, .{}, .{ .handlers = &.{.get("/", hello)} }, {});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, azig.Server.start, .{&server});
 
@@ -433,167 +599,10 @@ pub fn main() !void {
     thread.join();
 }
 
-fn onResponse(_: std.Io, _: *azig.Request, _: *azig.Response) !void {}
-```
-
-## Middlewares
-
-Middlewares are set on a [`Router`](#routing), and apply to every route below it:
-
-```zig
-const std = @import("std");
-const azig = @import("azig").Azig(void, void);
-
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
-    var server = try azig.Server.init(allocator, .{}, .{
-        .middlewares = &.{ middleware1, middleware2 },
-        .handlers = &.{.get("/", onResponse)},
-    }, {});
-    defer server.deinit();
-    try server.start();
-}
-
-fn onResponse(_: std.Io, request: *azig.Request, _: *azig.Response) !void {
-    request.printSelf();
-}
-
-fn middleware1(_: std.Io, _: *azig.Request, _: *azig.Response, action: azig.Action) !void {
-    std.debug.print("Mid 1 start\n", .{});
-    try action.next();
-    std.debug.print("Mid 1 end\n", .{});
-}
-
-fn middleware2(_: std.Io, _: *azig.Request, _: *azig.Response, action: azig.Action) !void {
-    std.debug.print("Mid 2 start\n", .{});
-    try action.next();
-    std.debug.print("Mid 2 end\n", .{});
+fn hello(response: *azig.Response) void {
+    response.body = "Hello";
 }
 ```
-
-The `action.next()` call runs the next middleware, or the route's handler when there are none
-left. Middlewares of nested routers come after their parents' ones.
-
-## Validation
-
-A typed route checks its path params, query params and JSON body against
-[schema-validator](https://github.com/EnzoSoares73/schema-validator) schemas, and hands its
-middlewares and handler a request whose `path_params`, `query_params` and `body` have the
-schemas' types. azig re-exports the library, so there is nothing else to install:
-
-```zig
-const std = @import("std");
-const azig = @import("azig").Azig(void, void);
-const sv = @import("azig").schema_validator;
-
-const Rename = azig.Route(.{
-    .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
-    .query_params = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{}),
-    .body = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 50 }) }, .{}),
-});
-
-const router: azig.Router = .{
-    .middlewares = &.{authenticate},
-    .handlers = &.{
-        Rename.handler(.{
-            .path = "/users/:id",
-            .method = .PUT,
-            .callback = renameUser,
-            .middlewares = &.{ownAccountOnly},
-        }),
-        // Or, without middlewares or config: Rename.put("/users/:id", renameUser)
-    },
-};
-
-fn ownAccountOnly(_: std.Io, request: *Rename.Request, _: *Rename.Response, action: Rename.Action) !void {
-    if (request.path_params.id != currentUser(request)) return error.Forbidden;
-    try action.next();
-}
-
-fn renameUser(_: std.Io, request: *Rename.Request, response: *Rename.Response) !void {
-    const id: u32 = request.path_params.id;
-    const notify: ?bool = request.query_params.notify;
-    const name: []const u8 = request.body.name;
-    ...
-}
-```
-
-Parts without a schema keep their raw types: `query_params` is then a `*const Fields` and
-  `path_params` a `*const Params` (both with `get`), `body` a `?[]const u8`.
-
-  ```json
-  {"errors":[{"location":"path_params","path":"id","message":"must be at least 1"}]}
-  ```
-
-### Typed responses
-
-A typed route's middlewares and handler always take a `*Route.Response`. Without a `response`
-schema it is `azig.Response`; with one, its `body` has the schema's type and is sent as JSON:
-
-```zig
-const GetUser = azig.Route(.{
-    .path_params = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{}),
-    .response = sv.Schema(.{
-        .id = sv.Number(u32, .{}),
-        .name = sv.String(.{}),
-        .nickname = sv.String(.{ .required = false }),
-    }, .{}),
-});
-
-fn getUser(_: std.Io, request: *GetUser.Request, response: *GetUser.Response) !void {
-    response.body = .{ .id = request.path_params.id, .name = "Ana" };
-}
-```
-
-* A body the schema requires but that is never set is a `500`, and a warning is logged. When the
-  schema is not `required`, or is `nullable`, leaving it `null` sends no body (e.g. with a `204`).
-* The route's `produces` defaults to `application/json`.
-* Debug builds also check the body against the schema's constraints (`min`, `max`, `regex`, ...).
-
-See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for every validator and its options.
-
-### Forms
-
-A typed route's `body` can be an `azig.Form` instead of a JSON schema. Text fields use
-schema-validator validators, and files use `azig.FormFile` (one file) or `azig.FormFiles` (several):
-
-```zig
-const AddPhoto = azig.Route(.{
-    .body = azig.Form(.{
-        .title = sv.String(.{ .min = 1, .max = 100 }),
-        .tags = sv.Array(sv.String(.{}), .{ .required = false }),
-        .photo = azig.FormFile(.{ .max_size = 5 << 20, .types = &.{ "image/png", "image/jpeg" } }),
-        .extras = azig.FormFiles(.{ .required = false, .max_count = 5 }),
-    }, .{}),
-});
-
-fn addPhoto(_: std.Io, request: *AddPhoto.Request, response: *AddPhoto.Response) !void {
-    const title: []const u8 = request.body.title;
-    const photo: azig.File = request.body.photo; // .filename, .content_type, .data
-    for (request.body.extras orelse &.{}) |file| { ... }
-}
-```
-
-The body can be `multipart/form-data`, or `application/x-www-form-urlencoded` when the form has no
-files. The route's `consumes` defaults to those types. The whole body is read before validation, so an upload route usually needs a larger
-[`max_payload_size`](#body-size) than the server's.
-
-Plain handlers can read a form with `request.parseForm`:
-
-```zig
-fn search(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const form = try request.parseForm(response.arena.allocator(), .{});
-    const q = form.fields.get("q") orelse return error.BadRequest;
-    const attachment: ?azig.File = form.file("attachment");
-    ...
-}
-```
-
-It returns an `azig.FormData`, with the text fields in `fields` (like `query_params`) and the files
-in `file(name)`, `files(name)` and `file_list`.
 
 ## Examples
 
@@ -603,7 +612,7 @@ in `file(name)`, `files(name)` and `file_list`.
 |----------------------------------------------|------------------------------------------------------------|
 | [`hello`](examples/hello.zig)                | The smallest server                                        |
 | [`routing`](examples/routing.zig)            | Router trees, middlewares, path params, route config, content negotiation |
-| [`contexts`](examples/contexts.zig)          | Global and request contexts                                |
-| [`validation`](examples/validation.zig)      | Typed routes validated with schemas                        |
-| [`forms`](examples/forms.zig)                | Typed form uploads and `request.parseForm`                 |
+| [`contexts`](examples/contexts.zig)          | App and request contexts                                   |
+| [`validation`](examples/validation.zig)      | Extractors, route middlewares and a typed response         |
+| [`forms`](examples/forms.zig)                | Form uploads with `Body(Form)`, and `request.parseForm`    |
 | [`offload`](examples/offload.zig)            | `yield`, `offload` and offloaded handlers                  |

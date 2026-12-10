@@ -1,7 +1,10 @@
-/// The schema-validator library used by `Route`: https://github.com/EnzoSoares73/schema-validator
+/// The schema-validator library the extractors and `Json` use: https://github.com/EnzoSoares73/schema-validator
 pub const schema_validator = @import("schema_validator");
 
 pub fn Azig(comptime AppContext: type, comptime RequestContext: type) type {
+    const inject = @import("routing/inject.zig");
+    const form_schema = @import("routing/form_schema.zig");
+
     return struct {
         pub const Server = @import("server/server.zig").Server(AppContext, RequestContext);
         pub const Request = @import("http/request.zig").GenericRequest(RequestContext);
@@ -9,7 +12,7 @@ pub fn Azig(comptime AppContext: type, comptime RequestContext: type) type {
         pub const Config = @import("config.zig").Config;
         pub const Action = @import("routing/action.zig").GenericAction(AppContext, RequestContext);
         pub const Router = @import("routing/router.zig").GenericRouter(AppContext, RequestContext);
-        /// Per-route settings for `Router` and `Router.Handler`.
+        /// Per-route settings for `Router` and its handlers.
         pub const RouteConfig = @import("routing/router.zig").RouteConfig;
         pub const FormData = @import("http/form.zig").FormData;
         pub const FormOptions = @import("http/form.zig").Options;
@@ -23,24 +26,21 @@ pub fn Azig(comptime AppContext: type, comptime RequestContext: type) type {
         pub const yield = @import("io/libuv.zig").yield;
 
         /// CORS middleware; register it first on the root router. See `CorsOptions`.
-        pub fn cors(comptime opts: CorsOptions) @import("routing/handler.zig").Middleware(AppContext, RequestContext) {
+        pub fn cors(comptime opts: CorsOptions) Action.Fn {
             return @import("middlewares/cors.zig").CorsMiddleware(AppContext, RequestContext, opts);
         }
 
-        /// A schema-validator schema for each part of a request a `Route` validates.
-        pub const Schemas = @import("routing/route.zig").Schemas;
+        pub const Path = inject.Path;
+        pub const Query = inject.Query;
+        pub const Body = inject.Body;
+        pub const Header = inject.Header;
+        pub const Json = inject.Json;
+        /// For custom extractors: `extract(action, *Issues)` returns an `Extraction(T)`.
+        pub const Issues = inject.Issues;
+        pub const Extraction = inject.Extraction;
 
-        pub const Form = @import("routing/form_schema.zig").Form;
-        pub const FormFile = @import("routing/form_schema.zig").FormFile;
-        pub const FormFiles = @import("routing/form_schema.zig").FormFiles;
-
-        pub fn Route(comptime schemas: Schemas) type {
-            return @import("routing/route.zig").Route(AppContext, RequestContext, schemas);
-        }
-
-        /// Adapts a middleware that ignores the app context, for any `AppContext`.
-        pub fn wrapMiddleware(comptime f: @import("routing/handler.zig").PlainMiddleware(AppContext, RequestContext)) @import("routing/handler.zig").Middleware(AppContext, RequestContext) {
-            return @import("routing/handler.zig").wrapMiddleware(AppContext, RequestContext, f);
-        }
+        pub const Form = form_schema.Form;
+        pub const FormFile = form_schema.FormFile;
+        pub const FormFiles = form_schema.FormFiles;
     };
 }

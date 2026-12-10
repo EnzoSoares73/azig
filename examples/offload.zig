@@ -6,12 +6,15 @@
 
 const std = @import("std");
 const azig = @import("azig").Azig(void, void);
+const sv = @import("azig").schema_validator;
+
+const Below = sv.Schema(.{ .below = sv.Number(u64, .{ .required = false, .max = 100_000_000 }) }, .{});
 
 const router: azig.Router = .{
     .handlers = &.{
         .post("/checksum", checksum),
         .get("/primes", primes),
-        .{ .path = "/blocking", .method = .GET, .callback = blocking, .config = .{ .offload = true } },
+        .on(.GET, "/blocking", blocking, .{ .config = .{ .offload = true } }),
     },
 };
 
@@ -36,9 +39,8 @@ fn checksum(io: std.Io, request: *azig.Request, response: *azig.Response) !void 
 }
 
 /// Moves only the CPU-heavy part to the offload pool.
-fn primes(io: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const below = std.fmt.parseInt(u64, request.query_params.get("below") orelse "100000", 10) catch return error.BadRequest;
-    const count = try azig.offload(io, countPrimes, .{below});
+fn primes(io: std.Io, query: azig.Query(Below), response: *azig.Response) !void {
+    const count = try azig.offload(io, countPrimes, .{query.below orelse 100_000});
     response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}", .{count});
 }
 
@@ -56,7 +58,7 @@ fn countPrimes(below: u64) u64 {
 }
 
 /// Runs on a pool thread, with a `std.Io.Threaded`: blocking here does not hold up the loop.
-fn blocking(io: std.Io, _: *azig.Request, response: *azig.Response) !void {
+fn blocking(io: std.Io, response: *azig.Response) !void {
     try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
     response.body = "done";
 }
