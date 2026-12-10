@@ -67,11 +67,11 @@ fn createUser(response: *azig.Response) void {
 }
 
 fn getUser(path: azig.Path(UserId), response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {d}", .{path.id});
+    try response.print("user {d}", .{path.id});
 }
 
 fn getPost(path: azig.Path(PostId), response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "post {d} of user {d}", .{ path.post, path.id });
+    try response.print("post {d} of user {d}", .{ path.post, path.id });
 }
 
 /// `response.content_type` holds the type the client's Accept header picked.

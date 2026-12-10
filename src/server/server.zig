@@ -5,8 +5,10 @@ const builtin = @import("builtin");
 const mem = std.mem;
 const uv = @import("uv");
 const Config = @import("../config.zig").Config;
-const Request = @import("../http/request.zig").Request;
-const Response = @import("../http/response.zig").Response;
+const http_request = @import("../http/request.zig");
+const Request = http_request.Request;
+const http_response = @import("../http/response.zig");
+const Response = http_response.Response;
 const Action = @import("../routing/action.zig").Action;
 const suggested_buffer_size = @import("../constants.zig").suggested_buffer_size;
 const read_chunk_size = @import("../constants.zig").read_chunk_size;
@@ -44,8 +46,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
     comptime checkRequestContext(RequestContext);
 
     // Requests are created and released only on the loop's own context, never by handler tasks.
-    const RequestPool = ReusePool(Request);
-    const ResponsePool = ReusePool(Response);
+    const RequestPool = ReusePool(Request, http_request);
+    const ResponsePool = ReusePool(Response, http_response);
 
     const Phase = enum {
         reading,
@@ -517,20 +519,20 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
         /// Serializes the response into the connection's write buffer and starts writing it.
         /// The response itself can be destroyed as soon as this returns.
-        fn sendResponse(state: *State, response: *Response) void {
+        fn sendResponse(state: *State, response: *Response, send_body: bool) void {
             const ctx = state.context;
             const allocator = ctx.allocator;
             const write_req_pool = ctx.write_req_allocator;
 
             std.debug.assert(!state.write_in_flight);
 
-            response.serializeInto(allocator, &state.write_buf) catch |err| {
+            http_response.serializeInto(response, allocator, &state.write_buf, send_body) catch |err| {
                 // E.g. a handler set a header containing CR/LF. Send a plain 500 instead, without
                 // the headers: the invalid one would make serialization fail again.
                 logger.warn("Failed to serialize response: {}", .{err});
                 response.headers.clear();
-                response.setResponseError(500);
-                response.serializeInto(allocator, &state.write_buf) catch {
+                http_response.setResponseError(response, 500);
+                http_response.serializeInto(response, allocator, &state.write_buf, send_body) catch {
                     closeConnection(state);
                     return;
                 };
@@ -575,10 +577,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 disarmDeadline(state);
                 if (response) |r| {
                     // HEAD: the GET response's headers (Content-Length included), no body.
-                    if (mem.eql(u8, state.request.?.method, "HEAD")) {
-                        r.send_body = false;
-                    }
-                    sendResponse(state, r);
+                    sendResponse(state, r, !mem.eql(u8, state.request.?.method, "HEAD"));
                 } else {
                     setResponseAndSend(state, 500, .close);
                 }
@@ -650,37 +649,38 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             const method = std.meta.stringToEnum(std.http.Method, request.method);
             var action: Action = .{
                 .io = ctx.lio.io(),
-                .app_context = if (AppContext == void) undefined else ctx.app_context,
-                .request_context = if (RequestContext == void) undefined else request_context,
-                .index = 0,
-                .middleware_list = undefined,
                 .request = request,
                 .response = response,
-                .endpoint = undefined,
+                .chain = .{
+                    .app_context = if (AppContext == void) undefined else ctx.app_context,
+                    .request_context = if (RequestContext == void) undefined else request_context,
+                    .middleware_list = undefined,
+                    .endpoint = undefined,
+                },
             };
             var allow: []const u8 = "";
 
             if (routes.match(method, request.path, &request.path_params)) |entry| {
-                action.middleware_list = entry.middlewares;
-                action.endpoint = entry.endpoint;
-                action.allow = entry.allow;
+                action.chain.middleware_list = entry.middlewares;
+                action.chain.endpoint = entry.endpoint;
+                action.chain.allow = entry.allow;
                 response.status_code = @backingInt(entry.config.status);
-                action.config = &entry.config;
+                action.chain.config = &entry.config;
             } else |err| {
                 // The middlewares still run.
                 const miss = routes.miss(request.path);
-                action.middleware_list = miss.middlewares;
-                action.allow = miss.allow;
-                action.endpoint = routing.failWith(err);
+                action.chain.middleware_list = miss.middlewares;
+                action.chain.allow = miss.allow;
+                action.chain.endpoint = routing.failWith(err);
                 if (err == error.MethodNotAllowed) allow = miss.allow;
             }
 
             action.next() catch |err| {
                 const http_error = toHttpError(err, HttpError.InternalServerError);
                 const code = errorToStatusCode(http_error);
-                response.setResponseError(code);
+                http_response.setResponseError(response, code);
                 if (code == 405 and allow.len > 0) {
-                    response.addHeader("Allow", allow) catch response.setResponseError(500);
+                    response.addHeader("Allow", allow) catch http_response.setResponseError(response, 500);
                 }
             };
         }
@@ -801,7 +801,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             const ctx = state.context;
             const data = state.read_buf.items;
 
-            const head_len = Request.headLength(data) orelse
+            const head_len = http_request.headLength(data) orelse
                 return if (data.len > max_head_size) HttpError.RequestHeaderFieldsTooLarge else error.NeedMore;
             if (head_len > max_head_size) return HttpError.RequestHeaderFieldsTooLarge;
 
@@ -812,11 +812,11 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             state.request = request;
             state.head_len = head_len;
 
-            request.parseRequest(data[0..head_len], ctx.allowed_methods) catch |err| {
+            http_request.parseRequest(request, data[0..head_len], ctx.allowed_methods) catch |err| {
                 logger.debug("{}", .{err});
                 return toHttpError(err, HttpError.BadRequest);
             };
-            state.after_write = if (request.isKeepAlive()) .read_next else .close;
+            state.after_write = if (http_request.isKeepAlive(request)) .read_next else .close;
 
             state.max_payload_size = payloadLimit(ctx, request);
 
@@ -881,7 +881,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             const request = state.request.?;
             const body_data = state.read_buf.items[state.head_len..];
 
-            const body_len = (request.bodyLength(body_data) catch return HttpError.BadRequest) orelse
+            const body_len = (http_request.bodyLength(request, body_data) catch return HttpError.BadRequest) orelse
                 return if (body_data.len > max_payload_size) HttpError.PayloadTooLarge else error.NeedMore;
             if (body_len > max_payload_size) return HttpError.PayloadTooLarge;
 
@@ -891,7 +891,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             if (request.getHeader("Transfer-Encoding") != null) {
                 // bodyLength only accepts chunked. Decoding happens in place, within this
                 // request's bytes, so any pipelined bytes after it are untouched.
-                request.parseChunkedBody() catch return HttpError.BadRequest;
+                http_request.parseChunkedBody(request) catch return HttpError.BadRequest;
             }
         }
 
@@ -1025,8 +1025,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             };
             defer destroyResponse(ctx, response);
 
-            response.setResponseError(code);
-            sendResponse(state, response);
+            http_response.setResponseError(response, code);
+            sendResponse(state, response, true);
         }
 
         /// Rejects the request being read. The client may still be sending it (e.g. the body

@@ -35,5 +35,5 @@ fn authenticate(user: azig.Header("X-User"), context: *RequestContext, action: a
 }
 
 fn greet(app: *AppContext, context: *RequestContext, response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}, {s}!", .{ app.greeting, context.user });
+    try response.print("{s}, {s}!", .{ app.greeting, context.user });
 }

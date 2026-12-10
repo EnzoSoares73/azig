@@ -20,5 +20,5 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn whoAmI(_: std.Io, _: *azig.Request, response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d} {s}", .{ uv.uv_os_getpid(), marker });
+    try response.print("{d} {s}", .{ uv.uv_os_getpid(), marker });
 }

@@ -1,7 +1,9 @@
 const std = @import("std");
 const comptimeJoin = @import("../util.zig").comptimeJoin;
-const Response = @import("../http/response.zig").Response;
-const Request = @import("../http/request.zig").Request;
+const http_response = @import("../http/response.zig");
+const Response = http_response.Response;
+const http_request = @import("../http/request.zig");
+const Request = http_request.Request;
 const Action = @import("../routing/action.zig").Action;
 
 pub const CorsOptions = struct {
@@ -56,7 +58,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Action.Fn {
                 request.getHeader("Access-Control-Request-Method") != null;
 
             // Unknown path: let the router answer 404.
-            if (preflight and action.allow.len == 0) return action.next();
+            if (preflight and action.chain.allow.len == 0) return action.next();
 
             const allowed = allowedOrigin(origin) orelse return action.next();
 
@@ -69,7 +71,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Action.Fn {
             }
 
             response.status_code = 204;
-            try response.addHeader("Access-Control-Allow-Methods", action.allow);
+            try response.addHeader("Access-Control-Allow-Methods", action.chain.allow);
             if (allow_headers) |h| {
                 if (h.len > 0) try response.addHeader("Access-Control-Allow-Headers", h);
             } else if (request.getHeader("Access-Control-Request-Headers")) |h| {
@@ -104,20 +106,12 @@ const Harness = struct {
     fn run(self: *Harness, middleware: TestAction.Fn, raw: []const u8, allow: []const u8) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
-        self.response = Response.init(allocator);
-        self.request = TestRequest.init(allocator);
-        try self.request.parseRequest(try allocator.dupe(u8, raw), test_allowed_methods);
+        self.response = http_response.init(allocator);
+        self.request = http_request.init(allocator);
+        try http_request.parseRequest(&self.request, try allocator.dupe(u8, raw), test_allowed_methods);
 
         handler_called = false;
-        const action: TestAction = .{
-            .io = testing.io,
-            .request = &self.request,
-            .response = &self.response,
-            .index = 0,
-            .middleware_list = &.{middleware},
-            .endpoint = endpoint,
-            .allow = allow,
-        };
+        const action: TestAction = .{ .io = testing.io, .request = &self.request, .response = &self.response, .chain = .{ .index = 0, .middleware_list = &.{middleware}, .endpoint = endpoint, .allow = allow } };
         try action.next();
         self.called = handler_called;
     }

@@ -42,7 +42,7 @@ fn notReserved(path: azig.Path(UserId), action: azig.Action) !void {
 
 fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Body(NewName), response: *azig.Response) !void {
     const notify = query.notify orelse false;
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {d} is now {s} (notify: {})", .{ path.id, body.name, notify });
+    try response.print("user {d} is now {s} (notify: {})", .{ path.id, body.name, notify });
 }
 
 fn getUser(path: azig.Path(UserId)) azig.Json(User) {

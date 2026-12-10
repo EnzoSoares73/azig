@@ -5,11 +5,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sv = @import("schema_validator");
-const Response = @import("../http/response.zig").Response;
-const Request = @import("../http/request.zig").Request;
+const http_response = @import("../http/response.zig");
+const Response = http_response.Response;
+const http_request = @import("../http/request.zig");
+const Request = http_request.Request;
 const HttpError = @import("../http/http_error.zig").HttpError;
 const negotiation = @import("../http/negotiation.zig");
-const Action = @import("action.zig").Action;
+const action_mod = @import("action.zig");
+const Action = action_mod.Action;
 const RouteConfig = @import("router.zig").RouteConfig;
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const libuv_io = @import("../io/libuv.zig");
@@ -40,7 +43,7 @@ pub const Issues = struct {
     }
 
     fn reject(self: *const Issues, response: *Response) !void {
-        var out: std.Io.Writer.Allocating = .init(response.arena.allocator());
+        var out: std.Io.Writer.Allocating = .init(response.allocator());
         try std.json.Stringify.value(.{ .errors = self.list.items }, .{}, &out.writer);
         response.status_code = if (self.malformed) 422 else 400;
         response.content_type = json_media_type;
@@ -88,7 +91,7 @@ fn isForm(comptime B: type) bool {
 }
 
 fn bodyType(request: anytype, response: *Response, comptime accepted: []const []const u8) ![]const u8 {
-    const value = try request.bodyContentType();
+    const value = try http_request.bodyContentType(request);
     _ = negotiation.matchContentType(accepted, value) catch |err| switch (err) {
         error.Malformed => return HttpError.BadRequest,
         error.Unsupported => {
@@ -107,7 +110,7 @@ pub fn Path(comptime S: type) type {
         pub const location = "path_params";
         pub const order = 1;
         pub fn extract(action: anytype, issues: *Issues) !Extraction(S.Type) {
-            const arena = action.response.arena.allocator();
+            const arena = action.response.allocator();
             switch (try S.parseFieldsLeaky(arena, action.request.path_params.items())) {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
@@ -125,7 +128,7 @@ pub fn Query(comptime S: type) type {
         pub const location = "query_params";
         pub const order = 0;
         pub fn extract(action: anytype, issues: *Issues) !Extraction(S.Type) {
-            const arena = action.response.arena.allocator();
+            const arena = action.response.allocator();
             switch (try S.parseFieldsLeaky(arena, action.request.query_params.list.items)) {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
@@ -146,7 +149,7 @@ pub fn Body(comptime B: type) type {
         pub const order = 3;
         pub const body_schema = B;
         pub fn extract(action: anytype, issues: *Issues) !Extraction(B.Type) {
-            const arena = action.response.arena.allocator();
+            const arena = action.response.allocator();
             const body = action.request.body orelse "";
             if (body.len == 0) return .missing;
             if (comptime isForm(B)) {
@@ -204,7 +207,7 @@ pub fn Json(comptime S: type) type {
         }
 
         fn write(self: Self, response: *Response, method: []const u8, path: []const u8) !void {
-            const arena = response.arena.allocator();
+            const arena = response.allocator();
             if (comptime builtin.mode == .debug) try checkConstraints(arena, self.value, method, path);
             var out: std.Io.Writer.Allocating = .init(arena);
             try S.stringify(self.value, .{}, &out.writer);
@@ -421,7 +424,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                     } else {
                         const location = if (@hasDecl(Impl, "location")) Impl.location else "request";
                         const path = if (@hasDecl(Impl, "missing_path")) Impl.missing_path else "";
-                        try issues.add(action.response.arena.allocator(), location, path, "is required");
+                        try issues.add(action.response.allocator(), location, path, "is required");
                         rejected = true;
                     },
                     .invalid => rejected = true,
@@ -453,9 +456,9 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                 } else if (comptime T == *Response) {
                     args[i] = action.response;
                 } else if (comptime AppContext != void and T == *AppContext) {
-                    args[i] = @ptrCast(@alignCast(action.app_context));
+                    args[i] = @ptrCast(@alignCast(action.chain.app_context));
                 } else if (comptime RequestContext != void and T == *RequestContext) {
-                    args[i] = @ptrCast(@alignCast(action.request_context));
+                    args[i] = @ptrCast(@alignCast(action.chain.request_context));
                 } else if (comptime T == Action) {
                     if (is_handler) @compileError(where ++ ": only middlewares can take an Action, to call next");
                     args[i] = action;
@@ -486,30 +489,30 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                 const S = Store(params);
 
                 fn run(action: Action) anyerror!void {
-                    try action.checkRoute();
+                    try action_mod.checkRoute(action);
                     var store: S = undefined;
                     if (!try extractAll(params, &store, action)) return;
                     var inner = action;
-                    inner.middleware_list = &.{};
-                    inner.index = 0;
-                    inner.extracted = @ptrCast(&store);
+                    inner.chain.middleware_list = &.{};
+                    inner.chain.index = 0;
+                    inner.chain.extracted = @ptrCast(&store);
                     return step(0)(inner);
                 }
 
                 fn step(comptime k: usize) Action.Fn {
                     return struct {
                         fn run(action: Action) anyerror!void {
-                            const store: *const S = @ptrCast(@alignCast(action.extracted.?));
+                            const store: *const S = @ptrCast(@alignCast(action.chain.extracted.?));
                             if (k == middlewares.len) return finish(action, store);
                             var next = action;
-                            next.endpoint = step(k + 1);
+                            next.chain.endpoint = step(k + 1);
                             try Caller(middlewares[k]).call(argsFor(middlewares[k], where ++ " middleware", false, params, store, next, action.io));
                         }
                     }.run;
                 }
 
                 fn finish(action: Action, store: *const S) anyerror!void {
-                    const offloaded = action.config.offload;
+                    const offloaded = action.chain.config.offload;
                     const io = if (offloaded) libuv_io.threadedIo(action.io) else action.io;
                     const args = argsFor(f, where, true, params, store, action, io);
                     const result = if (offloaded)
@@ -563,23 +566,16 @@ const Harness = struct {
     fn run(self: *Harness, endpoint: TestAction.Fn, raw: []const u8, id: ?[]const u8, body: ?[]const u8) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
-        self.response = Response.init(allocator);
-        self.request = TestRequest.init(allocator);
+        self.response = http_response.init(allocator);
+        self.request = http_request.init(allocator);
         self.context = .{};
-        try self.request.parseRequest(try allocator.dupe(u8, raw), test_allowed_methods);
+        try http_request.parseRequest(&self.request, try allocator.dupe(u8, raw), test_allowed_methods);
         if (id) |v| {
             self.request.path_params.fields[0] = .{ .name = "id", .value = v };
             self.request.path_params.len = 1;
         }
         self.request.body = body;
-        const action: TestAction = .{
-            .io = testing.io,
-            .request = &self.request,
-            .response = &self.response,
-            .request_context = &self.context,
-            .middleware_list = &.{},
-            .endpoint = endpoint,
-        };
+        const action: TestAction = .{ .io = testing.io, .request = &self.request, .response = &self.response, .chain = .{ .request_context = &self.context, .middleware_list = &.{}, .endpoint = endpoint } };
         try action.next();
     }
 
@@ -751,18 +747,12 @@ test "router middlewares extract their own parameters" {
     var h: Harness = undefined;
     defer h.deinit();
     h.arena = .init(testing.allocator);
-    h.response = Response.init(h.arena.allocator());
-    h.request = TestRequest.init(h.arena.allocator());
-    try h.request.parseRequest(try h.arena.allocator().dupe(u8, "GET /u/0 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    h.response = http_response.init(h.arena.allocator());
+    h.request = http_request.init(h.arena.allocator());
+    try http_request.parseRequest(&h.request, try h.arena.allocator().dupe(u8, "GET /u/0 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
     h.request.path_params.fields[0] = .{ .name = "id", .value = "0" };
     h.request.path_params.len = 1;
-    const action: TestAction = .{
-        .io = testing.io,
-        .request = &h.request,
-        .response = &h.response,
-        .middleware_list = &.{TestInjector.middleware(S.mw)},
-        .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id"),
-    };
+    const action: TestAction = .{ .io = testing.io, .request = &h.request, .response = &h.response, .chain = .{ .middleware_list = &.{TestInjector.middleware(S.mw)}, .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id") } };
     try action.next();
     try testing.expectEqual(@as(u16, 400), h.response.status_code);
 
@@ -786,19 +776,12 @@ test "handlers and middlewares get the app context" {
     var app: App = .{};
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var response = Response.init(arena.allocator());
-    var request = Request.init(arena.allocator());
-    try request.parseRequest(try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    var response = http_response.init(arena.allocator());
+    var request = http_request.init(arena.allocator());
+    try http_request.parseRequest(&request, try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
     request.path_params.fields[0] = .{ .name = "id", .value = "4" };
     request.path_params.len = 1;
-    const action: Action = .{
-        .io = testing.io,
-        .request = &request,
-        .response = &response,
-        .app_context = &app,
-        .middleware_list = &.{},
-        .endpoint = Injector(App, void).endpoint(S.handler, .{S.mw}, "GET /u/:id"),
-    };
+    const action: Action = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .app_context = &app, .middleware_list = &.{}, .endpoint = Injector(App, void).endpoint(S.handler, .{S.mw}, "GET /u/:id") } };
     try action.next();
     try testing.expectEqual(@as(u32, 8), app.hits);
 }
@@ -982,7 +965,7 @@ const CurrentUser = struct {
     pub fn extract(action: TestAction, issues: *Issues) !Extraction(CurrentUser) {
         const token = action.request.getHeader("Authorization") orelse return .missing;
         if (!std.mem.eql(u8, token, "secret")) {
-            try issues.add(action.response.arena.allocator(), location, missing_path, "is not a valid token");
+            try issues.add(action.response.allocator(), location, missing_path, "is not a valid token");
             return .invalid;
         }
         return .{ .ok = .{ .id = 42 } };

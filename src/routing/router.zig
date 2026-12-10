@@ -2,7 +2,8 @@ const std = @import("std");
 const Action = @import("action.zig").Action;
 const inject = @import("inject.zig");
 const comptimeJoin = @import("../util.zig").comptimeJoin;
-const Response = @import("../http/response.zig").Response;
+const http_response = @import("../http/response.zig");
+const Response = http_response.Response;
 const negotiation = @import("../http/negotiation.zig");
 const Field = @import("../http/fields.zig").Field;
 const ValueIterator = @import("../http/fields.zig").ValueIterator;
@@ -633,7 +634,8 @@ fn covers(comptime nodes: []const BuildNode, comptime s: u16, comptime p: u16) v
 
 const testing = std.testing;
 const TestRouter = Router;
-const TestRequest = @import("../http/request.zig").Request;
+const http_request = @import("../http/request.zig");
+const TestRequest = http_request.Request;
 const TestAction = Action;
 
 var last_tag: ?u8 = null;
@@ -647,12 +649,12 @@ fn cb(comptime tag: u8) fn () void {
 }
 
 fn tagOf(entry: *const Entry) !u8 {
-    var request = TestRequest.init(testing.allocator);
-    defer request.deinit();
-    var response = Response.init(testing.allocator);
-    defer response.deinit();
+    var request = http_request.init(testing.allocator);
+    defer http_request.deinit(&request);
+    var response = http_response.init(testing.allocator);
+    defer http_response.deinit(&response);
     last_tag = null;
-    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config };
+    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };
     try action.next();
     return last_tag.?;
 }
@@ -766,7 +768,7 @@ test "router: params are cleared when nothing is found" {
 test "router: failWith ends the chain with the lookup error" {
     var request: TestRequest = undefined;
     var response: Response = undefined;
-    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .index = 0, .middleware_list = &.{}, .endpoint = undefined };
+    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .index = 0, .middleware_list = &.{}, .endpoint = undefined } };
     try testing.expectError(error.NotFound, failWith(error.NotFound)(action));
     try testing.expectError(error.MethodNotAllowed, failWith(error.MethodNotAllowed)(action));
 }
@@ -1066,10 +1068,10 @@ test "router: consumes and produces are checked before the parameters" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const raw = "PUT /x HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\nContent-Type: application/json\r\n\r\n";
-    var request = TestRequest.init(arena.allocator());
-    try request.parseRequest(try arena.allocator().dupe(u8, raw), &.{"PUT"});
+    var request = http_request.init(arena.allocator());
+    try http_request.parseRequest(&request, try arena.allocator().dupe(u8, raw), &.{"PUT"});
     request.body = "{\"name\": \"\"}";
-    var response = Response.init(arena.allocator());
-    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config };
+    var response = http_response.init(arena.allocator());
+    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };
     try testing.expectError(error.NotAcceptable, action.next());
 }

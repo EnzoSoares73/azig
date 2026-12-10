@@ -36,13 +36,13 @@ fn addPhoto(form: azig.Body(Photo), response: *azig.Response) !void {
     const photo: azig.File = form.photo;
     const tags = form.tags orelse &.{};
     const extras = form.extras orelse &.{};
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}: {d} bytes of {s}, {d} tags, {d} extra files\n", .{
+    try response.print("{s}: {d} bytes of {s}, {d} tags, {d} extra files\n", .{
         form.title, photo.data.len, photo.content_type, tags.len, extras.len,
     });
 }
 
 fn search(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const form = try request.parseForm(response.arena.allocator(), .{});
+    const form = try request.parseForm(response.allocator(), .{});
     const q = form.fields.get("q") orelse return error.BadRequest;
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "searching for {s}\n", .{q});
+    try response.print("searching for {s}\n", .{q});
 }

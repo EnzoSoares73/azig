@@ -55,7 +55,7 @@ pub fn main() !void {
 }
 
 fn hello(response: *azig.Response) !void {
-    try response.addHeader("Content-Type", "text/plain");
+    response.content_type = "text/plain";
     response.body = "Hello, World!";
 }
 ```
@@ -77,7 +77,7 @@ A handler declares the parameters it needs, in any order, and gets them filled f
 
 ```zig
 fn getUser(path: azig.Path(UserId), response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {d}", .{path.id});
+    try response.print("user {d}", .{path.id});
 }
 ```
 
@@ -124,20 +124,21 @@ fn authenticate(user: azig.Header("X-User"), context: *RequestContext, action: a
 }
 
 fn greet(app: *AppContext, context: *RequestContext, response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}, {s}!", .{ app.greeting, context.user });
+    try response.print("{s}, {s}!", .{ app.greeting, context.user });
 }
 ```
 
 ## Responses and errors
 
-Set `response.body`, `response.status_code` and headers with `response.addHeader(name, value)`
-(repeated names are all sent) or `response.setHeader(name, value)` (replaces them). Memory the
-response needs to outlive the handler, such as a formatted body, can be allocated from
-`response.arena`, which is freed once the response has been sent:
+Set `response.body`, `response.status_code`, `response.content_type` (sent as `Content-Type`
+when there is a body) and headers with `response.addHeader(name, value)` (repeated names are all
+sent) or `response.setHeader(name, value)` (replaces them). `response.print(format, args)` sets a
+formatted body. Other memory the response needs to outlive the handler can be allocated from
+`response.allocator()`, which is freed once the response has been sent:
 
 ```zig
 fn echoPath(request: *azig.Request, response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "You asked for {s}", .{request.path});
+    try response.print("You asked for {s}", .{request.path});
 }
 ```
 
@@ -362,7 +363,7 @@ const router: azig.Router = .{ .handlers = &.{.put("/users/:id", renameUser)} };
 
 fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Body(NewName), response: *azig.Response) !void {
     const notify = query.notify orelse false;
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {d} is now {s} (notify: {})", .{ path.id, body.name, notify });
+    try response.print("user {d} is now {s} (notify: {})", .{ path.id, body.name, notify });
 }
 ```
 
@@ -399,7 +400,7 @@ const CurrentUser = struct {
     pub fn extract(action: azig.Action, issues: *azig.Issues) !azig.Extraction(CurrentUser) {
         const token = action.request.getHeader("Authorization") orelse return .missing;
         const id = sessions.lookup(token) orelse {
-            try issues.add(action.response.arena.allocator(), location, missing_path, "is not a valid token");
+            try issues.add(action.response.allocator(), location, missing_path, "is not a valid token");
             return .invalid;
         };
         return .{ .ok = .{ .id = id } };
@@ -465,7 +466,7 @@ Without a schema, read a form with `request.parseForm`:
 
 ```zig
 fn search(request: *azig.Request, response: *azig.Response) !void {
-    const form = try request.parseForm(response.arena.allocator(), .{});
+    const form = try request.parseForm(response.allocator(), .{});
     const q = form.fields.get("q") orelse return error.BadRequest;
     const attachment: ?azig.File = form.file("attachment");
     ...
@@ -487,7 +488,7 @@ fn getUser(io: std.Io, path: azig.Path(UserId), response: *azig.Response) !void 
     var orders = io.async(db.fetchOrders, .{ io, path.id });
     defer _ = orders.cancel(io) catch {};
 
-    response.body = try render(response.arena.allocator(), try user.await(io), try orders.await(io));
+    response.body = try render(response.allocator(), try user.await(io), try orders.await(io));
 }
 ```
 
@@ -513,7 +514,7 @@ fn checksum(io: std.Io, request: *azig.Request, response: *azig.Response) !void 
         sum +%= byte;
         if (i % 65536 == 0) try azig.yield(io);
     }
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}", .{sum});
+    try response.print("{d}", .{sum});
 }
 ```
 
@@ -532,7 +533,7 @@ returns its result once it is done:
 ```zig
 fn report(io: std.Io, query: azig.Query(Month), response: *azig.Response) !void {
     const rows = try db.fetchRows(io, query.month); // waits through io
-    response.body = try azig.offload(io, summarize, .{ response.arena.allocator(), rows }); // CPU-heavy
+    response.body = try azig.offload(io, summarize, .{ response.allocator(), rows }); // CPU-heavy
 }
 ```
 

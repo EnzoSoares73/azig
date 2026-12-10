@@ -2,9 +2,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// A pool of objects that keep their allocations between uses: `release` resets an object
-/// instead of destroying it. `T` must provide `init(Allocator) T`, `reset(*T)` and
+/// instead of destroying it. `Ops` provides `init(Allocator) T`, `reset(*T)` and
 /// `deinit(*T)`. Not thread-safe.
-pub fn ReusePool(comptime T: type) type {
+pub fn ReusePool(comptime T: type, comptime Ops: type) type {
     return struct {
         allocator: Allocator,
         free: ?*Node = null,
@@ -38,7 +38,7 @@ pub fn ReusePool(comptime T: type) type {
             var it = self.all;
             while (it) |node| {
                 it = node.next_all;
-                node.value.deinit();
+                Ops.deinit(&node.value);
                 self.allocator.destroy(node);
             }
             self.* = undefined;
@@ -53,7 +53,7 @@ pub fn ReusePool(comptime T: type) type {
         }
 
         pub fn release(self: *Self, value: *T) void {
-            value.reset();
+            Ops.reset(value);
             const node: *Node = @fieldParentPtr("value", value);
             node.next_free = self.free;
             self.free = node;
@@ -61,7 +61,7 @@ pub fn ReusePool(comptime T: type) type {
 
         fn newNode(self: *Self) Allocator.Error!*Node {
             const node = try self.allocator.create(Node);
-            node.* = .{ .value = T.init(self.allocator), .next_free = null, .next_all = self.all };
+            node.* = .{ .value = Ops.init(self.allocator), .next_free = null, .next_all = self.all };
             self.all = node;
             return node;
         }
@@ -86,7 +86,7 @@ test "released objects are reset and handed out again" {
         }
     };
 
-    var pool = try ReusePool(Item).initPreheated(testing.allocator, 1);
+    var pool = try ReusePool(Item, Item).initPreheated(testing.allocator, 1);
     defer pool.deinit();
 
     const first = try pool.acquire();

@@ -95,7 +95,7 @@ fn routedCreate(_: std.Io, _: *Request, response: *Response) !void {
 }
 
 fn routedUser(_: std.Io, request: *Request, response: *Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "user {s}", .{request.path_params.get("id").?});
+    try response.print("user {s}", .{request.path_params.get("id").?});
 }
 
 fn routedAccepted(_: std.Io, _: *Request, response: *Response) !void {
@@ -271,7 +271,7 @@ fn injectedNotThirteen(path: azig.Path(UserId), response: *Response, action: Act
 }
 
 fn injectedRename(body: azig.Body(NewName), response: *Response, path: azig.Path(UserId)) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}:{s}", .{ path.id, body.name });
+    try response.print("{d}:{s}", .{ path.id, body.name });
 }
 
 fn injectedGetUser(path: azig.Path(UserId)) azig.Json(UserOut) {
@@ -279,7 +279,7 @@ fn injectedGetUser(path: azig.Path(UserId)) azig.Json(UserOut) {
 }
 
 fn injectedWhoAmI(user: azig.Header("X-User"), nick: ?azig.Header("X-Nick"), response: *Response) !void {
-    response.body = if (nick) |n| try std.fmt.allocPrint(response.arena.allocator(), "{s} ({s})", .{ user.value, n.value }) else user.value;
+    response.body = if (nick) |n| try std.fmt.allocPrint(response.allocator(), "{s} ({s})", .{ user.value, n.value }) else user.value;
 }
 
 fn injectedNote(body: ?azig.Body(NewName), response: *Response) void {
@@ -357,7 +357,7 @@ fn injectedSetUser(state: *InjState, user: azig.Header("X-User"), action: Action
 }
 
 fn injectedGreet(response: *Response, state: *InjState, app: *InjApp) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}, {s}", .{ app.greeting, state.user });
+    try response.print("{s}, {s}", .{ app.greeting, state.user });
 }
 
 test "injected handlers take the app and request contexts in any order" {
@@ -384,7 +384,7 @@ const CountState = struct { count: u8 = 0 };
 
 fn countRequest(state: *CountState, response: *Response) !void {
     state.count += 1;
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "count={d}", .{state.count});
+    try response.print("count={d}", .{state.count});
 }
 
 test "every request starts with a fresh request context" {

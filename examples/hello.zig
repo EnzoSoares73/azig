@@ -14,6 +14,6 @@ pub fn main() !void {
 }
 
 fn onResponse(response: *azig.Response) !void {
-    try response.addHeader("Content-Type", "text/plain");
+    response.content_type = "text/plain";
     response.body = "Hello, World!";
 }

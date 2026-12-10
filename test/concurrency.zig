@@ -141,7 +141,7 @@ test "handlers can run io.async tasks concurrently" {
             var b = io.async(slowValue, .{ io, 2 });
             defer _ = b.cancel(io) catch {};
             const sum = try a.await(io) + try b.await(io);
-            response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}", .{sum});
+            try response.print("{d}", .{sum});
         }
     }.handler;
 
@@ -272,7 +272,7 @@ test "handlers query a TCP backend concurrently through io" {
             var read_buffer: [64]u8 = undefined;
             var reader = stream.reader(io, &read_buffer);
             const rows = try reader.interface.takeDelimiterExclusive('\n');
-            response.body = try response.arena.allocator().dupe(u8, rows);
+            response.body = try response.allocator().dupe(u8, rows);
         }
     }.handler;
 

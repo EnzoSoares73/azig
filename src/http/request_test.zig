@@ -3,7 +3,8 @@
 const std = @import("std");
 const mem = std.mem;
 const testing = std.testing;
-const Request = @import("request.zig").Request;
+const http_request = @import("request.zig");
+const Request = http_request.Request;
 const HttpError = @import("http_error.zig").HttpError;
 
 const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
@@ -13,11 +14,11 @@ test "Request initialization and cleanup" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
+    var request = http_request.init(allocator);
 
     try testing.expect(request.body == null);
 
-    request.deinit();
+    http_request.deinit(&request);
 }
 
 test "parse simple GET request" {
@@ -25,7 +26,7 @@ test "parse simple GET request" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
+    var request = http_request.init(allocator);
 
     const request_raw: []const u8 =
         "GET /index.html HTTP/1.1\r\n" ++
@@ -35,7 +36,7 @@ test "parse simple GET request" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
     try testing.expectEqualStrings("GET", request.method);
     try testing.expectEqualStrings("/index.html", request.path);
@@ -45,7 +46,7 @@ test "parse simple GET request" {
     try testing.expectEqualStrings("example.com", request.getHeader("Host").?);
     try testing.expectEqualStrings("test-agent", request.getHeader("User-Agent").?);
 
-    request.deinit();
+    http_request.deinit(&request);
 }
 
 test "parse POST request with body" {
@@ -53,7 +54,7 @@ test "parse POST request with body" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
+    var request = http_request.init(allocator);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -65,7 +66,7 @@ test "parse POST request with body" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
     try testing.expectEqualStrings("POST", request.method);
     try testing.expectEqualStrings("/submit", request.path);
@@ -75,7 +76,7 @@ test "parse POST request with body" {
     try testing.expectEqualStrings("application/json", request.getHeader("Content-Type").?);
     try testing.expectEqualStrings("18", request.getHeader("Content-Length").?);
 
-    request.deinit();
+    http_request.deinit(&request);
 }
 
 test "header name capitalization" {
@@ -83,7 +84,7 @@ test "header name capitalization" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
+    var request = http_request.init(allocator);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -95,13 +96,13 @@ test "header name capitalization" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
     try testing.expect(request.getHeader("Content-Type") != null);
     try testing.expect(request.getHeader("User-Agent") != null);
     try testing.expect(request.getHeader("X-Custom-Header") != null);
 
-    request.deinit();
+    http_request.deinit(&request);
 }
 
 test "invalid request format" {
@@ -109,15 +110,15 @@ test "invalid request format" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
+    var request = http_request.init(allocator);
 
-    try testing.expectError(HttpError.BadRequest, request.parseRequest(try allocator.dupe(u8, "GET HTTP/1.1\r\n\r\n"), test_allowed_methods));
+    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(&request, try allocator.dupe(u8, "GET HTTP/1.1\r\n\r\n"), test_allowed_methods));
 
-    try testing.expectError(HttpError.HttpVersionNotSupported, request.parseRequest(try allocator.dupe(u8, "GET /path HTTP/1\r\n\r\n"), test_allowed_methods));
+    try testing.expectError(HttpError.HttpVersionNotSupported, http_request.parseRequest(&request, try allocator.dupe(u8, "GET /path HTTP/1\r\n\r\n"), test_allowed_methods));
 
-    try testing.expectError(HttpError.BadRequest, request.parseRequest(try allocator.dupe(u8, "GET /path HTTP/1.1\r\ninvalidheader\r\n\r\n"), test_allowed_methods));
+    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(&request, try allocator.dupe(u8, "GET /path HTTP/1.1\r\ninvalidheader\r\n\r\n"), test_allowed_methods));
 
-    request.deinit();
+    http_request.deinit(&request);
 }
 
 test "request with multiple headers" {
@@ -125,7 +126,7 @@ test "request with multiple headers" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
+    var request = http_request.init(allocator);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -137,7 +138,7 @@ test "request with multiple headers" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
     try testing.expectEqual(@as(usize, 4), request.headers.count());
     try testing.expectEqualStrings("example.com", request.getHeader("Host").?);
@@ -145,7 +146,7 @@ test "request with multiple headers" {
     try testing.expectEqualStrings("en-US", request.getHeader("Accept-Language").?);
     try testing.expectEqualStrings("keep-alive", request.getHeader("Connection").?);
 
-    request.deinit();
+    http_request.deinit(&request);
 }
 
 test "request with empty headers" {
@@ -153,7 +154,7 @@ test "request with empty headers" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
+    var request = http_request.init(allocator);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -163,12 +164,12 @@ test "request with empty headers" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
     try testing.expectEqual(@as(usize, 2), request.headers.count());
     try testing.expectEqualStrings("", request.getHeader("Empty-Header").?);
 
-    request.deinit();
+    http_request.deinit(&request);
 }
 
 test "request with query parameters" {
@@ -176,7 +177,7 @@ test "request with query parameters" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
+    var request = http_request.init(allocator);
 
     const request_raw =
         "GET /path?param1=value1&param2=value2&flag HTTP/1.1\r\n" ++
@@ -185,7 +186,7 @@ test "request with query parameters" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
     try testing.expectEqualStrings("/path", request.path);
 
@@ -194,22 +195,22 @@ test "request with query parameters" {
     try testing.expectEqualStrings("value2", request.query_params.get("param2").?);
     try testing.expectEqualStrings("", request.query_params.get("flag").?);
 
-    request.deinit();
+    http_request.deinit(&request);
 }
 
 fn parseTargetForTest(request: *Request, buf: []u8, comptime target: []const u8) !void {
     const raw = "GET " ++ target ++ " HTTP/1.1\r\nHost: example.com\r\n\r\n";
     @memcpy(buf[0..raw.len], raw);
-    try request.parseRequest(buf[0..raw.len], test_allowed_methods);
+    try http_request.parseRequest(request, buf[0..raw.len], test_allowed_methods);
 }
 
 test "path and query parameters are percent-decoded" {
-    var request = Request.init(testing.allocator);
-    defer request.deinit();
+    var request = http_request.init(testing.allocator);
+    defer http_request.deinit(&request);
 
     const raw = try testing.allocator.dupe(u8, "GET /caf%C3%A9/a+b%20c?na%6De=John+Doe%21&a%26b=1%3D2&%3F HTTP/1.1\r\nHost: example.com\r\n\r\n");
     defer testing.allocator.free(raw);
-    try request.parseRequest(raw, test_allowed_methods);
+    try http_request.parseRequest(&request, raw, test_allowed_methods);
 
     try testing.expectEqualStrings("/café/a+b c", request.path);
     try testing.expectEqual(@as(usize, 3), request.query_params.count());
@@ -220,22 +221,22 @@ test "path and query parameters are percent-decoded" {
 
 test "malformed percent-encoding is rejected" {
     inline for (.{ "/a%zz", "/a%4", "/a%", "/?q=%G1", "/?q=1%", "/?%=1" }) |target| {
-        var request = Request.init(testing.allocator);
-        defer request.deinit();
+        var request = http_request.init(testing.allocator);
+        defer http_request.deinit(&request);
         var buf: [128]u8 = undefined;
         try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, target));
     }
 }
 
 test "an encoded slash in the path is rejected, but not in the query" {
-    var request = Request.init(testing.allocator);
-    defer request.deinit();
+    var request = http_request.init(testing.allocator);
+    defer http_request.deinit(&request);
     var buf: [128]u8 = undefined;
     try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, "/files/a%2Fb"));
     try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, "/files/a%2fb"));
 
-    var ok = Request.init(testing.allocator);
-    defer ok.deinit();
+    var ok = http_request.init(testing.allocator);
+    defer http_request.deinit(&ok);
     try parseTargetForTest(&ok, &buf, "/files?p=a%2Fb");
     try testing.expectEqualStrings("a/b", ok.query_params.get("p").?);
 }
@@ -245,8 +246,8 @@ test "test basic chunked body parsing" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -264,9 +265,9 @@ test "test basic chunked body parsing" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try request.parseChunkedBody();
+    try http_request.parseChunkedBody(&request);
 
     try testing.expectEqualStrings("MozillaDeveloperNetwork", request.body.?);
 }
@@ -276,8 +277,8 @@ test "test with empty chunk in the middle" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -295,9 +296,9 @@ test "test with empty chunk in the middle" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expectError(HttpError.BadRequest, request.parseChunkedBody());
+    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(&request));
 }
 
 test "test with decimal chunk size" {
@@ -305,8 +306,8 @@ test "test with decimal chunk size" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -320,9 +321,9 @@ test "test with decimal chunk size" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try request.parseChunkedBody();
+    try http_request.parseChunkedBody(&request);
 
     try testing.expectEqualStrings("0123456789", request.body.?);
 }
@@ -332,8 +333,8 @@ test "test with missing terminating chunk" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -347,9 +348,9 @@ test "test with missing terminating chunk" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expectError(HttpError.BadRequest, request.parseChunkedBody());
+    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(&request));
 }
 
 test "test with invalid chunk size" {
@@ -357,8 +358,8 @@ test "test with invalid chunk size" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -372,9 +373,9 @@ test "test with invalid chunk size" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expectError(error.InvalidCharacter, request.parseChunkedBody());
+    try testing.expectError(error.InvalidCharacter, http_request.parseChunkedBody(&request));
 }
 
 test "test with chunk size too large (would go beyond end of body)" {
@@ -382,8 +383,8 @@ test "test with chunk size too large (would go beyond end of body)" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -397,9 +398,9 @@ test "test with chunk size too large (would go beyond end of body)" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expectError(HttpError.BadRequest, request.parseChunkedBody());
+    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(&request));
 }
 
 test "test with missing CRLF after chunk data" {
@@ -407,8 +408,8 @@ test "test with missing CRLF after chunk data" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -422,9 +423,9 @@ test "test with missing CRLF after chunk data" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expectError(HttpError.BadRequest, request.parseChunkedBody());
+    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(&request));
 }
 
 test "test with content after final chunk" {
@@ -432,8 +433,8 @@ test "test with content after final chunk" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -448,9 +449,9 @@ test "test with content after final chunk" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expectError(HttpError.BadRequest, request.parseChunkedBody());
+    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(&request));
 }
 
 fn testBodyLength(head: []const u8, data: []const u8) !?usize {
@@ -458,13 +459,13 @@ fn testBodyLength(head: []const u8, data: []const u8) !?usize {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const mutable_head = try allocator.dupe(u8, head);
-    try request.parseRequest(mutable_head, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_head, test_allowed_methods);
 
-    return request.bodyLength(data);
+    return http_request.bodyLength(&request, data);
 }
 
 const content_length_head =
@@ -552,30 +553,30 @@ test "bodyLength without Content-Length or Transfer-Encoding is zero, even with 
 }
 
 test "headLength waits for the empty line" {
-    try testing.expectEqual(@as(?usize, null), Request.headLength("GET / HTTP/1.1\r\nHost: exa"));
-    try testing.expectEqual(@as(?usize, null), Request.headLength("GET / HTTP/1.1\r\nHost: example.com\r\n"));
-    try testing.expectEqual(@as(?usize, next_request.len), Request.headLength(next_request ++ "GET"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\nHost: exa"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\nHost: example.com\r\n"));
+    try testing.expectEqual(@as(?usize, next_request.len), http_request.headLength(next_request ++ "GET"));
 }
 
 test "headLength edge cases" {
-    try testing.expectEqual(@as(?usize, null), Request.headLength(""));
-    try testing.expectEqual(@as(?usize, null), Request.headLength("\n"));
-    try testing.expectEqual(@as(?usize, null), Request.headLength("\r\n\r"));
-    try testing.expectEqual(@as(?usize, 4), Request.headLength("\r\n\r\n"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength(""));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("\n"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("\r\n\r"));
+    try testing.expectEqual(@as(?usize, 4), http_request.headLength("\r\n\r\n"));
     // Bare LFs and lone CRs do not terminate the head.
-    try testing.expectEqual(@as(?usize, null), Request.headLength("GET / HTTP/1.1\n\n"));
-    try testing.expectEqual(@as(?usize, null), Request.headLength("GET / HTTP/1.1\r\n\n\r\n"));
-    try testing.expectEqual(@as(?usize, 18), Request.headLength("GET / HTTP/1.1\r\n\r\n"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\n\n"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\n\n\r\n"));
+    try testing.expectEqual(@as(?usize, 18), http_request.headLength("GET / HTTP/1.1\r\n\r\n"));
     // Long enough to hit the vectorized path.
     const long_head = comptime blk: {
         var head: []const u8 = "GET / HTTP/1.1\r\n";
         for (0..20) |_| head = head ++ "X-Header: some value here\r\n";
         break :blk head ++ "\r\n";
     };
-    try testing.expectEqual(@as(?usize, long_head.len), Request.headLength(long_head ++ "GET / HTTP/1.1"));
+    try testing.expectEqual(@as(?usize, long_head.len), http_request.headLength(long_head ++ "GET / HTTP/1.1"));
     for (0..long_head.len + 1) |n| {
         const expected = if (mem.indexOf(u8, long_head[0..n], "\r\n\r\n")) |e| e + 4 else null;
-        try testing.expectEqual(expected, Request.headLength(long_head[0..n]));
+        try testing.expectEqual(expected, http_request.headLength(long_head[0..n]));
     }
 }
 
@@ -584,10 +585,10 @@ fn testParse(raw: []const u8) !void {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
-    try request.parseRequest(try allocator.dupe(u8, raw), test_allowed_methods);
+    try http_request.parseRequest(&request, try allocator.dupe(u8, raw), test_allowed_methods);
 }
 
 test "parseRequest rejects duplicated framing and routing headers" {
@@ -601,11 +602,11 @@ test "parseRequest keeps every value of other repeated headers, in order" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nAccept: text/html\r\naccept: application/json\r\n\r\n";
-    try request.parseRequest(try allocator.dupe(u8, raw), test_allowed_methods);
+    try http_request.parseRequest(&request, try allocator.dupe(u8, raw), test_allowed_methods);
 
     try testing.expectEqual(@as(usize, 3), request.headers.count());
     try testing.expectEqualStrings("text/html", request.getHeader("Accept").?);
@@ -628,8 +629,8 @@ test "isKeepAlive with keep-alive header" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -639,9 +640,9 @@ test "isKeepAlive with keep-alive header" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expect(request.isKeepAlive());
+    try testing.expect(http_request.isKeepAlive(&request));
 }
 
 test "isKeepAlive with close header" {
@@ -649,8 +650,8 @@ test "isKeepAlive with close header" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -660,9 +661,9 @@ test "isKeepAlive with close header" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expect(!request.isKeepAlive());
+    try testing.expect(!http_request.isKeepAlive(&request));
 }
 
 test "isKeepAlive with no Connection header" {
@@ -670,8 +671,8 @@ test "isKeepAlive with no Connection header" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -680,9 +681,9 @@ test "isKeepAlive with no Connection header" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expect(request.isKeepAlive());
+    try testing.expect(http_request.isKeepAlive(&request));
 }
 
 test "isKeepAlive with mixed case Connection header" {
@@ -690,8 +691,8 @@ test "isKeepAlive with mixed case Connection header" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -701,9 +702,9 @@ test "isKeepAlive with mixed case Connection header" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expect(request.isKeepAlive());
+    try testing.expect(http_request.isKeepAlive(&request));
 }
 
 test "host validation with valid IP address" {
@@ -711,8 +712,8 @@ test "host validation with valid IP address" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -721,7 +722,7 @@ test "host validation with valid IP address" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 }
 
 test "host validation with valid IP address and port" {
@@ -729,8 +730,8 @@ test "host validation with valid IP address and port" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -739,7 +740,7 @@ test "host validation with valid IP address and port" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 }
 
 test "host validation with valid domain name" {
@@ -747,8 +748,8 @@ test "host validation with valid domain name" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -757,7 +758,7 @@ test "host validation with valid domain name" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 }
 
 test "host validation with valid domain name and subdomain" {
@@ -765,8 +766,8 @@ test "host validation with valid domain name and subdomain" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -775,7 +776,7 @@ test "host validation with valid domain name and subdomain" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 }
 
 test "host validation with valid domain name and port" {
@@ -783,8 +784,8 @@ test "host validation with valid domain name and port" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -793,7 +794,7 @@ test "host validation with valid domain name and port" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 }
 
 test "host validation with domain containing hyphens" {
@@ -801,8 +802,8 @@ test "host validation with domain containing hyphens" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -811,7 +812,7 @@ test "host validation with domain containing hyphens" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try request.parseRequest(mutable_request, test_allowed_methods);
+    try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 }
 
 test "host validation with invalid domain starting with hyphen" {
@@ -819,8 +820,8 @@ test "host validation with invalid domain starting with hyphen" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -829,7 +830,7 @@ test "host validation with invalid domain starting with hyphen" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.BadRequest, request.parseRequest(mutable_request, test_allowed_methods));
+    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(&request, mutable_request, test_allowed_methods));
 }
 
 test "host validation with invalid domain ending with hyphen" {
@@ -837,8 +838,8 @@ test "host validation with invalid domain ending with hyphen" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -847,7 +848,7 @@ test "host validation with invalid domain ending with hyphen" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.BadRequest, request.parseRequest(mutable_request, test_allowed_methods));
+    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(&request, mutable_request, test_allowed_methods));
 }
 
 test "host validation with invalid domain containing invalid character" {
@@ -855,8 +856,8 @@ test "host validation with invalid domain containing invalid character" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -865,7 +866,7 @@ test "host validation with invalid domain containing invalid character" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.BadRequest, request.parseRequest(mutable_request, test_allowed_methods));
+    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(&request, mutable_request, test_allowed_methods));
 }
 
 test "host validation with empty host" {
@@ -873,8 +874,8 @@ test "host validation with empty host" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -883,7 +884,7 @@ test "host validation with empty host" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.BadRequest, request.parseRequest(mutable_request, test_allowed_methods));
+    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(&request, mutable_request, test_allowed_methods));
 }
 
 test "validate method function with invalid method" {
@@ -891,8 +892,8 @@ test "validate method function with invalid method" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = Request.init(allocator);
-    defer request.deinit();
+    var request = http_request.init(allocator);
+    defer http_request.deinit(&request);
 
     const request_raw =
         "INVALID / HTTP/1.1\r\n" ++
@@ -901,12 +902,12 @@ test "validate method function with invalid method" {
 
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.MethodNotAllowed, request.parseRequest(mutable_request, test_allowed_methods));
+    try testing.expectError(HttpError.MethodNotAllowed, http_request.parseRequest(&request, mutable_request, test_allowed_methods));
 }
 
 fn parseFormOf(arena: std.mem.Allocator, head_and_body: []const u8) !@import("form.zig").FormData {
-    var request = Request.init(arena);
-    try request.parseRequest(try arena.dupe(u8, head_and_body), test_allowed_methods);
+    var request = http_request.init(arena);
+    try http_request.parseRequest(&request, try arena.dupe(u8, head_and_body), test_allowed_methods);
     return request.parseForm(arena, .{});
 }
 
@@ -993,7 +994,7 @@ test "parseForm maps failures to HTTP errors" {
     try testing.expectError(HttpError.BadRequest, parseFormOf(a, head ++ "Content-Type: application/x-www-form-urlencoded\r\nContent-Type: text/plain\r\n\r\na=1"));
     try testing.expectError(HttpError.BadRequest, parseFormOf(a, head ++ "Content-Type: application/x-www-form-urlencoded\r\n\r\na=%G0"));
 
-    var request = Request.init(a);
-    try request.parseRequest(try a.dupe(u8, head ++ "Content-Type: application/x-www-form-urlencoded\r\n\r\na=1&b=2"), test_allowed_methods);
+    var request = http_request.init(a);
+    try http_request.parseRequest(&request, try a.dupe(u8, head ++ "Content-Type: application/x-www-form-urlencoded\r\n\r\na=1&b=2"), test_allowed_methods);
     try testing.expectError(HttpError.PayloadTooLarge, request.parseForm(a, .{ .max_parts = 1 }));
 }

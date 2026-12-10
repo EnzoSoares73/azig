@@ -35,13 +35,13 @@ fn checksum(io: std.Io, request: *azig.Request, response: *azig.Response) !void 
         sum +%= byte;
         if (i % 65536 == 0) try azig.yield(io);
     }
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}", .{sum});
+    try response.print("{d}", .{sum});
 }
 
 /// Moves only the CPU-heavy part to the offload pool.
 fn primes(io: std.Io, query: azig.Query(Below), response: *azig.Response) !void {
     const count = try azig.offload(io, countPrimes, .{query.below orelse 100_000});
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{d}", .{count});
+    try response.print("{d}", .{count});
 }
 
 fn countPrimes(below: u64) u64 {

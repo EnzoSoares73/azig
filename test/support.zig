@@ -78,7 +78,7 @@ pub const raw_client = struct {
 
 /// Answers every request with "<path>:<body>", so responses show which request they belong to.
 pub fn echoPathAndBody(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    response.body = try std.fmt.allocPrint(response.arena.allocator(), "{s}:{s}", .{ request.path, request.body orelse "" });
+    try response.print("{s}:{s}", .{ request.path, request.body orelse "" });
 }
 
 pub fn sleepMs(io: std.Io, ms: i64) std.Io.Cancelable!void {
