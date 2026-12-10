@@ -55,7 +55,7 @@ pub fn Worker(comptime internals: anytype) type {
             defer allocator.destroy(ctx);
             initContext(ctx, self);
 
-            const cleanup = try internals.initPools(allocator, ctx, config.pool_size);
+            const cleanup = try internals.initPools(allocator, ctx, config.workers.pool_size);
             defer cleanup(allocator, ctx);
             logger.debug("Pools allocated", .{});
 
@@ -72,8 +72,8 @@ pub fn Worker(comptime internals: anytype) type {
             // Deinit runs before closeLoop, once uv_run returned, i.e. every handler task finished.
             var lio: Libuv = undefined;
             lio.init(allocator, &loop, .{
-                .stack_size = config.task_stack_size,
-                .stall_threshold_ns = (config.stall_threshold orelse 0) * std.time.ns_per_ms,
+                .stack_size = config.handlers.stack_size,
+                .stall_threshold_ns = (config.handlers.stall_threshold orelse 0) * std.time.ns_per_ms,
                 .on_stall = internals.onStall,
                 .offload_pool = self.offload_pool,
             }) catch |err| {
@@ -94,7 +94,7 @@ pub fn Worker(comptime internals: anytype) type {
 
             switch (source) {
                 .socket => if (worker.index == 0) {
-                    logger.info("Server listening on {s}:{d} with {d} threads", .{ config.listen_address, self.bound_port, self.workers.len });
+                    logger.info("Server listening on {s}:{d} with {d} threads", .{ config.listen.address, self.bound_port, self.workers.len });
                     internals.logRoutes(allocator, self.routes.list);
                 },
                 .supervisor => _ = uv.uv_read_start(@ptrCast(&handles.channel), allocChannelBuffer, onChannelRead),
@@ -114,15 +114,15 @@ pub fn Worker(comptime internals: anytype) type {
                 .app_context = if (@TypeOf(server.app_context) == void) undefined else server.app_context,
                 .routes = server.routes,
                 .lio = undefined,
-                .timeout = config.timeout,
-                .max_connections = config.max_connections,
+                .timeout = config.limits.timeout,
+                .max_connections = config.limits.max_connections,
                 .connections = 0,
                 .deadline_timer = undefined,
                 .deadline_timer_due = null,
                 .timeout_list = .{},
                 .linger_list = .{},
-                .max_payload_size = config.max_payload_size,
-                .allowed_methods = config.allowed_methods,
+                .max_payload_size = config.limits.max_payload_size,
+                .allowed_methods = config.limits.allowed_methods,
             };
         }
 
@@ -136,7 +136,7 @@ pub fn Worker(comptime internals: anytype) type {
                     worker.listener = server;
                     try util.uvCheck(uv.uv_tcp_open(server, socket), "open the listening socket", error.ServerInitFailed);
                     owned_socket.* = null;
-                    try util.uvCheck(uv.uv_listen(@ptrCast(server), worker.server.config.backlog_size, internals.onConnection), "listen", error.ListenFailed);
+                    try util.uvCheck(uv.uv_listen(@ptrCast(server), worker.server.config.listen.backlog, internals.onConnection), "listen", error.ListenFailed);
                 },
                 .supervisor => |fd| {
                     const channel = &handles.channel;
@@ -216,7 +216,7 @@ pub fn Worker(comptime internals: anytype) type {
                 logger.err("Failed to receive the listener from the supervisor", .{});
                 return worker.fail(error.WorkerChannelFailed);
             }
-            util.uvCheck(uv.uv_listen(@ptrCast(listener), worker.server.config.backlog_size, internals.onConnection), "listen", error.ListenFailed) catch |err| return worker.fail(err);
+            util.uvCheck(uv.uv_listen(@ptrCast(listener), worker.server.config.listen.backlog, internals.onConnection), "listen", error.ListenFailed) catch |err| return worker.fail(err);
             internals.setBoundPort(worker.server, listener);
         }
 

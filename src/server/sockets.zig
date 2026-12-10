@@ -13,7 +13,7 @@ pub const ListenError = error{ LoopInitFailed, ServerInitFailed, InvalidListenAd
 
 /// Only on Linux, where SO_REUSEPORT spreads connections across the listeners.
 pub fn usesReusePort(config: Config) bool {
-    return config.reuse_port and builtin.os.tag == .linux;
+    return config.listen.reuse_port and builtin.os.tag == .linux;
 }
 
 /// Fills `sockets` with loop-independent listening sockets; returns the bound port (resolves
@@ -25,12 +25,12 @@ pub fn listen(allocator: std.mem.Allocator, config: Config, sockets: []Socket, r
     try util.initLoop(&loop);
     defer util.closeLoop(&loop);
 
-    var port = config.port;
+    var port = config.listen.port;
     for (handles) |*tcp| {
         try util.uvCheck(uv.uv_tcp_init(&loop, tcp), "initialize the server handle", error.ServerInitFailed);
         // Bound through libuv only: uv_listen would also watch it on this loop.
         port = try bind(allocator, config, tcp, port, reuse_port);
-        try listenRaw(tcp, config.backlog_size);
+        try listenRaw(tcp, config.listen.backlog);
     }
 
     var opened: usize = 0;
@@ -48,7 +48,7 @@ pub fn listen(allocator: std.mem.Allocator, config: Config, sockets: []Socket, r
 
 /// Binds `tcp` without listening; returns the bound port (resolves port 0).
 fn bind(allocator: std.mem.Allocator, config: Config, tcp: *uv.uv_tcp_t, port: u16, reuse_port: bool) ListenError!u16 {
-    const listen_address = try allocator.dupeSentinel(u8, config.listen_address, 0);
+    const listen_address = try allocator.dupeSentinel(u8, config.listen.address, 0);
     defer allocator.free(listen_address);
 
     var addr: uv.struct_sockaddr_in = undefined;

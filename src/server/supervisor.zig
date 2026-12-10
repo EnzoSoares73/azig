@@ -115,7 +115,7 @@ pub fn Supervisor(comptime internals: anytype) type {
             defer internals.unpublishStopSignal(self, &sup.stop_signal);
 
             if (!internals.isStopping(self)) for (sup.slots) |*slot| spawn(slot);
-            logger.info("Server listening on {s}:{d} with {d} worker processes of {d} threads", .{ config.listen_address, port, sup.processes, sup.threads });
+            logger.info("Server listening on {s}:{d} with {d} worker processes of {d} threads", .{ config.listen.address, port, sup.processes, sup.threads });
             internals.logRoutes(allocator, self.routes.list);
             _ = uv.uv_run(loop, uv.UV_RUN_DEFAULT);
         }

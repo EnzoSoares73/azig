@@ -47,7 +47,7 @@ pub const RouteConfig = struct {
     consumes: ?[]const []const u8 = null,
     /// Runs the handler on the offload pool's threads instead of the event loop. Defaults to false.
     offload: ?bool = null,
-    /// Largest accepted request body, in bytes, replacing `Config.max_payload_size`.
+    /// Largest accepted request body, in bytes, replacing `Config.limits.max_payload_size`.
     max_payload_size: ?u64 = null,
 
     pub fn merge(self: RouteConfig, over: RouteConfig) RouteConfig {

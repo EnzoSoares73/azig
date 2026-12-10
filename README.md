@@ -230,7 +230,7 @@ const router: azig.Router = .{ .routes = &.{.{
 | `produces`         | none     | Media types the route can send, most preferred first. See [Content negotiation](#content-negotiation).                  |
 | `consumes`         | none     | Media ranges a request body may have. See [Content negotiation](#content-negotiation).                                  |
 | `offload`          | `false`  | Runs the handler on the offload pool instead of the event loop. See [Offloading](#offloading-blocking-and-cpu-heavy-work). |
-| `max_payload_size` | server's | Largest accepted request body, in bytes, replacing the server's `max_payload_size` (larger or smaller). See [Body size](#body-size). |
+| `max_payload_size` | server's | Largest accepted request body, in bytes, replacing the server's `limits.max_payload_size` (larger or smaller). See [Body size](#body-size). |
 
 ### Content negotiation
 
@@ -265,7 +265,7 @@ body's media type, without parameters, in `request.content_type`.
 
 ### Body size
 
-The server's `max_payload_size` (1 MiB by default) applies to every request, unless the route
+The server's `limits.max_payload_size` (1 MiB by default) applies to every request, unless the route
 it matches sets its own in its config. Like every config field, a router's value covers the routes
 below it:
 
@@ -504,7 +504,7 @@ You must:
 
 A computation that stays on the loop can let it breathe: `azig.yield(io)` lets the loop handle
 pending I/O and the other requests before going on, and returns `error.Canceled` once the
-handler has been canceled (for example when its `timeout` expires), which a plain loop never
+handler has been canceled (for example when `limits.timeout` expires), which a plain loop never
 notices. Calling it every few milliseconds of work is enough:
 
 ```zig
@@ -523,7 +523,7 @@ The computation still takes the loop's time, just in turns. For work that should
 ### Offloading blocking and CPU-heavy work
 
 Code that cannot wait through `io` (heavy computation, a C library, a blocking database driver)
-can be moved off the event loop to a pool of threads (`offload_threads` per process, the number
+can be moved off the event loop to a pool of threads (`workers.offload_threads` per process, the number
 of CPU cores by default, started as work arrives). The loop keeps serving other requests
 meanwhile. There are two ways to use it.
 
@@ -547,37 +547,53 @@ blocking calls are fine there. Validation and middlewares still run on the loop 
 
 Offloaded code runs in parallel with the loop and with other offloaded code:
 
-* **Anything it shares must be thread-safe**, like the app context (as with `threads > 1`).
+* **Anything it shares must be thread-safe**, like the app context (as with `workers.threads > 1`).
   The request and response are its own until it returns.
 
 ## Configuration
 
 `Server.init` takes a `Config` (known at compile time); call `deinit` on the server once `start()` has returned. Every field has a default:
 
-| Field              | Default                                          | Description                                                                                             |
-|--------------------|--------------------------------------------------|---------------------------------------------------------------------------------------------------------|
-| `port`             | `2500`                                           | Port to listen on.                                                                                      |
-| `listen_address`   | `"0.0.0.0"`                                      | IPv4 address to listen on.                                                                              |
-| `backlog_size`     | `128`                                            | Maximum number of pending connections.                                                                  |
-| `pool_size`        | `1024`                                           | Number of objects (buffers, requests, responses, ...) preallocated per pool. The pools grow as needed.   |
-| `timeout`          | `15000`                                          | Milliseconds a connection may stay idle, or a handler may run, before the client gets a `408` (and the handler is canceled). |
-| `max_payload_size` | `1048576`                                        | Largest accepted request body, in bytes. Larger bodies get a `413`. Routes can override it.             |
-| `allowed_methods`  | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`  | Requests with any other method get a `405`.                                                             |
-| `task_stack_size`  | `4194304`                                        | Stack size of each handler task, in bytes. On Linux and macOS it is only committed as it is used.       |
-| `stall_threshold`  | `100`                                            | Milliseconds a handler may run without waiting through its `io` before a warning names its route (see [Handlers and std.Io](#handlers-and-stdio)). `null` turns it off. |
-| `offload_threads`  | CPU cores                                        | Threads per process that run [offloaded](#offloading-blocking-and-cpu-heavy-work) work. They start as work arrives. |
-| `num_workers`      | CPU cores                                        | Worker processes, restarted when they crash. `0` runs the event loops in-process (tests, debugging).    |
-| `threads`          | `1`                                              | Event loops (threads) per worker process. `null` is the number of CPU cores.                            |
-| `max_connections`  | `1024`                                           | Open connections per event loop.                                                                        |
-| `reuse_port`       | `true`                                           | Linux only: each event loop gets its own listener on the port (`SO_REUSEPORT`).                         |
-
 ```zig
 var server = try azig.Server(.{}).init(allocator, .{
-    .port = 8080,
-    .listen_address = "127.0.0.1",
-    .timeout = 5_000,
+    .listen = .{ .address = "127.0.0.1", .port = 8080 },
+    .limits = .{ .timeout = 5_000 },
 }, router, {});
 ```
+
+**`listen`**: where the server accepts connections.
+
+| Field        | Default     | Description                                                                     |
+|--------------|-------------|---------------------------------------------------------------------------------|
+| `address`    | `"0.0.0.0"` | IPv4 address to listen on.                                                      |
+| `port`       | `2500`      | Port to listen on.                                                              |
+| `backlog`    | `256`       | Maximum number of pending connections.                                          |
+| `reuse_port` | `true`      | Linux only: each event loop gets its own listener on the port (`SO_REUSEPORT`). |
+
+**`workers`**: the processes and threads that serve requests.
+
+| Field             | Default   | Description                                                                                                           |
+|-------------------|-----------|-----------------------------------------------------------------------------------------------------------------------|
+| `processes`       | CPU cores | Worker processes, restarted when they crash. `0` runs the event loops in-process (tests, debugging).                  |
+| `threads`         | `1`       | Event loops (threads) per worker process. `null` is the number of CPU cores.                                          |
+| `offload_threads` | CPU cores | Threads per process that run [offloaded](#offloading-blocking-and-cpu-heavy-work) work. They start as work arrives.   |
+| `pool_size`       | `256`     | Objects (buffers, requests, responses, ...) preallocated per pool of each event loop. The pools grow as needed.       |
+
+**`limits`**: what a client may do.
+
+| Field              | Default                                                    | Description                                                                                                                  |
+|--------------------|------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------|
+| `timeout`          | `15000`                                                    | Milliseconds a connection may stay idle, or a handler may run, before the client gets a `408` (and the handler is canceled). |
+| `max_connections`  | `1024`                                                     | Open connections per event loop.                                                                                             |
+| `max_payload_size` | `1048576`                                                  | Largest accepted request body, in bytes. Larger bodies get a `413`. Routes can override it.                                  |
+| `allowed_methods`  | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS` | Requests with any other method get a `405`.                                                                                  |
+
+**`handlers`**: how handlers run.
+
+| Field             | Default  | Description                                                                                                                                                       |
+|-------------------|----------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `stack_size`      | `262144` | Stack size of each handler task, in bytes. On Linux and macOS it is only committed as it is used.                                                                 |
+| `stall_threshold` | `100`    | Milliseconds a handler may run without waiting through its `io` before a warning names its route (see [Handlers and std.Io](#handlers-and-stdio)). `null` turns it off. |
 
 ## Stopping the server
 

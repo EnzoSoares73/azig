@@ -219,7 +219,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             self.* = undefined;
         }
 
-        /// Runs the server (see `Config.num_workers`). Blocks until `stop()` is called (from any
+        /// Runs the server (see `Config.workers`). Blocks until `stop()` is called (from any
         /// thread) and every connection and in-flight request has wound down. Fails if a loop
         /// cannot be set up or the address cannot be bound.
         pub fn start(self: *Self) WorkerError!void {
@@ -248,7 +248,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             }
 
             // Shared by this process's workers; its threads start lazily.
-            var offload_pool: OffloadPool = .init(self.allocator, self.config.offload_threads orelse cpuCount());
+            var offload_pool: OffloadPool = .init(self.allocator, self.config.workers.offload_threads orelse cpuCount());
             defer offload_pool.deinit();
             self.offload_pool = &offload_pool;
             defer self.offload_pool = null;
@@ -317,8 +317,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         }
 
         fn planFor(config: Config) Plan {
-            const threads = @max(1, config.threads orelse cpuCount());
-            const processes = config.num_workers orelse cpuCount();
+            const threads = @max(1, config.workers.threads orelse cpuCount());
+            const processes = config.workers.processes orelse cpuCount();
             if (processes == 0) return .{ .mode = .threads, .processes = 0, .threads = threads };
             if (!supervisor.supported) {
                 logger.warn("Worker processes are not supported on this platform, running every worker as a thread", .{});
@@ -1308,13 +1308,13 @@ test "routes are formatted as one message, without a trailing newline" {
     );
 }
 
-test "num_workers and threads select the mode" {
+test "workers.processes and workers.threads select the mode" {
     const TestServer = Server(void, void);
     const Plan = TestServer.Plan;
     const cpus = try std.Thread.getCpuCount();
-    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .num_workers = 0 }));
-    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .num_workers = 0, .threads = 0 }));
-    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = cpus }, TestServer.planFor(.{ .num_workers = 0, .threads = null }));
-    try testing.expectEqual(Plan{ .mode = .processes, .processes = 4, .threads = 2 }, TestServer.planFor(.{ .num_workers = 4, .threads = 2 }));
+    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .workers = .{ .processes = 0 } }));
+    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .workers = .{ .processes = 0, .threads = 0 } }));
+    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = cpus }, TestServer.planFor(.{ .workers = .{ .processes = 0, .threads = null } }));
+    try testing.expectEqual(Plan{ .mode = .processes, .processes = 4, .threads = 2 }, TestServer.planFor(.{ .workers = .{ .processes = 4, .threads = 2 } }));
     try testing.expectEqual(Plan{ .mode = .processes, .processes = cpus, .threads = 1 }, TestServer.planFor(.{}));
 }
