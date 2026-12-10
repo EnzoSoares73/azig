@@ -1,6 +1,6 @@
 const std = @import("std");
 const uv = @import("uv");
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 
 pub const std_options: std.Options = .{ .log_level = .warn };
 
@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 4) return error.InvalidArguments;
 
     const router: azig.Router = comptime .{ .handlers = &.{.get("", whoAmI)} };
-    var server = try azig.Server.init(std.heap.smp_allocator, .{ .listen_address = "127.0.0.1", .num_workers = 2, .threads = 1 }, router, {});
+    var server = try azig.Server(.{}).init(std.heap.smp_allocator, .{ .listen_address = "127.0.0.1", .num_workers = 2, .threads = 1 }, router, {});
     defer server.deinit();
     server.config.port = try std.fmt.parseInt(u16, args[1], 10);
     server.config.reuse_port = std.mem.eql(u8, args[2], "1");

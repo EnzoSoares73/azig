@@ -1,14 +1,14 @@
 //! The smallest server: "Hello, World!" on `GET /`. Run it with `zig build run-hello`.
 
 const std = @import("std");
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 
 pub fn main() !void {
     var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
-    var server = try azig.Server.init(allocator, .{}, .{ .handlers = &.{.get("/", onResponse)} }, {});
+    var server = try azig.Server(.{}).init(allocator, .{}, .{ .handlers = &.{.get("/", onResponse)} }, {});
     defer server.deinit();
     try server.start();
 }

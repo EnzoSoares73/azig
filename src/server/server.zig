@@ -5,9 +5,9 @@ const builtin = @import("builtin");
 const mem = std.mem;
 const uv = @import("uv");
 const Config = @import("../config.zig").Config;
-const GenericRequest = @import("../http/request.zig").GenericRequest;
+const Request = @import("../http/request.zig").Request;
 const Response = @import("../http/response.zig").Response;
-const GenericAction = @import("../routing/action.zig").GenericAction;
+const Action = @import("../routing/action.zig").Action;
 const suggested_buffer_size = @import("../constants.zig").suggested_buffer_size;
 const read_chunk_size = @import("../constants.zig").read_chunk_size;
 const ReusePool = @import("../pools/reuse_pool.zig").ReusePool;
@@ -15,7 +15,8 @@ const Fields = @import("../http/fields.zig").Fields;
 const errorToStatusCode = @import("../http/http_error.zig").errorToStatusCode;
 const HttpError = @import("../http/http_error.zig").HttpError;
 const toHttpError = @import("../http/http_error.zig").toHttpError;
-const GenericRouter = @import("../routing/router.zig").GenericRouter;
+const routing = @import("../routing/router.zig");
+const Router = routing.Router;
 const Params = @import("../routing/router.zig").Params;
 const util = @import("../util.zig");
 
@@ -40,7 +41,7 @@ const max_retained_buffer_size: usize = suggested_buffer_size;
 const linger_timeout_ms: u64 = 2000;
 
 pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
-    const Request = GenericRequest(RequestContext);
+    comptime checkRequestContext(RequestContext);
 
     // Requests are created and released only on the loop's own context, never by handler tasks.
     const RequestPool = ReusePool(Request);
@@ -68,15 +69,11 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         linger,
     };
 
-    const Action = GenericAction(AppContext, RequestContext);
-
-    const Router = GenericRouter(AppContext, RequestContext);
-
     return struct {
         allocator: mem.Allocator,
         config: Config = .{},
         app_context: if (AppContext == void) void else *AppContext,
-        routes: Router.Table,
+        routes: routing.Table,
 
         // `stop()` may run on any thread, so it only wakes loops through each `stop_signal`
         // (uv_async_send is libuv's only thread-safe call). `mutex` guards the fields below and
@@ -107,6 +104,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             /// Head + body length of the request being processed.
             request_len: usize,
             request: ?*Request,
+            /// The current request's context, for its middlewares and handler.
+            request_context: RequestContext,
             /// Set by the handler task in `process`, consumed in `afterProcess`.
             response: ?*Response,
             /// The handler task; non-null from dispatch until afterProcess, whatever the phase
@@ -143,7 +142,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             write_req_allocator: *WriteReqPool,
             state_allocator: *StatePool,
             app_context: *AppContext,
-            routes: Router.Table,
+            routes: routing.Table,
             lio: *Libuv,
             timeout: u64,
             max_connections: u32,
@@ -210,7 +209,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 .allocator = allocator,
                 .config = config,
                 .app_context = app_context,
-                .routes = Router.Compiled(router).table,
+                .routes = routing.Compiled(AppContext, RequestContext, router).table,
             };
         }
 
@@ -465,6 +464,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 .head_len = 0,
                 .request_len = 0,
                 .request = null,
+                .request_context = undefined,
                 .response = null,
                 .task = null,
                 .write_buf = .empty,
@@ -611,7 +611,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
             logger.debug("{s} {s}", .{ request.method, request.path });
 
-            handleCallback(ctx, request, response);
+            if (RequestContext != void) state.request_context = .{};
+            handleCallback(ctx, request, &state.request_context, response);
         }
 
         fn onStall(owner: ?*anyopaque, duration_ns: u64) void {
@@ -626,7 +627,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             logger.warn("A task blocked the event loop for {d}ms without waiting through its Io", .{ms});
         }
 
-        fn logRoutes(allocator: mem.Allocator, list: []const Router.RouteInfo) void {
+        fn logRoutes(allocator: mem.Allocator, list: []const routing.RouteInfo) void {
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(allocator);
             formatRoutes(allocator, &buf, list) catch {
@@ -636,7 +637,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             logger.info("{s}", .{buf.items});
         }
 
-        fn formatRoutes(allocator: mem.Allocator, buf: *std.ArrayList(u8), list: []const Router.RouteInfo) !void {
+        fn formatRoutes(allocator: mem.Allocator, buf: *std.ArrayList(u8), list: []const routing.RouteInfo) !void {
             try buf.appendSlice(allocator, "\n\tRoutes:");
             for (list) |route| {
                 const method = if (route.method) |m| @tagName(m) else "ANY";
@@ -644,12 +645,13 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             }
         }
 
-        fn handleCallback(ctx: *Context, request: *Request, response: *Response) void {
+        fn handleCallback(ctx: *Context, request: *Request, request_context: *RequestContext, response: *Response) void {
             const routes = ctx.routes;
             const method = std.meta.stringToEnum(std.http.Method, request.method);
             var action: Action = .{
                 .io = ctx.lio.io(),
-                .app_context = ctx.app_context,
+                .app_context = if (AppContext == void) undefined else ctx.app_context,
+                .request_context = if (RequestContext == void) undefined else request_context,
                 .index = 0,
                 .middleware_list = undefined,
                 .request = request,
@@ -669,7 +671,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 const miss = routes.miss(request.path);
                 action.middleware_list = miss.middlewares;
                 action.allow = miss.allow;
-                action.endpoint = Router.failWith(err);
+                action.endpoint = routing.failWith(err);
                 if (err == error.MethodNotAllowed) allow = miss.allow;
             }
 
@@ -1266,12 +1268,24 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
     };
 }
 
+/// Each request starts with a fresh `.{}`, so a handler never reads a context no middleware set.
+fn checkRequestContext(comptime T: type) void {
+    if (T == void) return;
+    const info = switch (@typeInfo(T)) {
+        .@"struct" => |s| s,
+        else => @compileError("RequestContext must be a struct, got " ++ @typeName(T)),
+    };
+    for (info.field_names, info.field_attrs) |name, attrs| {
+        if (attrs.default_value_ptr == null)
+            @compileError("RequestContext field '" ++ name ++ "' needs a default value: each request starts with " ++ @typeName(T) ++ "{}");
+    }
+}
+
 const testing = std.testing;
 
-fn routeListHandler(_: std.Io, _: *GenericRequest(void), _: *Response) !void {}
+fn routeListHandler(_: std.Io, _: *Request, _: *Response) !void {}
 
 test "routes are formatted as one message, without a trailing newline" {
-    const Router = GenericRouter(void, void);
     const router: Router = comptime .{
         .handlers = &.{
             .get("/users", routeListHandler),
@@ -1285,7 +1299,7 @@ test "routes are formatted as one message, without a trailing newline" {
     };
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
-    try Server(void, void).formatRoutes(testing.allocator, &buf, Router.Compiled(router).list ++ &[_]Router.RouteInfo{
+    try Server(void, void).formatRoutes(testing.allocator, &buf, routing.Compiled(void, void, router).list ++ &[_]routing.RouteInfo{
         .{ .method = null, .path = "/any" },
     });
     try testing.expectEqualStrings(

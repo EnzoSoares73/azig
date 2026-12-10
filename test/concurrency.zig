@@ -6,7 +6,7 @@ const mem = std.mem;
 const testing = std.testing;
 const uv = @import("uv");
 const azig_lib = @import("azig");
-const azig = azig_lib.Azig(void, void);
+const azig = azig_lib;
 const Config = azig.Config;
 const Request = azig.Request;
 const Response = azig.Response;
@@ -31,7 +31,7 @@ test "slow handlers do not stall the server" {
         }
     }.handler;
 
-    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try azig.Server(.{}).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -91,7 +91,7 @@ test "offloaded handlers block a pool thread, not the event loop" {
         }
     };
 
-    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{
+    var server = try azig.Server(.{}).init(allocator, .{ .num_workers = 0, .port = 0 }, .{
         .middlewares = .of(.{handlers.middleware}),
         .handlers = &.{
             .on(.GET, "/busy", handlers.busy, .{ .config = .{ .offload = true } }),
@@ -145,7 +145,7 @@ test "handlers can run io.async tasks concurrently" {
         }
     }.handler;
 
-    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try azig.Server(.{}).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -178,7 +178,7 @@ test "a handler that exceeds the timeout is canceled" {
         }
     }.handler;
 
-    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try azig.Server(.{}).init(allocator, .{ .num_workers = 0, .port = 0, .timeout = 100 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -205,7 +205,7 @@ test "stop cancels the handlers still running" {
         }
     }.handler;
 
-    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try azig.Server(.{}).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -276,7 +276,7 @@ test "handlers query a TCP backend concurrently through io" {
         }
     }.handler;
 
-    var server = try azig.Server.init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
+    var server = try azig.Server(.{}).init(allocator, .{ .num_workers = 0, .port = 0 }, .{ .handlers = &.{.any("", handler)} }, {});
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -340,7 +340,7 @@ test "stop called before start makes start return with several threads" {
     const allocator = testing.allocator;
 
     inline for (.{ true, false }) |reuse_port| {
-        var server = try azig.Server.init(allocator, .{ .port = 0, .reuse_port = reuse_port, .num_workers = 0, .threads = 3 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
+        var server = try azig.Server(.{}).init(allocator, .{ .port = 0, .reuse_port = reuse_port, .num_workers = 0, .threads = 3 }, .{ .handlers = &.{.any("", echoPathAndBody)} }, {});
         defer server.deinit();
         server.stop();
         // Would block forever if any worker missed the early stop request.
@@ -352,7 +352,7 @@ fn expectSpreadAcrossWorkers(comptime config: Config) !void {
     const allocator = testing.allocator;
 
     var app: WorkerTestApp = .{};
-    const TestServer = azig_lib.Azig(WorkerTestApp, void).Server;
+    const TestServer = azig_lib.Server(.{ .AppContext = WorkerTestApp });
     var server = try TestServer.init(allocator, config, .{ .handlers = &.{.any("", WorkerTestApp.handle)} }, &app);
     defer server.deinit();
     var running = try startServer(&server);

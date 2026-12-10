@@ -41,14 +41,14 @@ exe.root_module.addImport("azig", azig);
 
 ```zig
 const std = @import("std");
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 
 pub fn main() !void {
     var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
-    var server = try azig.Server.init(allocator, .{}, .{ .handlers = &.{.get("/", hello)} }, {});
+    var server = try azig.Server(.{}).init(allocator, .{}, .{ .handlers = &.{.get("/", hello)} }, {});
     defer server.deinit();
 
     try server.start();
@@ -85,21 +85,23 @@ A parameter the server cannot fill fails the build, naming the route: `GET /user
 
 ## Contexts
 
-`azig.Azig(AppContext, RequestContext)` takes two context types; use `void` for the ones you don't need.
+`azig.Server` takes the two context types, `AppContext` and `RequestContext`; leave out the ones
+you don't need: `azig.Server(.{})` has none.
 
 The **app context** is shared by every request, for database pools or other shared resources. It is
 passed to `Server.init`, and handlers take it as `*AppContext`. It must be thread-safe when the
 server runs several threads, or [offloads](#offloading-blocking-and-cpu-heavy-work) handlers.
 
 The **request context** belongs to one request. Middlewares usually fill it in (the current user,
-a request ID, ...), and handlers take it as `*RequestContext`.
+a request ID, ...), and handlers take it as `*RequestContext`. It must be a struct whose fields all
+have default values: each request starts with `RequestContext{}`.
 
 ```zig
 const std = @import("std");
-const azig = @import("azig").Azig(AppContext, RequestContext);
+const azig = @import("azig");
 
 const AppContext = struct { greeting: []const u8 };
-const RequestContext = struct { user: []const u8 };
+const RequestContext = struct { user: []const u8 = "" };
 
 pub fn main() !void {
     var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
@@ -108,7 +110,7 @@ pub fn main() !void {
 
     var app_context: AppContext = .{ .greeting = "Hello" };
 
-    var server = try azig.Server.init(allocator, .{}, .{
+    var server = try azig.Server(.{ .AppContext = AppContext, .RequestContext = RequestContext }).init(allocator, .{}, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
     }, &app_context);
@@ -170,7 +172,7 @@ takes the handler's own `middlewares` and `config`:
 
 ```zig
 const std = @import("std");
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 
 const router: azig.Router = .{
     .middlewares = .of(.{logRequest}),
@@ -194,7 +196,7 @@ pub fn main() !void {
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
-    var server = try azig.Server.init(allocator, .{}, router, {});
+    var server = try azig.Server(.{}).init(allocator, .{}, router, {});
     defer server.deinit();
     try server.start();
 }
@@ -349,7 +351,7 @@ handler typed. azig re-exports the library, so there is nothing else to install:
 
 ```zig
 const std = @import("std");
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 const sv = @import("azig").schema_validator;
 
 const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
@@ -569,7 +571,7 @@ Offloaded code runs in parallel with the loop and with other offloaded code:
 | `reuse_port`       | `true`                                           | Linux only: each event loop gets its own listener on the port (`SO_REUSEPORT`).                         |
 
 ```zig
-var server = try azig.Server.init(allocator, .{
+var server = try azig.Server(.{}).init(allocator, .{
     .port = 8080,
     .listen_address = "127.0.0.1",
     .timeout = 5_000,
@@ -583,16 +585,17 @@ connections have been closed
 
 ```zig
 const std = @import("std");
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 
 pub fn main() !void {
     var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
-    var server = try azig.Server.init(allocator, .{}, .{ .handlers = &.{.get("/", hello)} }, {});
+    const Server = azig.Server(.{});
+    var server = try Server.init(allocator, .{}, .{ .handlers = &.{.get("/", hello)} }, {});
     defer server.deinit();
-    const thread = try std.Thread.spawn(.{}, azig.Server.start, .{&server});
+    const thread = try std.Thread.spawn(.{}, Server.start, .{&server});
 
     // ...later
     server.stop();

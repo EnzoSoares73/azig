@@ -3,7 +3,7 @@
 const std = @import("std");
 const mem = std.mem;
 const testing = std.testing;
-const GenericRequest = @import("request.zig").GenericRequest;
+const Request = @import("request.zig").Request;
 const HttpError = @import("http_error.zig").HttpError;
 
 const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
@@ -13,7 +13,7 @@ test "Request initialization and cleanup" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
 
     try testing.expect(request.body == null);
 
@@ -25,7 +25,7 @@ test "parse simple GET request" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
 
     const request_raw: []const u8 =
         "GET /index.html HTTP/1.1\r\n" ++
@@ -53,7 +53,7 @@ test "parse POST request with body" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
 
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
@@ -83,7 +83,7 @@ test "header name capitalization" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -109,7 +109,7 @@ test "invalid request format" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
 
     try testing.expectError(HttpError.BadRequest, request.parseRequest(try allocator.dupe(u8, "GET HTTP/1.1\r\n\r\n"), test_allowed_methods));
 
@@ -125,7 +125,7 @@ test "request with multiple headers" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -153,7 +153,7 @@ test "request with empty headers" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
 
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
@@ -176,7 +176,7 @@ test "request with query parameters" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
 
     const request_raw =
         "GET /path?param1=value1&param2=value2&flag HTTP/1.1\r\n" ++
@@ -197,14 +197,14 @@ test "request with query parameters" {
     request.deinit();
 }
 
-fn parseTargetForTest(request: *GenericRequest(void), buf: []u8, comptime target: []const u8) !void {
+fn parseTargetForTest(request: *Request, buf: []u8, comptime target: []const u8) !void {
     const raw = "GET " ++ target ++ " HTTP/1.1\r\nHost: example.com\r\n\r\n";
     @memcpy(buf[0..raw.len], raw);
     try request.parseRequest(buf[0..raw.len], test_allowed_methods);
 }
 
 test "path and query parameters are percent-decoded" {
-    var request = GenericRequest(void).init(testing.allocator);
+    var request = Request.init(testing.allocator);
     defer request.deinit();
 
     const raw = try testing.allocator.dupe(u8, "GET /caf%C3%A9/a+b%20c?na%6De=John+Doe%21&a%26b=1%3D2&%3F HTTP/1.1\r\nHost: example.com\r\n\r\n");
@@ -220,7 +220,7 @@ test "path and query parameters are percent-decoded" {
 
 test "malformed percent-encoding is rejected" {
     inline for (.{ "/a%zz", "/a%4", "/a%", "/?q=%G1", "/?q=1%", "/?%=1" }) |target| {
-        var request = GenericRequest(void).init(testing.allocator);
+        var request = Request.init(testing.allocator);
         defer request.deinit();
         var buf: [128]u8 = undefined;
         try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, target));
@@ -228,13 +228,13 @@ test "malformed percent-encoding is rejected" {
 }
 
 test "an encoded slash in the path is rejected, but not in the query" {
-    var request = GenericRequest(void).init(testing.allocator);
+    var request = Request.init(testing.allocator);
     defer request.deinit();
     var buf: [128]u8 = undefined;
     try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, "/files/a%2Fb"));
     try testing.expectError(HttpError.BadRequest, parseTargetForTest(&request, &buf, "/files/a%2fb"));
 
-    var ok = GenericRequest(void).init(testing.allocator);
+    var ok = Request.init(testing.allocator);
     defer ok.deinit();
     try parseTargetForTest(&ok, &buf, "/files?p=a%2Fb");
     try testing.expectEqualStrings("a/b", ok.query_params.get("p").?);
@@ -245,7 +245,7 @@ test "test basic chunked body parsing" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -276,7 +276,7 @@ test "test with empty chunk in the middle" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -305,7 +305,7 @@ test "test with decimal chunk size" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -332,7 +332,7 @@ test "test with missing terminating chunk" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -357,7 +357,7 @@ test "test with invalid chunk size" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -382,7 +382,7 @@ test "test with chunk size too large (would go beyond end of body)" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -407,7 +407,7 @@ test "test with missing CRLF after chunk data" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -432,7 +432,7 @@ test "test with content after final chunk" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -458,7 +458,7 @@ fn testBodyLength(head: []const u8, data: []const u8) !?usize {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const mutable_head = try allocator.dupe(u8, head);
@@ -552,14 +552,12 @@ test "bodyLength without Content-Length or Transfer-Encoding is zero, even with 
 }
 
 test "headLength waits for the empty line" {
-    const Request = GenericRequest(void);
     try testing.expectEqual(@as(?usize, null), Request.headLength("GET / HTTP/1.1\r\nHost: exa"));
     try testing.expectEqual(@as(?usize, null), Request.headLength("GET / HTTP/1.1\r\nHost: example.com\r\n"));
     try testing.expectEqual(@as(?usize, next_request.len), Request.headLength(next_request ++ "GET"));
 }
 
 test "headLength edge cases" {
-    const Request = GenericRequest(void);
     try testing.expectEqual(@as(?usize, null), Request.headLength(""));
     try testing.expectEqual(@as(?usize, null), Request.headLength("\n"));
     try testing.expectEqual(@as(?usize, null), Request.headLength("\r\n\r"));
@@ -586,7 +584,7 @@ fn testParse(raw: []const u8) !void {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     try request.parseRequest(try allocator.dupe(u8, raw), test_allowed_methods);
@@ -603,7 +601,7 @@ test "parseRequest keeps every value of other repeated headers, in order" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nAccept: text/html\r\naccept: application/json\r\n\r\n";
@@ -630,7 +628,7 @@ test "isKeepAlive with keep-alive header" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -651,7 +649,7 @@ test "isKeepAlive with close header" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -672,7 +670,7 @@ test "isKeepAlive with no Connection header" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -692,7 +690,7 @@ test "isKeepAlive with mixed case Connection header" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -713,7 +711,7 @@ test "host validation with valid IP address" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -731,7 +729,7 @@ test "host validation with valid IP address and port" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -749,7 +747,7 @@ test "host validation with valid domain name" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -767,7 +765,7 @@ test "host validation with valid domain name and subdomain" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -785,7 +783,7 @@ test "host validation with valid domain name and port" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -803,7 +801,7 @@ test "host validation with domain containing hyphens" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -821,7 +819,7 @@ test "host validation with invalid domain starting with hyphen" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -839,7 +837,7 @@ test "host validation with invalid domain ending with hyphen" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -857,7 +855,7 @@ test "host validation with invalid domain containing invalid character" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -875,7 +873,7 @@ test "host validation with empty host" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -893,7 +891,7 @@ test "validate method function with invalid method" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var request = GenericRequest(void).init(allocator);
+    var request = Request.init(allocator);
     defer request.deinit();
 
     const request_raw =
@@ -907,7 +905,7 @@ test "validate method function with invalid method" {
 }
 
 fn parseFormOf(arena: std.mem.Allocator, head_and_body: []const u8) !@import("form.zig").FormData {
-    var request = GenericRequest(void).init(arena);
+    var request = Request.init(arena);
     try request.parseRequest(try arena.dupe(u8, head_and_body), test_allowed_methods);
     return request.parseForm(arena, .{});
 }
@@ -995,7 +993,7 @@ test "parseForm maps failures to HTTP errors" {
     try testing.expectError(HttpError.BadRequest, parseFormOf(a, head ++ "Content-Type: application/x-www-form-urlencoded\r\nContent-Type: text/plain\r\n\r\na=1"));
     try testing.expectError(HttpError.BadRequest, parseFormOf(a, head ++ "Content-Type: application/x-www-form-urlencoded\r\n\r\na=%G0"));
 
-    var request = GenericRequest(void).init(a);
+    var request = Request.init(a);
     try request.parseRequest(try a.dupe(u8, head ++ "Content-Type: application/x-www-form-urlencoded\r\n\r\na=1&b=2"), test_allowed_methods);
     try testing.expectError(HttpError.PayloadTooLarge, request.parseForm(a, .{ .max_parts = 1 }));
 }

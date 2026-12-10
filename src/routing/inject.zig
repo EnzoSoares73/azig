@@ -6,10 +6,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sv = @import("schema_validator");
 const Response = @import("../http/response.zig").Response;
-const GenericRequest = @import("../http/request.zig").GenericRequest;
+const Request = @import("../http/request.zig").Request;
 const HttpError = @import("../http/http_error.zig").HttpError;
 const negotiation = @import("../http/negotiation.zig");
-const GenericAction = @import("action.zig").GenericAction;
+const Action = @import("action.zig").Action;
 const RouteConfig = @import("router.zig").RouteConfig;
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const libuv_io = @import("../io/libuv.zig");
@@ -406,9 +406,6 @@ pub fn configFor(comptime f: anytype, comptime middlewares: anytype, comptime co
 }
 
 pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
-    const Request = GenericRequest(RequestContext);
-    const Action = GenericAction(AppContext, RequestContext);
-
     return struct {
         /// False when the request was rejected; the response then holds the 400 or 422.
         fn extractAll(comptime params: []const type, store: *Store(params), action: Action) !bool {
@@ -456,9 +453,9 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                 } else if (comptime T == *Response) {
                     args[i] = action.response;
                 } else if (comptime AppContext != void and T == *AppContext) {
-                    args[i] = action.app_context;
+                    args[i] = @ptrCast(@alignCast(action.app_context));
                 } else if (comptime RequestContext != void and T == *RequestContext) {
-                    args[i] = &action.request.context;
+                    args[i] = @ptrCast(@alignCast(action.request_context));
                 } else if (comptime T == Action) {
                     if (is_handler) @compileError(where ++ ": only middlewares can take an Action, to call next");
                     args[i] = action;
@@ -546,8 +543,8 @@ const testing = std.testing;
 const form_schema = @import("form_schema.zig");
 const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
 const TestContext = struct { user: u32 = 0 };
-const TestRequest = GenericRequest(TestContext);
-const TestAction = GenericAction(void, TestContext);
+const TestRequest = Request;
+const TestAction = Action;
 const TestInjector = Injector(void, TestContext);
 
 const Search = sv.Schema(.{
@@ -561,13 +558,14 @@ const Harness = struct {
     arena: std.heap.ArenaAllocator,
     request: TestRequest,
     response: Response,
+    context: TestContext,
 
     fn run(self: *Harness, endpoint: TestAction.Fn, raw: []const u8, id: ?[]const u8, body: ?[]const u8) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
         self.response = Response.init(allocator);
         self.request = TestRequest.init(allocator);
-        self.request.context = .{};
+        self.context = .{};
         try self.request.parseRequest(try allocator.dupe(u8, raw), test_allowed_methods);
         if (id) |v| {
             self.request.path_params.fields[0] = .{ .name = "id", .value = v };
@@ -578,7 +576,7 @@ const Harness = struct {
             .io = testing.io,
             .request = &self.request,
             .response = &self.response,
-            .app_context = undefined,
+            .request_context = &self.context,
             .middleware_list = &.{},
             .endpoint = endpoint,
         };
@@ -602,8 +600,8 @@ const Rename = struct {
         try action.next();
     }
 
-    fn handler(query: Query(Search), path: Path(UserPath), body: Body(NewName), request: *TestRequest) !void {
-        var s: Seen = .{ .page = query.page, .id = path.id, .name = undefined, .name_len = body.name.len, .user = request.context.user };
+    fn handler(query: Query(Search), path: Path(UserPath), body: Body(NewName), context: *TestContext) !void {
+        var s: Seen = .{ .page = query.page, .id = path.id, .name = undefined, .name_len = body.name.len, .user = context.user };
         @memcpy(s.name[0..s.name_len], body.name);
         seen = s;
         try testing.expectEqualStrings("zig", query.q);
@@ -762,7 +760,6 @@ test "router middlewares extract their own parameters" {
         .io = testing.io,
         .request = &h.request,
         .response = &h.response,
-        .app_context = undefined,
         .middleware_list = &.{TestInjector.middleware(S.mw)},
         .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id"),
     };
@@ -778,7 +775,7 @@ test "router middlewares extract their own parameters" {
 test "handlers and middlewares get the app context" {
     const App = struct { hits: u32 = 0 };
     const S = struct {
-        fn mw(app: *App, path: Path(UserPath), action: GenericAction(App, void)) !void {
+        fn mw(app: *App, path: Path(UserPath), action: Action) !void {
             app.hits += path.id;
             try action.next();
         }
@@ -790,11 +787,11 @@ test "handlers and middlewares get the app context" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var response = Response.init(arena.allocator());
-    var request = GenericRequest(void).init(arena.allocator());
+    var request = Request.init(arena.allocator());
     try request.parseRequest(try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
     request.path_params.fields[0] = .{ .name = "id", .value = "4" };
     request.path_params.len = 1;
-    const action: GenericAction(App, void) = .{
+    const action: Action = .{
         .io = testing.io,
         .request = &request,
         .response = &response,

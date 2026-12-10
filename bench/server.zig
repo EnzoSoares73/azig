@@ -2,7 +2,7 @@
 //! from build options (`zig build bench -Dbench-workers=4 ...`), since `Config` is comptime.
 
 const std = @import("std");
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 const options = @import("bench_options");
 
 pub const std_options: std.Options = .{ .log_level = .info };
@@ -17,7 +17,7 @@ pub fn main() !void {
         .threads = options.threads,
     };
 
-    var server = try azig.Server.init(std.heap.smp_allocator, config, router, {});
+    var server = try azig.Server(.{}).init(std.heap.smp_allocator, config, router, {});
     defer server.deinit();
     try server.start();
 }

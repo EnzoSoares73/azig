@@ -1,8 +1,8 @@
 const std = @import("std");
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const Response = @import("../http/response.zig").Response;
-const GenericRequest = @import("../http/request.zig").GenericRequest;
-const GenericAction = @import("../routing/action.zig").GenericAction;
+const Request = @import("../http/request.zig").Request;
+const Action = @import("../routing/action.zig").Action;
 
 pub const CorsOptions = struct {
     origins: []const []const u8 = &.{"*"},
@@ -14,13 +14,7 @@ pub const CorsOptions = struct {
 };
 
 /// This should be the first middleware
-pub fn CorsMiddleware(
-    comptime AppContext: type,
-    comptime RequestContext: type,
-    comptime opts: CorsOptions,
-) GenericAction(AppContext, RequestContext).Fn {
-    const Action = GenericAction(AppContext, RequestContext);
-
+pub fn CorsMiddleware(comptime opts: CorsOptions) Action.Fn {
     const Cors = struct {
         const wildcard = for (opts.origins) |o| {
             if (std.mem.eql(u8, o, "*")) break true;
@@ -92,8 +86,8 @@ pub fn CorsMiddleware(
 const testing = std.testing;
 const test_allowed_methods: []const []const u8 = &.{ "GET", "PUT", "OPTIONS" };
 
-const TestRequest = GenericRequest(void);
-const TestAction = GenericAction(void, void);
+const TestRequest = Request;
+const TestAction = Action;
 
 const Harness = struct {
     arena: std.heap.ArenaAllocator,
@@ -120,7 +114,6 @@ const Harness = struct {
             .request = &self.request,
             .response = &self.response,
             .index = 0,
-            .app_context = undefined,
             .middleware_list = &.{middleware},
             .endpoint = endpoint,
             .allow = allow,
@@ -148,7 +141,7 @@ const preflight_raw =
 
 test "preflight from a listed origin is answered without reaching the handler" {
     var h: Harness = undefined;
-    try h.run(CorsMiddleware(void, void, .{ .origins = &.{"https://app.example.com"}, .credentials = true, .max_age = 300 }), preflight_raw, "GET, HEAD, PUT");
+    try h.run(CorsMiddleware(.{ .origins = &.{"https://app.example.com"}, .credentials = true, .max_age = 300 }), preflight_raw, "GET, HEAD, PUT");
     defer h.deinit();
 
     try testing.expect(!h.called);
@@ -163,7 +156,7 @@ test "preflight from a listed origin is answered without reaching the handler" {
 
 test "preflight uses the configured header list and the wildcard origin" {
     var h: Harness = undefined;
-    try h.run(CorsMiddleware(void, void, .{ .allow_headers = &.{ "Content-Type", "X-Id" }, .max_age = null }), preflight_raw, "GET, HEAD, PUT");
+    try h.run(CorsMiddleware(.{ .allow_headers = &.{ "Content-Type", "X-Id" }, .max_age = null }), preflight_raw, "GET, HEAD, PUT");
     defer h.deinit();
 
     try testing.expectEqualStrings("*", h.header("Access-Control-Allow-Origin").?);
@@ -175,7 +168,7 @@ test "preflight uses the configured header list and the wildcard origin" {
 
 test "preflight from an unlisted origin gets no CORS headers" {
     var h: Harness = undefined;
-    try h.run(CorsMiddleware(void, void, .{ .origins = &.{"https://other.example.com"} }), preflight_raw, "GET, HEAD, PUT");
+    try h.run(CorsMiddleware(.{ .origins = &.{"https://other.example.com"} }), preflight_raw, "GET, HEAD, PUT");
     defer h.deinit();
 
     try testing.expect(h.called);
@@ -185,7 +178,7 @@ test "preflight from an unlisted origin gets no CORS headers" {
 
 test "preflight to an unknown path is left to the router" {
     var h: Harness = undefined;
-    try h.run(CorsMiddleware(void, void, .{}), preflight_raw, "");
+    try h.run(CorsMiddleware(.{}), preflight_raw, "");
     defer h.deinit();
 
     try testing.expect(h.called);
@@ -195,7 +188,7 @@ test "preflight to an unknown path is left to the router" {
 test "cross-origin request gets CORS headers and reaches the handler" {
     var h: Harness = undefined;
     try h.run(
-        CorsMiddleware(void, void, .{ .origins = &.{"https://app.example.com"}, .expose_headers = &.{"X-Total"} }),
+        CorsMiddleware(.{ .origins = &.{"https://app.example.com"}, .expose_headers = &.{"X-Total"} }),
         "GET /v1/api HTTP/1.1\r\nHost: example.com\r\nOrigin: https://app.example.com\r\n\r\n",
         "GET, HEAD, PUT",
     );
@@ -211,12 +204,12 @@ test "cross-origin request gets CORS headers and reaches the handler" {
 
 test "plain OPTIONS and same-origin requests pass through" {
     var h: Harness = undefined;
-    try h.run(CorsMiddleware(void, void, .{}), "OPTIONS /v1/api HTTP/1.1\r\nHost: example.com\r\nOrigin: https://app.example.com\r\n\r\n", "GET, HEAD, PUT");
+    try h.run(CorsMiddleware(.{}), "OPTIONS /v1/api HTTP/1.1\r\nHost: example.com\r\nOrigin: https://app.example.com\r\n\r\n", "GET, HEAD, PUT");
     try testing.expect(h.called);
     try testing.expectEqual(@as(?[]const u8, null), h.header("Access-Control-Allow-Methods"));
     h.deinit();
 
-    try h.run(CorsMiddleware(void, void, .{}), "GET /v1/api HTTP/1.1\r\nHost: example.com\r\n\r\n", "GET, HEAD, PUT");
+    try h.run(CorsMiddleware(.{}), "GET /v1/api HTTP/1.1\r\nHost: example.com\r\n\r\n", "GET, HEAD, PUT");
     defer h.deinit();
     try testing.expect(h.called);
     try testing.expectEqual(@as(?[]const u8, null), h.header("Access-Control-Allow-Origin"));

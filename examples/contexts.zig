@@ -3,14 +3,14 @@
 //! Run it with `zig build run-contexts`, then: curl localhost:2500/ -H "X-User: ana"
 
 const std = @import("std");
-const azig = @import("azig").Azig(AppContext, RequestContext);
+const azig = @import("azig");
 
 const AppContext = struct {
     greeting: []const u8,
 };
 
 const RequestContext = struct {
-    user: []const u8,
+    user: []const u8 = "",
 };
 
 pub fn main() !void {
@@ -20,7 +20,7 @@ pub fn main() !void {
 
     var app_context: AppContext = .{ .greeting = "Hello" };
 
-    var server = try azig.Server.init(allocator, .{}, .{
+    var server = try azig.Server(.{ .AppContext = AppContext, .RequestContext = RequestContext }).init(allocator, .{}, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
     }, &app_context);

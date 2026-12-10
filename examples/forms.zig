@@ -5,7 +5,7 @@
 //!   curl localhost:2500/search -d "q=zig+http&page=2"
 
 const std = @import("std");
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 const sv = @import("azig").schema_validator;
 
 const Photo = azig.Form(.{
@@ -27,7 +27,7 @@ pub fn main() !void {
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
-    var server = try azig.Server.init(allocator, .{}, router, {});
+    var server = try azig.Server(.{}).init(allocator, .{}, router, {});
     defer server.deinit();
     try server.start();
 }

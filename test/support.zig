@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const mem = std.mem;
-const azig = @import("azig").Azig(void, void);
+const azig = @import("azig");
 
 /// Waits until the server is accepting connections and returns the port it is listening on.
 pub fn waitUntilListening(server: anytype) !u16 {
