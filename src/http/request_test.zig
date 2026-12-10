@@ -7,7 +7,7 @@ const http_request = @import("request.zig");
 const Request = http_request.Request;
 const HttpError = @import("http_error.zig").HttpError;
 
-const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
+const test_allowed_methods: []const std.http.Method = &.{ .GET, .POST, .PUT, .PATCH, .DELETE, .HEAD };
 
 test "Request initialization and cleanup" {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -38,7 +38,7 @@ test "parse simple GET request" {
     defer allocator.free(mutable_request);
     try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expectEqualStrings("GET", request.method);
+    try testing.expectEqual(.GET, request.method);
     try testing.expectEqualStrings("/index.html", request.path);
     try testing.expectEqualStrings("HTTP/1.1", request.version);
     try testing.expectEqual(@as(?[]const u8, null), request.body);
@@ -68,7 +68,7 @@ test "parse POST request with body" {
     defer allocator.free(mutable_request);
     try http_request.parseRequest(&request, mutable_request, test_allowed_methods);
 
-    try testing.expectEqualStrings("POST", request.method);
+    try testing.expectEqual(.POST, request.method);
     try testing.expectEqualStrings("/submit", request.path);
     try testing.expectEqualStrings("HTTP/1.1", request.version);
     try testing.expectEqualStrings("{\"key\": \"value\"}", request.body.?);

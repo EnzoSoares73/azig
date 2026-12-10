@@ -160,7 +160,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             timeout_list: std.DoublyLinkedList,
             linger_list: std.DoublyLinkedList,
             max_payload_size: u64,
-            allowed_methods: []const []const u8,
+            allowed_methods: []const std.http.Method,
         };
 
         pub const StartError = error{
@@ -591,7 +591,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 disarmDeadline(state);
                 if (response) |r| {
                     // HEAD: the GET response's headers (Content-Length included), no body.
-                    sendResponse(state, r, !mem.eql(u8, state.request.?.method, "HEAD"));
+                    sendResponse(state, r, state.request.?.method != .HEAD);
                 } else {
                     setResponseAndSend(state, 500, .close);
                 }
@@ -622,7 +622,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
             state.response = response;
 
-            logger.debug("{s} {s}", .{ request.method, request.path });
+            logger.debug("{t} {s}", .{ request.method, request.path });
 
             if (RequestContext != void) state.request_context = .{};
             handleCallback(ctx, request, &state.request_context, response);
@@ -633,7 +633,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             if (owner) |arg| {
                 const state: *State = @ptrCast(@alignCast(arg));
                 if (state.request) |request| {
-                    logger.warn("{s} {s} blocked the event loop for {d}ms without waiting through its Io (every other request of this worker waited); consider azig.yield, azig.offload or `.offload = true`", .{ request.method, request.path, ms });
+                    logger.warn("{t} {s} blocked the event loop for {d}ms without waiting through its Io (every other request of this worker waited); consider azig.yield, azig.offload or `.offload = true`", .{ request.method, request.path, ms });
                     return;
                 }
             }
@@ -660,7 +660,6 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
         fn handleCallback(ctx: *Context, request: *Request, request_context: *RequestContext, response: *Response) void {
             const routes = ctx.routes;
-            const method = std.meta.stringToEnum(std.http.Method, request.method);
             var action: Next = .{
                 .io = ctx.lio.io(),
                 .request = request,
@@ -674,11 +673,11 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
             };
             var allow: []const u8 = "";
 
-            if (routes.match(method, request.path, &request.path_params)) |entry| {
+            if (routes.match(request.method, request.path, &request.path_params)) |entry| {
                 action.chain.middleware_list = entry.middlewares;
                 action.chain.endpoint = entry.endpoint;
                 action.chain.allow = entry.allow;
-                response.status_code = @backingInt(entry.config.status);
+                response.status = entry.config.status;
                 action.chain.config = &entry.config;
             } else |err| {
                 // The middlewares still run.
@@ -709,7 +708,6 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         // Rebases a parsed head's slices after the read buffer moved. The old buffer is already
         // freed: only its addresses are used.
         fn transferBufferSlices(request: *Request, old_buffer: []u8, new_buffer: []u8) void {
-            request.method = transferBufferSlice(old_buffer, @constCast(request.method), new_buffer);
             request.path = transferBufferSlice(old_buffer, @constCast(request.path), new_buffer);
             request.version = transferBufferSlice(old_buffer, @constCast(request.version), new_buffer);
             if (request.body) |body| {
@@ -858,9 +856,8 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         /// buffer grows, so the real match happens once the body is in (handleCallback).
         fn payloadLimit(ctx: *Context, request: *Request) u64 {
             if (!ctx.routes.has_payload_limits or !declaresBody(request)) return ctx.max_payload_size;
-            const method = std.meta.stringToEnum(std.http.Method, request.method);
             var params: Params = .{};
-            const entry = ctx.routes.match(method, request.path, &params) catch return ctx.max_payload_size;
+            const entry = ctx.routes.match(request.method, request.path, &params) catch return ctx.max_payload_size;
             return entry.config.max_payload_size orelse ctx.max_payload_size;
         }
 

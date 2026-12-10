@@ -5,7 +5,7 @@ const testing = std.testing;
 const http_header = @import("header.zig");
 
 pub const Response = struct {
-    status_code: u16,
+    status: std.http.Status,
     headers: Fields,
     body: ?[]const u8,
     /// Freed when the response is done; a reused response keeps up to `retained_arena_bytes`.
@@ -28,14 +28,16 @@ pub const Response = struct {
         try self.headers.put(name, value);
     }
 
-    pub fn allocator(self: *Response) mem.Allocator {
-        return self.arena.allocator();
-    }
-
     pub fn print(self: *Response, comptime format: []const u8, args: anytype) !void {
-        self.body = try std.fmt.allocPrint(self.allocator(), format, args);
+        self.body = try std.fmt.allocPrint(arenaAllocator(self), format, args);
     }
 };
+
+/// The request's arena, freed once the response has been sent. Handlers take it as a
+/// `std.mem.Allocator` parameter.
+pub fn arenaAllocator(self: *Response) mem.Allocator {
+    return self.arena.allocator();
+}
 
 const retained_arena_bytes = 64 * 1024;
 
@@ -43,7 +45,7 @@ pub fn init(allocator: mem.Allocator) Response {
     return Response{
         .body = null,
         .headers = Fields.init(allocator),
-        .status_code = 200,
+        .status = .ok,
         .arena = std.heap.ArenaAllocator.init(allocator),
     };
 }
@@ -53,7 +55,7 @@ pub fn reset(self: *Response) void {
     self.headers.reset();
     _ = self.arena.reset(.{ .retain_with_limit = retained_arena_bytes });
     self.body = null;
-    self.status_code = 200;
+    self.status = .ok;
     self.content_type = null;
 }
 
@@ -97,9 +99,9 @@ pub fn serializeInto(self: *Response, allocator: std.mem.Allocator, out: *std.Ar
 fn calculateSerializedSize(self: *Response, send_body: bool) !usize {
     var size: usize = 0;
 
-    const status_text = reasonPhrase(self.status_code);
+    const status_text = reasonPhrase(self.status);
     size += "HTTP/1.1 ".len;
-    size += std.fmt.count("{d}", .{self.status_code});
+    size += std.fmt.count("{d}", .{@backingInt(self.status)});
     size += " ".len;
     size += status_text.len;
     size += "\r\n".len;
@@ -138,8 +140,8 @@ fn calculateSerializedSize(self: *Response, send_body: bool) !usize {
 
 fn writeToStream(self: *Response, writer: *std.Io.Writer, send_body: bool) !void {
     try writer.print("HTTP/1.1 {d} {s}\r\n", .{
-        self.status_code,
-        reasonPhrase(self.status_code),
+        @backingInt(self.status),
+        reasonPhrase(self.status),
     });
 
     for (self.headers.items()) |field| {
@@ -160,8 +162,7 @@ fn writeToStream(self: *Response, writer: *std.Io.Writer, send_body: bool) !void
     }
 }
 
-fn reasonPhrase(code: u16) []const u8 {
-    const status: std.http.Status = @fromBackingInt(std.math.cast(u10, code) orelse return "Unknown");
+fn reasonPhrase(status: std.http.Status) []const u8 {
     return status.phrase() orelse "Unknown";
 }
 
@@ -177,7 +178,7 @@ fn implicitContentType(self: *const Response) ?[]const u8 {
 
 pub fn setResponseError(self: *Response, code: u16) void {
     self.body = null;
-    self.status_code = code;
+    self.status = @fromBackingInt(@as(u10, @intCast(code)));
 }
 
 test "Response initialization and cleanup" {
@@ -187,7 +188,7 @@ test "Response initialization and cleanup" {
 
     var response = init(allocator);
 
-    try testing.expectEqual(@as(u16, 200), response.status_code);
+    try testing.expectEqual(200, @backingInt(response.status));
     try testing.expectEqual(@as(?[]const u8, null), response.body);
     try testing.expectEqual(@as(usize, 0), response.headers.count());
 
@@ -262,25 +263,20 @@ test "Response status code strings" {
 
     var response = init(allocator);
 
-    response.status_code = 200;
+    response.status = .ok;
     const ok_str = try toString(&response, allocator, true);
     defer allocator.free(ok_str);
     try testing.expect(mem.startsWith(u8, ok_str, "HTTP/1.1 200 OK\r\n"));
 
-    response.status_code = 404;
+    response.status = .not_found;
     const not_found_str = try toString(&response, allocator, true);
     defer allocator.free(not_found_str);
     try testing.expect(mem.startsWith(u8, not_found_str, "HTTP/1.1 404 Not Found\r\n"));
 
-    response.status_code = 999;
+    response.status = @fromBackingInt(999);
     const unknown_str = try toString(&response, allocator, true);
     defer allocator.free(unknown_str);
     try testing.expect(mem.startsWith(u8, unknown_str, "HTTP/1.1 999 Unknown\r\n"));
-
-    response.status_code = 2000;
-    const out_of_range_str = try toString(&response, allocator, true);
-    defer allocator.free(out_of_range_str);
-    try testing.expect(mem.startsWith(u8, out_of_range_str, "HTTP/1.1 2000 Unknown\r\n"));
 
     deinit(&response);
 }
@@ -410,14 +406,14 @@ test "Response reset clears everything set by the previous request" {
     defer deinit(&response);
 
     try response.addHeader("X-Old", "1");
-    response.body = try response.allocator().dupe(u8, "old body");
-    response.status_code = 404;
+    response.body = try arenaAllocator(&response).dupe(u8, "old body");
+    response.status = .not_found;
 
     reset(&response);
 
     try testing.expectEqual(@as(usize, 0), response.headers.count());
     try testing.expectEqual(@as(?[]const u8, null), response.body);
-    try testing.expectEqual(@as(u16, 200), response.status_code);
+    try testing.expectEqual(200, @backingInt(response.status));
 }
 
 test "Response content_type is sent only with a body and without an explicit header" {

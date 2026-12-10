@@ -262,7 +262,7 @@ test "handlers query a TCP backend concurrently through io" {
     defer backend_thread.join();
 
     const handler = struct {
-        fn handler(io: std.Io, request: *Request, response: *Response) !void {
+        fn handler(io: std.Io, arena: std.mem.Allocator, request: *Request, response: *Response) !void {
             const stream = try slow_backend.address.connect(io, .{ .mode = .stream });
             defer stream.close(io);
             var write_buffer: [64]u8 = undefined;
@@ -272,7 +272,7 @@ test "handlers query a TCP backend concurrently through io" {
             var read_buffer: [64]u8 = undefined;
             var reader = stream.reader(io, &read_buffer);
             const rows = try reader.interface.takeDelimiterExclusive('\n');
-            response.body = try response.allocator().dupe(u8, rows);
+            response.body = try arena.dupe(u8, rows);
         }
     }.handler;
 

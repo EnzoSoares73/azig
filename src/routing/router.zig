@@ -1083,7 +1083,7 @@ test "router: consumes and produces are checked before the parameters" {
     defer arena.deinit();
     const raw = "PUT /x HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\nContent-Type: application/json\r\n\r\n";
     var request = http_request.init(arena.allocator());
-    try http_request.parseRequest(&request, try arena.allocator().dupe(u8, raw), &.{"PUT"});
+    try http_request.parseRequest(&request, try arena.allocator().dupe(u8, raw), &.{.PUT});
     request.body = "{\"name\": \"\"}";
     var response = http_response.init(arena.allocator());
     const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };

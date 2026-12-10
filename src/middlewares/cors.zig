@@ -54,7 +54,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
             if (!wildcard) try response.addHeader("Vary", "Origin");
 
             const origin = request.getHeader("Origin") orelse return action.run();
-            const preflight = std.mem.eql(u8, request.method, "OPTIONS") and
+            const preflight = request.method == .OPTIONS and
                 request.getHeader("Access-Control-Request-Method") != null;
 
             // Unknown path: let the router answer 404.
@@ -70,7 +70,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
                 return action.run();
             }
 
-            response.status_code = 204;
+            response.status = .no_content;
             try response.addHeader("Access-Control-Allow-Methods", action.chain.allow);
             if (allow_headers) |h| {
                 if (h.len > 0) try response.addHeader("Access-Control-Allow-Headers", h);
@@ -86,7 +86,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
 }
 
 const testing = std.testing;
-const test_allowed_methods: []const []const u8 = &.{ "GET", "PUT", "OPTIONS" };
+const test_allowed_methods: []const std.http.Method = &.{ .GET, .PUT, .OPTIONS };
 
 const TestRequest = Request;
 const TestAction = Next;
@@ -139,7 +139,7 @@ test "preflight from a listed origin is answered without reaching the handler" {
     defer h.deinit();
 
     try testing.expect(!h.called);
-    try testing.expectEqual(@as(u16, 204), h.response.status_code);
+    try testing.expectEqual(204, @backingInt(h.response.status));
     try testing.expectEqualStrings("https://app.example.com", h.header("Access-Control-Allow-Origin").?);
     try testing.expectEqualStrings("true", h.header("Access-Control-Allow-Credentials").?);
     try testing.expectEqualStrings("GET, HEAD, PUT", h.header("Access-Control-Allow-Methods").?);
@@ -189,7 +189,7 @@ test "cross-origin request gets CORS headers and reaches the handler" {
     defer h.deinit();
 
     try testing.expect(h.called);
-    try testing.expectEqual(@as(u16, 200), h.response.status_code);
+    try testing.expectEqual(200, @backingInt(h.response.status));
     try testing.expectEqualStrings("https://app.example.com", h.header("Access-Control-Allow-Origin").?);
     try testing.expectEqualStrings("X-Total", h.header("Access-Control-Expose-Headers").?);
     try testing.expectEqual(@as(?[]const u8, null), h.header("Access-Control-Allow-Methods"));

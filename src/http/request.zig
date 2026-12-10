@@ -11,7 +11,7 @@ const percent = @import("percent.zig");
 const form = @import("form.zig");
 
 pub const Request = struct {
-    method: []const u8,
+    method: std.http.Method,
     path: []const u8,
     version: []const u8,
     headers: Fields,
@@ -207,16 +207,12 @@ pub fn headLength(data: []const u8) ?usize {
     return null;
 }
 
-fn isValidMethod(method: []const u8, allowed_methods: []const []const u8) bool {
-    for (allowed_methods) |allowed_method| {
-        if (std.mem.eql(u8, method, allowed_method)) {
-            return true;
-        }
-    }
-    return false;
+fn parseMethod(raw: []const u8, allowed_methods: []const std.http.Method) ?std.http.Method {
+    const method = std.meta.stringToEnum(std.http.Method, raw) orelse return null;
+    return if (mem.indexOfScalar(std.http.Method, allowed_methods, method) != null) method else null;
 }
 
-pub fn parseRequest(self: *Request, request_raw: []u8, allowed_methods: []const []const u8) !void {
+pub fn parseRequest(self: *Request, request_raw: []u8, allowed_methods: []const std.http.Method) !void {
     const headers_start = try parseRequestLine(self, request_raw, allowed_methods);
     const body_start = try parseHeaders(self, request_raw, headers_start);
     if (body_start < request_raw.len) {
@@ -225,12 +221,9 @@ pub fn parseRequest(self: *Request, request_raw: []u8, allowed_methods: []const 
 }
 
 /// Returns the offset of the first header line.
-fn parseRequestLine(self: *Request, request_raw: []u8, allowed_methods: []const []const u8) !usize {
+fn parseRequestLine(self: *Request, request_raw: []u8, allowed_methods: []const std.http.Method) !usize {
     const method_end = mem.indexOfScalar(u8, request_raw, ' ') orelse return HttpError.BadRequest;
-    self.method = request_raw[0..method_end];
-    if (!isValidMethod(self.method, allowed_methods)) {
-        return HttpError.MethodNotAllowed;
-    }
+    self.method = parseMethod(request_raw[0..method_end], allowed_methods) orelse return HttpError.MethodNotAllowed;
 
     const path_start = method_end + 1;
     const path_end = mem.indexOfScalarPos(u8, request_raw, path_start, ' ') orelse return HttpError.BadRequest;

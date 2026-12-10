@@ -82,15 +82,15 @@ test "testing server" {
             } else if (mem.eql(u8, request.path, "/bad-request")) {
                 return HttpError.BadRequest;
             } else if (mem.eql(u8, request.path, "/timeout")) {
-                response.status_code = 408;
+                response.status = .request_timeout;
             } else if (mem.eql(u8, request.path, "/custom-status")) {
-                response.status_code = 201;
+                response.status = .created;
                 response.body = "Created";
             } else if (mem.eql(u8, request.path, "/chunked")) {
                 response.body = request.body orelse "";
                 try response.addHeader("Content-Type", "text/plain");
             } else {
-                response.status_code = 404;
+                response.status = .not_found;
                 response.body = "Not Found";
             }
         }
@@ -457,9 +457,9 @@ test "bytes sent after an inactivity timeout are ignored and the server keeps se
     }
 }
 
-fn headerPerPath(_: std.Io, request: *Request, response: *Response) !void {
+fn headerPerPath(arena: std.mem.Allocator, request: *Request, response: *Response) !void {
     if (mem.eql(u8, request.path, "/first")) try response.addHeader("X-First", "yes");
-    response.body = try response.allocator().dupe(u8, request.path);
+    response.body = try arena.dupe(u8, request.path);
 }
 
 test "a reused request and response carry nothing over to the next request" {

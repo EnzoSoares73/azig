@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
 
 /// Runs for every request, including the ones that match no route.
 fn logRequest(request: *azig.Request, next: azig.Next) !void {
-    std.log.info("{s} {s}", .{ request.method, request.path });
+    std.log.info("{t} {s}", .{ request.method, request.path });
     try next.run();
 }
 

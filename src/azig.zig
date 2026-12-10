@@ -18,9 +18,32 @@ pub fn Server(comptime contexts: Contexts) type {
     return @import("server/server.zig").Server(contexts.AppContext, contexts.RequestContext);
 }
 
-/// Runs a server without contexts until it is stopped. See `Server` for the others.
-pub fn run(allocator: std.mem.Allocator, comptime router: Router, config: Config) !void {
-    return Server(.{}).run(allocator, router, .{ .config = config });
+/// Runs a server until it is stopped. Every option is optional:
+/// `.{ .config = .{...}, .app = &app_context, .RequestContext = Ctx }`. The app context's type is
+/// taken from `.app`. To stop the server, use `Server` instead.
+pub fn run(allocator: std.mem.Allocator, comptime router: Router, options: anytype) !void {
+    const O = @TypeOf(options);
+    if (@typeInfo(O) != .@"struct") @compileError("azig.run takes a struct literal: .{ .config = ..., .app = ..., .RequestContext = ... }, got " ++ @typeName(O));
+    comptime for (@typeInfo(O).@"struct".field_names) |name| {
+        if (!std.mem.eql(u8, name, "config") and !std.mem.eql(u8, name, "app") and !std.mem.eql(u8, name, "RequestContext"))
+            @compileError("azig.run: unknown option ." ++ name ++ "; expected .config, .app or .RequestContext");
+    };
+
+    const AppContext = if (@hasField(O, "app")) AppContextOf(@TypeOf(options.app)) else void;
+    const S = Server(.{
+        .AppContext = AppContext,
+        .RequestContext = if (@hasField(O, "RequestContext")) options.RequestContext else void,
+    });
+    const config: Config = if (@hasField(O, "config")) options.config else .{};
+    const server_options: S.Options = if (AppContext == void) .{ .config = config } else .{ .config = config, .app = options.app };
+    return S.run(allocator, router, server_options);
+}
+
+fn AppContextOf(comptime P: type) type {
+    const info = @typeInfo(P);
+    if (info != .pointer or info.pointer.size != .one or info.pointer.attrs.@"const")
+        @compileError("azig.run: .app must be a mutable pointer to the app context (&app_context), got " ++ @typeName(P));
+    return info.pointer.child;
 }
 
 pub const Request = @import("http/request.zig").Request;

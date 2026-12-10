@@ -64,6 +64,7 @@ A handler declares the parameters it needs, in any order, and gets them filled f
 | `*azig.Response`                           | The response to fill in.                                                      |
 | `*azig.Request`                            | The raw request: method, path, headers, query and path params, body.          |
 | `std.Io`                                   | The `Io` to wait through (see [Handlers and std.Io](#handlers-and-stdio)).   |
+| `std.mem.Allocator`                        | The request's arena, freed once the response has been sent.                   |
 | `*AppContext`, `*RequestContext`           | The [contexts](#contexts).                                                    |
 | `azig.Path(S)`, `azig.Query(S)`, `azig.Body(S)`, `azig.Header(name)` | Parts of the request, [validated](#validation).     |
 | `azig.Next`                              | Only in [middlewares](#middlewares): what continues the request.              |
@@ -78,15 +79,15 @@ A parameter the server cannot fill fails the build, naming the route: `GET /user
 
 ## Contexts
 
-`azig.Server` takes the two context types, `AppContext` and `RequestContext`; leave out the ones
-you don't need: `azig.Server(.{})` has none.
+`azig.run` takes both contexts as options; leave out the ones you don't need.
 
 The **app context** is shared by every request, for database pools or other shared resources. It is
-passed as the server's `.app` option, and handlers take it as `*AppContext`. It must be thread-safe when the
+passed as a pointer in the `.app` option, and handlers take it as `*AppContext`. It must be thread-safe when the
 server runs several threads, or [offloads](#offloading-blocking-and-cpu-heavy-work) handlers.
 
-The **request context** belongs to one request. Middlewares usually fill it in (the current user,
-a request ID, ...), and handlers take it as `*RequestContext`. It must be a struct whose fields all
+The **request context** belongs to one request, and its type is passed in the `.RequestContext`
+option. Middlewares usually fill it in (the current user, a request ID, ...), and handlers take it
+as `*RequestContext`. It must be a struct whose fields all
 have default values: each request starts with `RequestContext{}`.
 
 ```zig
@@ -99,10 +100,10 @@ const RequestContext = struct { user: []const u8 = "" };
 pub fn main(init: std.process.Init) !void {
     var app_context: AppContext = .{ .greeting = "Hello" };
 
-    try azig.Server(.{ .AppContext = AppContext, .RequestContext = RequestContext }).run(init.gpa, .{
+    try azig.run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
-    }, .{ .app = &app_context });
+    }, .{ .app = &app_context, .RequestContext = RequestContext });
 }
 
 fn authenticate(user: azig.Header("X-User"), context: *RequestContext, next: azig.Next) !void {
@@ -117,15 +118,16 @@ fn greet(app: *AppContext, context: *RequestContext, response: *azig.Response) !
 
 ## Responses and errors
 
-Set `response.body`, `response.status_code`, `response.content_type` (sent as `Content-Type`
+Set `response.body`, `response.status` (a `std.http.Status`), `response.content_type` (sent as `Content-Type`
 when there is a body) and headers with `response.addHeader(name, value)` (repeated names are all
 sent) or `response.setHeader(name, value)` (replaces them). `response.print(format, args)` sets a
 formatted body. Other memory the response needs to outlive the handler can be allocated from
-`response.allocator()`, which is freed once the response has been sent:
+the request's arena: take a `std.mem.Allocator` parameter. It is freed once the response has been
+sent, so nothing allocated from it needs freeing:
 
 ```zig
-fn echoPath(request: *azig.Request, response: *azig.Response) !void {
-    try response.print("You asked for {s}", .{request.path});
+fn echoPath(arena: std.mem.Allocator, request: *azig.Request, response: *azig.Response) !void {
+    response.body = try std.ascii.allocUpperString(arena, request.path);
 }
 ```
 
@@ -144,7 +146,7 @@ fn onlyRoot(request: *azig.Request) !void {
 }
 ```
 
-On the request side, `request.method`, `request.path`, `request.body`, `request.getHeader(name)`,
+On the request side, `request.method` (a `std.http.Method`), `request.path`, `request.body`, `request.getHeader(name)`,
 `request.getHeaders(name)` (every value of a repeated header), `request.query_params` and
 `request.path_params` (both with `get(name)`) are available. Header names are case-insensitive:
 `getHeader("content-type")` finds `Content-Type`. For validated access, use
@@ -270,7 +272,7 @@ when there are none left. A middleware that does not call it ends the request th
 ```zig
 fn logRequest(request: *azig.Request, response: *azig.Response, next: azig.Next) !void {
     try next.run();
-    std.log.info("{s} {s}: {d}", .{ request.method, request.path, response.status_code });
+    std.log.info("{t} {s}: {d}", .{ request.method, request.path, @backingInt(response.status) });
 }
 ```
 
@@ -411,7 +413,7 @@ fn getUser(path: azig.Path(UserId)) azig.Json(User) {
 
 fn createUser(body: azig.Body(NewUser), response: *azig.Response) !azig.Json(User) {
     const user: User.Type = try db.insert(body);
-    response.status_code = 201;
+    response.status = .created;
     return .from(user);
 }
 ```
@@ -446,8 +448,8 @@ so an upload route usually needs a larger [`max_payload_size`](#body-size) than 
 Without a schema, read a form with `request.parseForm`:
 
 ```zig
-fn search(request: *azig.Request, response: *azig.Response) !void {
-    const form = try request.parseForm(response.allocator(), .{});
+fn search(arena: std.mem.Allocator, request: *azig.Request, response: *azig.Response) !void {
+    const form = try request.parseForm(arena, .{});
     const q = form.fields.get("q") orelse return error.BadRequest;
     const attachment: ?azig.File = form.file("attachment");
     ...
@@ -463,13 +465,13 @@ Handlers and middlewares that take a `std.Io` use it as they would any other `Io
 sleeping, synchronization and concurrency, with the usual `io.async` / `await`:
 
 ```zig
-fn getUser(io: std.Io, path: azig.Path(UserId), response: *azig.Response) !void {
+fn getUser(io: std.Io, arena: std.mem.Allocator, path: azig.Path(UserId), response: *azig.Response) !void {
     var user = io.async(db.fetchUser, .{ io, path.id });
     defer _ = user.cancel(io) catch {};
     var orders = io.async(db.fetchOrders, .{ io, path.id });
     defer _ = orders.cancel(io) catch {};
 
-    response.body = try render(response.allocator(), try user.await(io), try orders.await(io));
+    response.body = try render(arena, try user.await(io), try orders.await(io));
 }
 ```
 
@@ -512,9 +514,9 @@ meanwhile. There are two ways to use it.
 returns its result once it is done:
 
 ```zig
-fn report(io: std.Io, query: azig.Query(Month), response: *azig.Response) !void {
+fn report(io: std.Io, arena: std.mem.Allocator, query: azig.Query(Month), response: *azig.Response) !void {
     const rows = try db.fetchRows(io, query.month); // waits through io
-    response.body = try azig.offload(io, summarize, .{ response.allocator(), rows }); // CPU-heavy
+    response.body = try azig.offload(io, summarize, .{ arena, rows }); // CPU-heavy
 }
 ```
 
@@ -529,17 +531,17 @@ blocking calls are fine there. Validation and middlewares still run on the loop 
 Offloaded code runs in parallel with the loop and with other offloaded code:
 
 * **Anything it shares must be thread-safe**, like the app context (as with `workers.threads > 1`).
-  The request and response are its own until it returns.
+  The request, response and arena are its own until it returns.
 
 ## Configuration
 
-`azig.run` and the server's `.config` option take a `Config`. Every field has a default:
+The `.config` option of `azig.run` and `Server.init` takes a `Config`. Every field has a default:
 
 ```zig
-try azig.run(init.gpa, router, .{
+try azig.run(init.gpa, router, .{ .config = .{
     .listen = .{ .address = "127.0.0.1", .port = 8080 },
     .limits = .{ .timeout = 5_000 },
-});
+} });
 ```
 
 **`listen`**: where the server accepts connections.
@@ -578,7 +580,9 @@ try azig.run(init.gpa, router, .{
 
 ## Stopping the server
 
-`azig.run` is `init`, `start` and `deinit`; use them to stop the server. `stop()` can be called
+`azig.run` is `init`, `start` and `deinit` on an `azig.Server`; use them to stop the server. `azig.Server`
+takes the context types (`azig.Server(.{ .AppContext = App, .RequestContext = Ctx })`, or
+`azig.Server(.{})` for none), and `init` the `.config` and `.app` options. `stop()` can be called
 from any thread. It returns immediately; `start()` returns once open connections have been closed
 
 ```zig

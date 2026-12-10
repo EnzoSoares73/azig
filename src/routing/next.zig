@@ -61,9 +61,11 @@ fn checkContentType(action: Next) !void {
     action.request.content_type = negotiation.matchContentType(config.consumes, value) catch |err| switch (err) {
         error.Malformed => return HttpError.BadRequest,
         error.Unsupported => {
-            const method = action.request.method;
-            if (std.mem.eql(u8, method, "POST")) try action.response.addHeader("Accept-Post", config.consumes_header);
-            if (std.mem.eql(u8, method, "PATCH")) try action.response.addHeader("Accept-Patch", config.consumes_header);
+            switch (action.request.method) {
+                .POST => try action.response.addHeader("Accept-Post", config.consumes_header),
+                .PATCH => try action.response.addHeader("Accept-Patch", config.consumes_header),
+                else => {},
+            }
             return HttpError.UnsupportedMediaType;
         },
     };

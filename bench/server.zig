@@ -16,7 +16,7 @@ pub fn main() !void {
         .workers = .{ .processes = options.num_workers, .threads = options.threads },
     };
 
-    try azig.run(std.heap.smp_allocator, router, config);
+    try azig.run(std.heap.smp_allocator, router, .{ .config = config });
 }
 
 fn onResponse(_: std.Io, _: *azig.Request, _: *azig.Response) !void {}

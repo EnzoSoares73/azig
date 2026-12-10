@@ -35,8 +35,8 @@ fn addPhoto(form: azig.Body(Photo), response: *azig.Response) !void {
     });
 }
 
-fn search(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
-    const form = try request.parseForm(response.allocator(), .{});
+fn search(arena: std.mem.Allocator, request: *azig.Request, response: *azig.Response) !void {
+    const form = try request.parseForm(arena, .{});
     const q = form.fields.get("q") orelse return error.BadRequest;
     try response.print("searching for {s}\n", .{q});
 }

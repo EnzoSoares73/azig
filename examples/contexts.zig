@@ -16,10 +16,10 @@ const RequestContext = struct {
 pub fn main(init: std.process.Init) !void {
     var app_context: AppContext = .{ .greeting = "Hello" };
 
-    try azig.Server(.{ .AppContext = AppContext, .RequestContext = RequestContext }).run(init.gpa, .{
+    try azig.run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
-    }, .{ .app = &app_context });
+    }, .{ .app = &app_context, .RequestContext = RequestContext });
 }
 
 /// Without the header, `Header` answers 400 before this runs.

@@ -90,7 +90,7 @@ fn routedUsers(_: std.Io, _: *Request, response: *Response) !void {
 }
 
 fn routedCreate(_: std.Io, _: *Request, response: *Response) !void {
-    response.status_code = 201;
+    response.status = .created;
     response.body = "created";
 }
 
@@ -103,7 +103,7 @@ fn routedAccepted(_: std.Io, _: *Request, response: *Response) !void {
 }
 
 fn routedOverride(_: std.Io, _: *Request, response: *Response) !void {
-    response.status_code = 200;
+    response.status = .ok;
     response.body = "done now";
 }
 
@@ -264,7 +264,7 @@ var not_thirteen_runs = std.atomic.Value(u32).init(0);
 fn injectedNotThirteen(path: azig.Path(UserId), response: *Response, next: Next) !void {
     _ = not_thirteen_runs.fetchAdd(1, .monotonic);
     if (path.id == 13) {
-        response.status_code = 403;
+        response.status = .forbidden;
         return;
     }
     try next.run();
@@ -278,8 +278,8 @@ fn injectedGetUser(path: azig.Path(UserId)) azig.Json(UserOut) {
     return .from(.{ .id = path.id, .name = "Ana" });
 }
 
-fn injectedWhoAmI(user: azig.Header("X-User"), nick: ?azig.Header("X-Nick"), response: *Response) !void {
-    response.body = if (nick) |n| try std.fmt.allocPrint(response.allocator(), "{s} ({s})", .{ user.value, n.value }) else user.value;
+fn injectedWhoAmI(user: azig.Header("X-User"), nick: ?azig.Header("X-Nick"), arena: std.mem.Allocator, response: *Response) !void {
+    response.body = if (nick) |n| try std.fmt.allocPrint(arena, "{s} ({s})", .{ user.value, n.value }) else user.value;
 }
 
 fn injectedNote(body: ?azig.Body(NewName), response: *Response) void {

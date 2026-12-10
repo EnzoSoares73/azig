@@ -45,9 +45,9 @@ pub const Issues = struct {
     }
 
     fn reject(self: *const Issues, response: *Response) !void {
-        var out: std.Io.Writer.Allocating = .init(response.allocator());
+        var out: std.Io.Writer.Allocating = .init(http_response.arenaAllocator(response));
         try std.json.Stringify.value(.{ .errors = self.list.items }, .{}, &out.writer);
-        response.status_code = if (self.malformed) 422 else 400;
+        response.status = if (self.malformed) .unprocessable_entity else .bad_request;
         response.content_type = json_media_type;
         response.body = out.written();
     }
@@ -98,8 +98,11 @@ fn bodyType(request: anytype, response: *Response, comptime accepted: []const []
         error.Malformed => return HttpError.BadRequest,
         error.Unsupported => {
             const header = comptimeJoin(accepted, ", ");
-            if (std.mem.eql(u8, request.method, "POST")) try response.addHeader("Accept-Post", header);
-            if (std.mem.eql(u8, request.method, "PATCH")) try response.addHeader("Accept-Patch", header);
+            switch (request.method) {
+                .POST => try response.addHeader("Accept-Post", header),
+                .PATCH => try response.addHeader("Accept-Patch", header),
+                else => {},
+            }
             return HttpError.UnsupportedMediaType;
         },
     };
@@ -112,7 +115,7 @@ pub fn Path(comptime S: type) type {
         pub const location = "path_params";
         pub const order = 1;
         pub fn extract(action: anytype, issues: *Issues) !Extraction(S.Type) {
-            const arena = action.response.allocator();
+            const arena = http_response.arenaAllocator(action.response);
             switch (try S.parseFieldsLeaky(arena, action.request.path_params.items())) {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
@@ -130,7 +133,7 @@ pub fn Query(comptime S: type) type {
         pub const location = "query_params";
         pub const order = 0;
         pub fn extract(action: anytype, issues: *Issues) !Extraction(S.Type) {
-            const arena = action.response.allocator();
+            const arena = http_response.arenaAllocator(action.response);
             switch (try S.parseFieldsLeaky(arena, action.request.query_params.list.items)) {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
@@ -151,7 +154,7 @@ pub fn Body(comptime B: type) type {
         pub const order = 3;
         pub const body_schema = B;
         pub fn extract(action: anytype, issues: *Issues) !Extraction(B.Type) {
-            const arena = action.response.allocator();
+            const arena = http_response.arenaAllocator(action.response);
             const body = action.request.body orelse "";
             if (body.len == 0) return .missing;
             if (comptime isForm(B)) {
@@ -208,8 +211,8 @@ pub fn Json(comptime S: type) type {
             return .{ .value = value };
         }
 
-        fn write(self: Self, response: *Response, method: []const u8, path: []const u8) !void {
-            const arena = response.allocator();
+        fn write(self: Self, response: *Response, method: std.http.Method, path: []const u8) !void {
+            const arena = http_response.arenaAllocator(response);
             if (comptime builtin.mode == .debug) try checkConstraints(arena, self.value, method, path);
             var out: std.Io.Writer.Allocating = .init(arena);
             try S.stringify(self.value, .{}, &out.writer);
@@ -217,11 +220,11 @@ pub fn Json(comptime S: type) type {
             response.content_type = json_media_type;
         }
 
-        fn checkConstraints(arena: std.mem.Allocator, value: S.Type, method: []const u8, path: []const u8) !void {
+        fn checkConstraints(arena: std.mem.Allocator, value: S.Type, method: std.http.Method, path: []const u8) !void {
             const result = try S.validateLeaky(arena, value);
             if (result == .ok) return;
             for (result.issues()) |issue| {
-                logger.warn("{s} {s}: the response body does not match its schema: {f}", .{
+                logger.warn("{t} {s}: the response body does not match its schema: {f}", .{
                     method, path, issue.formatWith(sv.English{}),
                 });
             }
@@ -292,7 +295,7 @@ fn checkReturn(comptime f: anytype, comptime where: []const u8, comptime is_hand
 }
 
 /// Sends what a handler returned: a slice as is, a `Json` as JSON, a null `?Json` as no body.
-fn respond(comptime P: type, result: P, response: *Response, method: []const u8, path: []const u8) !void {
+fn respond(comptime P: type, result: P, response: *Response, method: std.http.Method, path: []const u8) !void {
     if (P == void) return;
     if (P == []const u8 or P == []u8) {
         response.body = result;
@@ -414,7 +417,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
     return struct {
         /// False when the request was rejected; the response then holds the 400 or 422.
         fn extractAll(comptime params: []const type, store: *Store(params), action: Next) !bool {
-            var issues: Issues = .{ .arena = action.response.allocator() };
+            var issues: Issues = .{ .arena = http_response.arenaAllocator(action.response) };
             var rejected = false;
             inline for (params, 0..) |P, i| {
                 const T = comptime extractorOf(P).?;
@@ -457,6 +460,8 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                     args[i] = action.request;
                 } else if (comptime T == *Response) {
                     args[i] = action.response;
+                } else if (comptime T == std.mem.Allocator) {
+                    args[i] = http_response.arenaAllocator(action.response);
                 } else if (comptime AppContext != void and T == *AppContext) {
                     args[i] = @ptrCast(@alignCast(action.chain.app_context));
                 } else if (comptime RequestContext != void and T == *RequestContext) {
@@ -546,7 +551,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
 
 const testing = std.testing;
 const form_schema = @import("form_schema.zig");
-const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
+const test_allowed_methods: []const std.http.Method = &.{ .GET, .POST, .PUT, .PATCH, .DELETE, .HEAD };
 const TestContext = struct { user: u32 = 0 };
 const TestRequest = Request;
 const TestAction = Next;
@@ -635,7 +640,7 @@ test "valid input reaches the route's middlewares, then the handler" {
     try testing.expectEqual(@as(u32, 7), seen.id);
     try testing.expectEqualStrings("Ana", seen.name[0..seen.name_len]);
     try testing.expectEqual(@as(u32, 70), seen.user);
-    try testing.expectEqual(@as(u16, 200), h.response.status_code);
+    try testing.expectEqual(200, @backingInt(h.response.status));
 }
 
 test "every invalid part is reported in one 400, before the route's middlewares run" {
@@ -644,7 +649,7 @@ test "every invalid part is reported in one 400, before the route's middlewares 
     defer h.deinit();
     try testing.expect(Rename.seen == null);
     try testing.expect(!Rename.seen_by_middleware);
-    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqual(400, @backingInt(h.response.status));
     try testing.expectEqualStrings("application/json", h.response.content_type.?);
     try testing.expectEqualStrings(
         \\{"errors":[{"location":"query_params","path":"q","message":"is required"},{"location":"query_params","path":"page","message":"must be a number"},{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at most 5 characters"}]}
@@ -654,7 +659,7 @@ test "every invalid part is reported in one 400, before the route's middlewares 
 test "malformed JSON is a 422, even with other issues" {
     var h: Harness = undefined;
     try Rename.run(&h, json_put, "7", "{\"name\": ");
-    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqual(422, @backingInt(h.response.status));
     try testing.expectEqualStrings(
         \\{"errors":[{"location":"body","path":"","message":"must be valid JSON"}]}
     , h.response.body.?);
@@ -662,7 +667,7 @@ test "malformed JSON is a 422, even with other issues" {
 
     try Rename.run(&h, "PUT /users/0 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "0", "{");
     defer h.deinit();
-    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqual(422, @backingInt(h.response.status));
     try testing.expectEqual(@as(usize, 3), std.mem.count(u8, h.response.body.?, "\"location\""));
 }
 
@@ -670,7 +675,7 @@ test "valid JSON of the wrong shape is a 400" {
     var h: Harness = undefined;
     try Rename.run(&h, json_put, "7", "[1]");
     defer h.deinit();
-    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqual(400, @backingInt(h.response.status));
     try testing.expectEqualStrings(
         \\{"errors":[{"location":"body","path":"","message":"must be an object"}]}
     , h.response.body.?);
@@ -689,7 +694,7 @@ test "a missing required body or header is reported" {
     };
     try h.run(TestInjector.endpoint(S.handler, .{}, "GET /"), "GET / HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
     defer h.deinit();
-    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqual(400, @backingInt(h.response.status));
     try testing.expectEqualStrings(
         \\{"errors":[{"location":"headers","path":"X-Id","message":"is required"}]}
     , h.response.body.?);
@@ -724,7 +729,7 @@ test "a route middleware that does not call next ends the chain" {
     const S = struct {
         var called = false;
         fn stop(_: Path(UserPath), response: *Response) void {
-            response.status_code = 403;
+            response.status = .forbidden;
         }
         fn handler(_: Path(UserPath)) void {
             called = true;
@@ -734,7 +739,7 @@ test "a route middleware that does not call next ends the chain" {
     defer h.deinit();
     try h.run(TestInjector.endpoint(S.handler, .{S.stop}, "GET /u/:id"), "GET /u/1 HTTP/1.1\r\nHost: x\r\n\r\n", "1", null);
     try testing.expect(!S.called);
-    try testing.expectEqual(@as(u16, 403), h.response.status_code);
+    try testing.expectEqual(403, @backingInt(h.response.status));
 }
 
 test "router middlewares extract their own parameters" {
@@ -756,10 +761,10 @@ test "router middlewares extract their own parameters" {
     h.request.path_params.len = 1;
     const action: TestAction = .{ .io = testing.io, .request = &h.request, .response = &h.response, .chain = .{ .middleware_list = &.{TestInjector.middleware(S.mw)}, .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id") } };
     try action.run();
-    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqual(400, @backingInt(h.response.status));
 
     h.request.path_params.fields[0].value = "6";
-    h.response.status_code = 200;
+    h.response.status = .ok;
     try action.run();
     try testing.expectEqual(@as(u32, 6), S.id);
 }
@@ -802,7 +807,7 @@ fn runGet(comptime handler: anytype, h: *Harness) !void {
 test "a returned Json is sent as JSON, with the response's status and headers" {
     const S = struct {
         fn handler(response: *Response) !Json(UserOut) {
-            response.status_code = 201;
+            response.status = .created;
             try response.addHeader("Location", "/u/7");
             return .from(.{ .id = 7, .name = "Ana", .tags = &.{ "a", "b" } });
         }
@@ -810,7 +815,7 @@ test "a returned Json is sent as JSON, with the response's status and headers" {
     var h: Harness = undefined;
     defer h.deinit();
     try runGet(S.handler, &h);
-    try testing.expectEqual(@as(u16, 201), h.response.status_code);
+    try testing.expectEqual(201, @backingInt(h.response.status));
     try testing.expectEqualStrings("/u/7", h.response.headers.get("Location").?);
     try testing.expectEqualStrings("application/json", h.response.content_type.?);
     try testing.expectEqualStrings(
@@ -821,7 +826,7 @@ test "a returned Json is sent as JSON, with the response's status and headers" {
 test "a returned null sends no body, and a returned slice is the body" {
     const S = struct {
         fn none(response: *Response) ?Json(UserOut) {
-            response.status_code = 204;
+            response.status = .no_content;
             return null;
         }
         fn text() []const u8 {
@@ -830,7 +835,7 @@ test "a returned null sends no body, and a returned slice is the body" {
     };
     var h: Harness = undefined;
     try runGet(S.none, &h);
-    try testing.expectEqual(@as(u16, 204), h.response.status_code);
+    try testing.expectEqual(204, @backingInt(h.response.status));
     try testing.expect(h.response.body == null);
     h.deinit();
 
@@ -910,28 +915,28 @@ test "a form body reaches the handler" {
     try Upload.run(&h, form_head, form_body);
     try testing.expectEqualStrings("Beach", Upload.title.?);
     try testing.expectEqualStrings("PNG", Upload.photo.?);
-    try testing.expectEqual(@as(u16, 200), h.response.status_code);
+    try testing.expectEqual(200, @backingInt(h.response.status));
 }
 
 test "an invalid form is a 400 and a malformed one a 422" {
     var h: Harness = undefined;
     try Upload.run(&h, form_head, "--B\r\nContent-Disposition: form-data; name=\"photo\"\r\n\r\ntext\r\n--B--");
     try testing.expect(Upload.title == null);
-    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqual(400, @backingInt(h.response.status));
     try testing.expectEqualStrings(
         \\{"errors":[{"location":"body","path":"title","message":"is required"},{"location":"body","path":"photo","message":"must be a file"}]}
     , h.response.body.?);
     h.deinit();
 
     try Upload.run(&h, form_head, "--B\r\ngarbage");
-    try testing.expectEqual(@as(u16, 422), h.response.status_code);
+    try testing.expectEqual(422, @backingInt(h.response.status));
     try testing.expectEqualStrings(
         \\{"errors":[{"location":"body","path":"","message":"must be valid multipart/form-data"}]}
     , h.response.body.?);
     h.deinit();
 
     try Upload.run(&h, form_head, "");
-    try testing.expectEqual(@as(u16, 400), h.response.status_code);
+    try testing.expectEqual(400, @backingInt(h.response.status));
     h.deinit();
 }
 

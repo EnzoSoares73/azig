@@ -1,3 +1,4 @@
+const std = @import("std");
 const constants = @import("constants.zig");
 
 pub const Config = struct {
@@ -35,7 +36,7 @@ pub const Config = struct {
         /// Per event loop.
         max_connections: u32 = constants.default_max_connections,
         max_payload_size: u64 = constants.default_max_payload_size,
-        allowed_methods: []const []const u8 = constants.default_allowed_methods,
+        allowed_methods: []const std.http.Method = constants.default_allowed_methods,
     };
 
     pub const Handlers = struct {
