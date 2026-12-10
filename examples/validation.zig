@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const azig = @import("azig");
-const sv = @import("azig").schema_validator;
+const sv = azig.sv;
 
 const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
 const Notify = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{});

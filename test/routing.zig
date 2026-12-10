@@ -254,7 +254,7 @@ test "404 and 405 run the middlewares of the routers the path is under" {
     try testing.expectEqual(@as(u32, cases.len), guarded_requests.load(.monotonic));
 }
 
-const sv = azig_lib.schema_validator;
+const sv = azig_lib.sv;
 const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
 const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1 }) }, .{});
 const UserOut = sv.Schema(.{ .id = sv.Number(u32, .{}), .name = sv.String(.{}) }, .{});

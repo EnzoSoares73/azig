@@ -81,6 +81,8 @@ test "testing server" {
                 return HttpError.InternalServerError;
             } else if (mem.eql(u8, request.path, "/bad-request")) {
                 return HttpError.BadRequest;
+            } else if (mem.eql(u8, request.path, "/fail")) {
+                return response.fail(.conflict, "already exists");
             } else if (mem.eql(u8, request.path, "/timeout")) {
                 response.status = .request_timeout;
             } else if (mem.eql(u8, request.path, "/custom-status")) {
@@ -127,6 +129,16 @@ test "testing server" {
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri } });
 
         try testing.expectEqual(std.http.Status.bad_request, req.status);
+    }
+
+    {
+        var allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 1024);
+        defer allocating.deinit();
+        const uri = localUri(port, "/fail");
+        const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri }, .response_writer = &allocating.writer });
+
+        try testing.expectEqual(std.http.Status.conflict, req.status);
+        try testing.expectEqualStrings("already exists", allocating.written());
     }
 
     {

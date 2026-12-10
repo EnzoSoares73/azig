@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const azig = @import("azig");
-const sv = @import("azig").schema_validator;
+const sv = azig.sv;
 
 const Below = sv.Schema(.{ .below = sv.Number(u64, .{ .required = false, .max = 100_000_000 }) }, .{});
 

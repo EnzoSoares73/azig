@@ -668,7 +668,7 @@ fn tagOf(entry: *const Entry) !u8 {
     var response = http_response.init(testing.allocator);
     defer http_response.deinit(&response);
     last_tag = null;
-    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };
+    const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } } };
     try action.run();
     return last_tag.?;
 }
@@ -782,7 +782,7 @@ test "router: params are cleared when nothing is found" {
 test "router: failWith ends the chain with the lookup error" {
     var request: TestRequest = undefined;
     var response: Response = undefined;
-    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .index = 0, .middleware_list = &.{}, .endpoint = undefined } };
+    const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .index = 0, .middleware_list = &.{}, .endpoint = undefined } } };
     try testing.expectError(error.NotFound, failWith(error.NotFound)(action));
     try testing.expectError(error.MethodNotAllowed, failWith(error.MethodNotAllowed)(action));
 }
@@ -1086,6 +1086,6 @@ test "router: consumes and produces are checked before the parameters" {
     try http_request.parseRequest(&request, try arena.allocator().dupe(u8, raw), &.{.PUT});
     request.body = "{\"name\": \"\"}";
     var response = http_response.init(arena.allocator());
-    const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };
+    const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } } };
     try testing.expectError(error.NotAcceptable, action.run());
 }

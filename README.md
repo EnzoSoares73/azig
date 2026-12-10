@@ -47,9 +47,8 @@ pub fn main(init: std.process.Init) !void {
     try azig.run(init.gpa, .{ .handlers = &.{.get("/", hello)} }, .{});
 }
 
-fn hello(response: *azig.Response) !void {
-    response.content_type = "text/plain";
-    response.body = "Hello, World!";
+fn hello() []const u8 {
+    return "Hello, World!";
 }
 ```
 
@@ -131,8 +130,9 @@ fn echoPath(arena: std.mem.Allocator, request: *azig.Request, response: *azig.Re
 }
 ```
 
-A handler can also return its body: a `[]const u8` is sent as is, and an `azig.Json(S)` as
-[typed JSON](#typed-responses). Middlewares return `void`.
+A handler can also return its body: a `[]const u8` is sent as is (as `text/plain`, unless
+`response.content_type` is set), and an `azig.Json(S)` as [typed JSON](#typed-responses).
+Middlewares return `void`.
 
 Returning an error from a handler or middleware sends an error response. Errors from
 `azig.HttpError` map to their status code (`error.NotFound` becomes a `404`, and so on); any
@@ -143,6 +143,16 @@ responses too.
 ```zig
 fn onlyRoot(request: *azig.Request) !void {
     if (!std.mem.eql(u8, request.path, "/")) return error.NotFound;
+}
+```
+
+To send a message with the error, return `response.fail(status, message)`: the response gets the
+status and `message` as a `text/plain` body, and the headers set so far are kept.
+
+```zig
+fn search(query: azig.Query(Search), response: *azig.Response) !void {
+    if (query.q.len < 3) return response.fail(.bad_request, "q needs at least 3 characters");
+    ...
 }
 ```
 
@@ -331,12 +341,12 @@ handler typed. azig re-exports the library, so there is nothing else to install:
 | `azig.Path(S)`      | Path params            | The schema's: `path.id`                        |
 | `azig.Query(S)`     | Query params           | The schema's: `query.page`                     |
 | `azig.Body(S)`      | A JSON or form body    | The schema's: `body.name` (`.value` when the schema is not an object) |
-| `azig.Header(name)` | A header               | `.value`                                       |
+| `azig.Header(name)` | A header, in any case  | `.value`                                       |
 
 ```zig
 const std = @import("std");
 const azig = @import("azig");
-const sv = @import("azig").schema_validator;
+const sv = azig.sv;
 
 const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
 const Notify = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{});
@@ -369,21 +379,22 @@ See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for eve
 
 ### Custom extractors
 
-Any type with an `extract` function can be a parameter. It returns an `azig.Extraction(T)`:
-`.{ .ok = value }`, `.missing` (a `400` with "is required", or `null` for an optional parameter),
-or `.invalid` after adding its issues:
+Any type with an `extract` function can be a parameter. `extract` gets an `azig.ExtractContext`
+(`request`, `arena`, `io`) and returns an `azig.Extraction(T)`: `.{ .ok = value }`, `.missing`
+(a `400` with "is required", or `null` for an optional parameter), or `.invalid` after adding its
+issues:
 
 ```zig
 const CurrentUser = struct {
     pub const location = "headers";
-    pub const missing_path = "Authorization";
+    pub const path = "Authorization";
 
     id: u32,
 
-    pub fn extract(next: azig.Next, issues: *azig.Issues) !azig.Extraction(CurrentUser) {
-        const token = next.request.getHeader("Authorization") orelse return .missing;
+    pub fn extract(ctx: azig.ExtractContext, issues: *azig.Issues) !azig.Extraction(CurrentUser) {
+        const token = ctx.request.getHeader("Authorization") orelse return .missing;
         const id = sessions.lookup(token) orelse {
-            try issues.add(location, missing_path, "is not a valid token");
+            try issues.add("is not a valid token");
             return .invalid;
         };
         return .{ .ok = .{ .id = id } };
@@ -393,7 +404,8 @@ const CurrentUser = struct {
 fn getMe(user: CurrentUser, response: *azig.Response) !void { ... }
 ```
 
-`location` and `missing_path` name the part in the "is required" issue.
+`location` and `path` name the part in its issues: `issues.add(message)` reports at `path`, and
+`issues.addAt(path, message)` at another one, like a field of the part.
 
 ### Typed responses
 

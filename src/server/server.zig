@@ -660,7 +660,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
 
         fn handleCallback(ctx: *Context, request: *Request, request_context: *RequestContext, response: *Response) void {
             const routes = ctx.routes;
-            var action: Next = .{
+            var action: Next = .{ .internal = .{
                 .io = ctx.lio.io(),
                 .request = request,
                 .response = response,
@@ -670,25 +670,27 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                     .middleware_list = undefined,
                     .endpoint = undefined,
                 },
-            };
+            } };
             var allow: []const u8 = "";
 
             if (routes.match(request.method, request.path, &request.path_params)) |entry| {
-                action.chain.middleware_list = entry.middlewares;
-                action.chain.endpoint = entry.endpoint;
-                action.chain.allow = entry.allow;
+                action.internal.chain.middleware_list = entry.middlewares;
+                action.internal.chain.endpoint = entry.endpoint;
+                action.internal.chain.allow = entry.allow;
                 response.status = entry.config.status;
-                action.chain.config = &entry.config;
+                action.internal.chain.config = &entry.config;
             } else |err| {
                 // The middlewares still run.
                 const miss = routes.miss(request.path);
-                action.chain.middleware_list = miss.middlewares;
-                action.chain.allow = miss.allow;
-                action.chain.endpoint = routing.failWith(err);
+                action.internal.chain.middleware_list = miss.middlewares;
+                action.internal.chain.allow = miss.allow;
+                action.internal.chain.endpoint = routing.failWith(err);
                 if (err == error.MethodNotAllowed) allow = miss.allow;
             }
 
             action.run() catch |err| {
+                // `Response.fail` already filled the response in.
+                if (err == error.Responded) return;
                 const http_error = toHttpError(err, HttpError.InternalServerError);
                 const code = errorToStatusCode(http_error);
                 http_response.setResponseError(response, code);

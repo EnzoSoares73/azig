@@ -31,6 +31,16 @@ pub const Response = struct {
     pub fn print(self: *Response, comptime format: []const u8, args: anytype) !void {
         self.body = try std.fmt.allocPrint(arenaAllocator(self), format, args);
     }
+
+    /// Answers with an error status and a text/plain `message`, keeping the headers set so far.
+    /// Return what it returns: `return response.fail(.bad_request, "q is required");`
+    pub fn fail(self: *Response, status: std.http.Status, message: []const u8) error{Responded} {
+        std.debug.assert(@backingInt(status) >= 400);
+        self.status = status;
+        self.content_type = "text/plain";
+        self.body = message;
+        return error.Responded;
+    }
 };
 
 /// The request's arena, freed once the response has been sent. Handlers take it as a
@@ -399,6 +409,18 @@ test "Response sends every value of a repeated header" {
     defer testing.allocator.free(out);
 
     try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n", out);
+}
+
+test "Response fail sets a text error body and keeps the headers" {
+    var response = init(testing.allocator);
+    defer deinit(&response);
+
+    try response.addHeader("X-Request-Id", "1");
+    try testing.expectEqual(error.Responded, response.fail(.bad_request, "q is required"));
+    try testing.expectEqual(.bad_request, response.status);
+    try testing.expectEqualStrings("text/plain", response.content_type.?);
+    try testing.expectEqualStrings("q is required", response.body.?);
+    try testing.expectEqualStrings("1", response.headers.get("X-Request-Id").?);
 }
 
 test "Response reset clears everything set by the previous request" {

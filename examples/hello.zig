@@ -7,7 +7,6 @@ pub fn main(init: std.process.Init) !void {
     try azig.run(init.gpa, .{ .handlers = &.{.get("/", onResponse)} }, .{});
 }
 
-fn onResponse(response: *azig.Response) !void {
-    response.content_type = "text/plain";
-    response.body = "Hello, World!";
+fn onResponse() []const u8 {
+    return "Hello, World!";
 }

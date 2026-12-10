@@ -49,8 +49,8 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
         }
 
         fn handle(action: Next) anyerror!void {
-            const request = action.request;
-            const response = action.response;
+            const request = action.internal.request;
+            const response = action.internal.response;
             if (!wildcard) try response.addHeader("Vary", "Origin");
 
             const origin = request.getHeader("Origin") orelse return action.run();
@@ -58,7 +58,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
                 request.getHeader("Access-Control-Request-Method") != null;
 
             // Unknown path: let the router answer 404.
-            if (preflight and action.chain.allow.len == 0) return action.run();
+            if (preflight and action.internal.chain.allow.len == 0) return action.run();
 
             const allowed = allowedOrigin(origin) orelse return action.run();
 
@@ -71,7 +71,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
             }
 
             response.status = .no_content;
-            try response.addHeader("Access-Control-Allow-Methods", action.chain.allow);
+            try response.addHeader("Access-Control-Allow-Methods", action.internal.chain.allow);
             if (allow_headers) |h| {
                 if (h.len > 0) try response.addHeader("Access-Control-Allow-Headers", h);
             } else if (request.getHeader("Access-Control-Request-Headers")) |h| {
@@ -111,7 +111,7 @@ const Harness = struct {
         try http_request.parseRequest(&self.request, try allocator.dupe(u8, raw), test_allowed_methods);
 
         handler_called = false;
-        const action: TestAction = .{ .io = testing.io, .request = &self.request, .response = &self.response, .chain = .{ .index = 0, .middleware_list = &.{middleware}, .endpoint = endpoint, .allow = allow } };
+        const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &self.request, .response = &self.response, .chain = .{ .index = 0, .middleware_list = &.{middleware}, .endpoint = endpoint, .allow = allow } } };
         try action.run();
         self.called = handler_called;
     }

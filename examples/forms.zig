@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const azig = @import("azig");
-const sv = @import("azig").schema_validator;
+const sv = azig.sv;
 
 const Photo = azig.Form(.{
     .title = sv.String(.{ .min = 1, .max = 100 }),
