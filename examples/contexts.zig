@@ -13,25 +13,19 @@ const RequestContext = struct {
     user: []const u8 = "",
 };
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
+pub fn main(init: std.process.Init) !void {
     var app_context: AppContext = .{ .greeting = "Hello" };
 
-    var server = try azig.Server(.{ .AppContext = AppContext, .RequestContext = RequestContext }).init(allocator, .{}, .{
+    try azig.Server(.{ .AppContext = AppContext, .RequestContext = RequestContext }).run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
-    }, &app_context);
-    defer server.deinit();
-    try server.start();
+    }, .{ .app = &app_context });
 }
 
 /// Without the header, `Header` answers 400 before this runs.
-fn authenticate(user: azig.Header("X-User"), context: *RequestContext, action: azig.Action) !void {
+fn authenticate(user: azig.Header("X-User"), context: *RequestContext, next: azig.Next) !void {
     context.* = .{ .user = user.value };
-    try action.next();
+    try next.run();
 }
 
 fn greet(app: *AppContext, context: *RequestContext, response: *azig.Response) !void {

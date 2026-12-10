@@ -9,7 +9,7 @@ const http_request = @import("../http/request.zig");
 const Request = http_request.Request;
 const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
-const Action = @import("../routing/action.zig").Action;
+const Next = @import("../routing/next.zig").Next;
 const suggested_buffer_size = @import("../constants.zig").suggested_buffer_size;
 const read_chunk_size = @import("../constants.zig").read_chunk_size;
 const ReusePool = @import("../pools/reuse_pool.zig").ReusePool;
@@ -204,15 +204,29 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         const Mode = enum { threads, processes, worker_process };
         const Plan = struct { mode: Mode, processes: usize, threads: usize };
 
+        pub const Options = if (AppContext == void) struct {
+            config: Config = .{},
+        } else struct {
+            config: Config = .{},
+            app: *AppContext,
+        };
+
         /// Call `deinit` after `start()` has returned. `router` is compiled at comptime; invalid
         /// route trees fail to compile.
-        pub fn init(allocator: mem.Allocator, comptime config: Config, comptime router: Router, app_context: if (AppContext == void) void else *AppContext) mem.Allocator.Error!Self {
-            return Self{
+        pub fn init(allocator: mem.Allocator, comptime router: Router, options: Options) Self {
+            return .{
                 .allocator = allocator,
-                .config = config,
-                .app_context = app_context,
+                .config = options.config,
+                .app_context = if (AppContext == void) {} else options.app,
                 .routes = routing.Compiled(AppContext, RequestContext, router).table,
             };
+        }
+
+        /// `init`, `start` and `deinit`.
+        pub fn run(allocator: mem.Allocator, comptime router: Router, options: Options) WorkerError!void {
+            var server = init(allocator, router, options);
+            defer server.deinit();
+            try server.start();
         }
 
         pub fn deinit(self: *Self) void {
@@ -647,7 +661,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
         fn handleCallback(ctx: *Context, request: *Request, request_context: *RequestContext, response: *Response) void {
             const routes = ctx.routes;
             const method = std.meta.stringToEnum(std.http.Method, request.method);
-            var action: Action = .{
+            var action: Next = .{
                 .io = ctx.lio.io(),
                 .request = request,
                 .response = response,
@@ -675,7 +689,7 @@ pub fn Server(comptime AppContext: type, comptime RequestContext: type) type {
                 if (err == error.MethodNotAllowed) allow = miss.allow;
             }
 
-            action.next() catch |err| {
+            action.run() catch |err| {
                 const http_error = toHttpError(err, HttpError.InternalServerError);
                 const code = errorToStatusCode(http_error);
                 http_response.setResponseError(response, code);

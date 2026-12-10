@@ -4,7 +4,7 @@ const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
 const http_request = @import("../http/request.zig");
 const Request = http_request.Request;
-const Action = @import("../routing/action.zig").Action;
+const Next = @import("../routing/next.zig").Next;
 
 pub const CorsOptions = struct {
     origins: []const []const u8 = &.{"*"},
@@ -16,7 +16,7 @@ pub const CorsOptions = struct {
 };
 
 /// This should be the first middleware
-pub fn CorsMiddleware(comptime opts: CorsOptions) Action.Fn {
+pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
     const Cors = struct {
         const wildcard = for (opts.origins) |o| {
             if (std.mem.eql(u8, o, "*")) break true;
@@ -48,26 +48,26 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Action.Fn {
             return null;
         }
 
-        fn handle(action: Action) anyerror!void {
+        fn handle(action: Next) anyerror!void {
             const request = action.request;
             const response = action.response;
             if (!wildcard) try response.addHeader("Vary", "Origin");
 
-            const origin = request.getHeader("Origin") orelse return action.next();
+            const origin = request.getHeader("Origin") orelse return action.run();
             const preflight = std.mem.eql(u8, request.method, "OPTIONS") and
                 request.getHeader("Access-Control-Request-Method") != null;
 
             // Unknown path: let the router answer 404.
-            if (preflight and action.chain.allow.len == 0) return action.next();
+            if (preflight and action.chain.allow.len == 0) return action.run();
 
-            const allowed = allowedOrigin(origin) orelse return action.next();
+            const allowed = allowedOrigin(origin) orelse return action.run();
 
             try response.addHeader("Access-Control-Allow-Origin", allowed);
             if (opts.credentials) try response.addHeader("Access-Control-Allow-Credentials", "true");
 
             if (!preflight) {
                 if (expose_headers.len > 0) try response.addHeader("Access-Control-Expose-Headers", expose_headers);
-                return action.next();
+                return action.run();
             }
 
             response.status_code = 204;
@@ -89,7 +89,7 @@ const testing = std.testing;
 const test_allowed_methods: []const []const u8 = &.{ "GET", "PUT", "OPTIONS" };
 
 const TestRequest = Request;
-const TestAction = Action;
+const TestAction = Next;
 
 const Harness = struct {
     arena: std.heap.ArenaAllocator,
@@ -112,7 +112,7 @@ const Harness = struct {
 
         handler_called = false;
         const action: TestAction = .{ .io = testing.io, .request = &self.request, .response = &self.response, .chain = .{ .index = 0, .middleware_list = &.{middleware}, .endpoint = endpoint, .allow = allow } };
-        try action.next();
+        try action.run();
         self.called = handler_called;
     }
 

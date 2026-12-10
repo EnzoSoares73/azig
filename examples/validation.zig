@@ -24,20 +24,14 @@ const router: azig.Router = .{
     },
 };
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
-    var server = try azig.Server(.{}).init(allocator, .{}, router, {});
-    defer server.deinit();
-    try server.start();
+pub fn main(init: std.process.Init) !void {
+    try azig.run(init.gpa, router, .{});
 }
 
 /// A route's middlewares run once every parameter, theirs and the handler's, has been validated.
-fn notReserved(path: azig.Path(UserId), action: azig.Action) !void {
+fn notReserved(path: azig.Path(UserId), next: azig.Next) !void {
     if (path.id == 1) return error.Forbidden;
-    try action.next();
+    try next.run();
 }
 
 fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Body(NewName), response: *azig.Response) !void {

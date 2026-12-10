@@ -1,6 +1,7 @@
 /// The schema-validator library the extractors and `Json` use: https://github.com/EnzoSoares73/schema-validator
 pub const schema_validator = @import("schema_validator");
 
+const std = @import("std");
 const inject = @import("routing/inject.zig");
 const form_schema = @import("routing/form_schema.zig");
 
@@ -17,13 +18,16 @@ pub fn Server(comptime contexts: Contexts) type {
     return @import("server/server.zig").Server(contexts.AppContext, contexts.RequestContext);
 }
 
+/// Runs a server without contexts until it is stopped. See `Server` for the others.
+pub fn run(allocator: std.mem.Allocator, comptime router: Router, config: Config) !void {
+    return Server(.{}).run(allocator, router, .{ .config = config });
+}
+
 pub const Request = @import("http/request.zig").Request;
 pub const Response = @import("http/response.zig").Response;
 pub const Config = @import("config.zig").Config;
-pub const Action = @import("routing/action.zig").Action;
+pub const Next = @import("routing/next.zig").Next;
 pub const Router = @import("routing/router.zig").Router;
-/// Per-route settings for `Router` and its handlers.
-pub const RouteConfig = @import("routing/router.zig").RouteConfig;
 pub const FormData = @import("http/form.zig").FormData;
 pub const FormOptions = @import("http/form.zig").Options;
 pub const File = @import("http/form.zig").File;
@@ -36,7 +40,7 @@ pub const offload = @import("io/libuv.zig").offload;
 pub const yield = @import("io/libuv.zig").yield;
 
 /// CORS middleware; register it first on the root router. See `CorsOptions`.
-pub fn cors(comptime opts: CorsOptions) Action.Fn {
+pub fn cors(comptime opts: CorsOptions) Next.Fn {
     return @import("middlewares/cors.zig").CorsMiddleware(opts);
 }
 
@@ -45,7 +49,7 @@ pub const Query = inject.Query;
 pub const Body = inject.Body;
 pub const Header = inject.Header;
 pub const Json = inject.Json;
-/// For custom extractors: `extract(action, *Issues)` returns an `Extraction(T)`.
+/// For custom extractors: `extract(Next, *Issues)` returns an `Extraction(T)`.
 pub const Issues = inject.Issues;
 pub const Extraction = inject.Extraction;
 

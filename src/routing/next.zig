@@ -6,16 +6,16 @@ const negotiation = @import("../http/negotiation.zig");
 const HttpError = @import("../http/http_error.zig").HttpError;
 const ResolvedRouteConfig = @import("router.zig").ResolvedRouteConfig;
 
-/// What continues a request: middlewares take it to call `next`.
-pub const Action = struct {
-    pub const Fn = *const fn (Action) anyerror!void;
+/// What continues a request: middlewares take it to call `run`.
+pub const Next = struct {
+    pub const Fn = *const fn (Next) anyerror!void;
 
     io: std.Io,
     request: *Request,
     response: *Response,
     chain: Chain,
 
-    pub fn next(self: Action) !void {
+    pub fn run(self: Next) !void {
         if (self.chain.index == self.chain.middleware_list.len) return self.chain.endpoint(self);
         var action = self;
         action.chain.index += 1;
@@ -24,9 +24,9 @@ pub const Action = struct {
 };
 
 pub const Chain = struct {
-    middleware_list: []const Action.Fn,
-    /// Runs once every middleware has called `next`.
-    endpoint: Action.Fn,
+    middleware_list: []const Next.Fn,
+    /// Runs once every middleware has called `run`.
+    endpoint: Next.Fn,
     index: u8 = 0,
     allow: []const u8 = "",
     /// Typed again where parameters are filled (see `inject.zig`).
@@ -39,12 +39,12 @@ pub const Chain = struct {
 
 /// `consumes` and `produces` are checked after the router's middlewares, before the route's
 /// parameters are validated.
-pub fn checkRoute(action: Action) !void {
+pub fn checkRoute(action: Next) !void {
     if (action.chain.config.consumes.len > 0) try checkContentType(action);
     if (action.chain.config.produces.len > 0) try negotiate(action);
 }
 
-fn negotiate(action: Action) !void {
+fn negotiate(action: Next) !void {
     const produces = action.chain.config.produces;
     // Caches must not reuse a response for requests with another Accept.
     if (produces.len > 1) try action.response.addHeader("Vary", "Accept");
@@ -53,7 +53,7 @@ fn negotiate(action: Action) !void {
     action.response.content_type = produces[i];
 }
 
-fn checkContentType(action: Action) !void {
+fn checkContentType(action: Next) !void {
     const config = action.chain.config;
     const body = action.request.body orelse return;
     if (body.len == 0) return;
@@ -70,7 +70,7 @@ fn checkContentType(action: Action) !void {
 }
 
 const testing = std.testing;
-const TestAction = Action;
+const TestAction = Next;
 
 const Trace = struct {
     var log: [8]u8 = undefined;
@@ -83,7 +83,7 @@ const Trace = struct {
 
     fn first(action: TestAction) anyerror!void {
         add('1');
-        try action.next();
+        try action.run();
         add('3');
     }
 
@@ -104,7 +104,7 @@ const Trace = struct {
         var request: Request = undefined;
         var response: Response = undefined;
         const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = middlewares, .endpoint = endpoint_fn } };
-        try action.next();
+        try action.run();
         return log[0..len];
     }
 };

@@ -18,40 +18,34 @@ const router: azig.Router = .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{
             .get("/users", listUsers),
-            .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .config = .{ .status = .created } }),
+            .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .status = .created }),
             .get("/users/:id", getUser),
             .get("/users/:id/posts/:post", getPost),
-            .on(.GET, "/report", report, .{ .config = .{ .produces = &.{ "application/json", "text/csv" } } }),
+            .on(.GET, "/report", report, .{ .produces = &.{ "application/json", "text/csv" } }),
         },
     }},
 };
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
-    var server = try azig.Server(.{}).init(allocator, .{}, router, {});
-    defer server.deinit();
-    try server.start();
+pub fn main(init: std.process.Init) !void {
+    try azig.run(init.gpa, router, .{});
 }
 
 /// Runs for every request, including the ones that match no route.
-fn logRequest(request: *azig.Request, action: azig.Action) !void {
+fn logRequest(request: *azig.Request, next: azig.Next) !void {
     std.log.info("{s} {s}", .{ request.method, request.path });
-    try action.next();
+    try next.run();
 }
 
 /// Runs for every path under /api/v1, so unknown ones get a 401 rather than a 404.
-fn authenticate(request: *azig.Request, action: azig.Action) !void {
+fn authenticate(request: *azig.Request, next: azig.Next) !void {
     if (request.getHeader("X-User") == null) return error.Unauthorized;
-    try action.next();
+    try next.run();
 }
 
 /// Runs after the route's parameters are validated, for this route only.
-fn requireAdmin(user: azig.Header("X-User"), action: azig.Action) !void {
+fn requireAdmin(user: azig.Header("X-User"), next: azig.Next) !void {
     if (!std.mem.eql(u8, user.value, "admin")) return error.Forbidden;
-    try action.next();
+    try next.run();
 }
 
 fn home(response: *azig.Response) void {

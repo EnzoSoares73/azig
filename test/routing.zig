@@ -10,7 +10,7 @@ const azig = azig_lib;
 const Config = azig.Config;
 const Request = azig.Request;
 const Response = azig.Response;
-const Action = azig.Action;
+const Next = azig.Next;
 const Router = azig.Router;
 const HttpError = azig.HttpError;
 const support = @import("support.zig");
@@ -37,38 +37,38 @@ test "should call middlewares in order" {
     }.onResponse;
 
     const mid1 = struct {
-        fn mid(_: std.Io, context: *RequestContext, _: *Response, action: Action) !void {
+        fn mid(_: std.Io, context: *RequestContext, _: *Response, next: Next) !void {
             context.counter = 1;
-            try action.next();
+            try next.run();
             try testing.expectEqual(context.counter, 6);
             context.counter = 7;
         }
     }.mid;
 
     const mid2 = struct {
-        fn mid(_: std.Io, context: *RequestContext, _: *Response, action: Action) !void {
+        fn mid(_: std.Io, context: *RequestContext, _: *Response, next: Next) !void {
             try testing.expectEqual(context.counter, 1);
             context.counter = 2;
-            try action.next();
+            try next.run();
             try testing.expectEqual(context.counter, 5);
             context.counter = 6;
         }
     }.mid;
 
     const mid3 = struct {
-        fn mid(_: std.Io, context: *RequestContext, _: *Response, action: Action) !void {
+        fn mid(_: std.Io, context: *RequestContext, _: *Response, next: Next) !void {
             try testing.expectEqual(context.counter, 2);
             context.counter = 3;
-            try action.next();
+            try next.run();
             try testing.expectEqual(context.counter, 4);
             context.counter = 5;
         }
     }.mid;
 
-    var server = try TestServer.init(allocator, Config{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, .{
+    var server = TestServer.init(allocator, .{
         .middlewares = .of(.{ mid1, mid2, mid3 }),
         .handlers = &.{.any("", onResponse)},
-    }, {});
+    }, .{ .config = Config{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -115,7 +115,7 @@ const routed_router: Router = .{
     },
     .routes = &.{.{
         .path = "/jobs",
-        .config = .{ .status = .accepted },
+        .status = .accepted,
         .handlers = &.{ .post("", routedAccepted), .put("", routedOverride) },
     }},
 };
@@ -130,7 +130,7 @@ fn routedRequest(allocator: mem.Allocator, port: u16, comptime request_line: []c
 test "routes are chosen by path and method" {
     const allocator = testing.allocator;
 
-    var server = try azig.Server(.{}).init(allocator, .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, routed_router, {});
+    var server = azig.Server(.{}).init(allocator, routed_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -194,15 +194,15 @@ test "routes are chosen by path and method" {
 
 var guarded_requests = std.atomic.Value(u32).init(0);
 
-fn countRequests(_: std.Io, _: *Request, response: *Response, action: Action) !void {
+fn countRequests(_: std.Io, _: *Request, response: *Response, next: Next) !void {
     _ = guarded_requests.fetchAdd(1, .monotonic);
     try response.addHeader("X-Seen", "1");
-    try action.next();
+    try next.run();
 }
 
-fn requireUser(_: std.Io, request: *Request, _: *Response, action: Action) !void {
+fn requireUser(_: std.Io, request: *Request, _: *Response, next: Next) !void {
     if (request.getHeader("X-User") == null) return error.Unauthorized;
-    try action.next();
+    try next.run();
 }
 
 const guarded_router: Router = .{
@@ -225,7 +225,7 @@ test "404 and 405 run the middlewares of the routers the path is under" {
     const allocator = testing.allocator;
 
     guarded_requests.store(0, .monotonic);
-    var server = try azig.Server(.{}).init(allocator, .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, guarded_router, {});
+    var server = azig.Server(.{}).init(allocator, guarded_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -261,13 +261,13 @@ const UserOut = sv.Schema(.{ .id = sv.Number(u32, .{}), .name = sv.String(.{}) }
 
 var not_thirteen_runs = std.atomic.Value(u32).init(0);
 
-fn injectedNotThirteen(path: azig.Path(UserId), response: *Response, action: Action) !void {
+fn injectedNotThirteen(path: azig.Path(UserId), response: *Response, next: Next) !void {
     _ = not_thirteen_runs.fetchAdd(1, .monotonic);
     if (path.id == 13) {
         response.status_code = 403;
         return;
     }
-    try action.next();
+    try next.run();
 }
 
 fn injectedRename(body: azig.Body(NewName), response: *Response, path: azig.Path(UserId)) !void {
@@ -297,13 +297,13 @@ const injected_router: Router = .{
         .get("/users/:id", injectedGetUser),
         .get("/me", injectedWhoAmI),
         .post("/notes", injectedNote),
-        .on(.GET, "/slow", injectedOffloaded, .{ .config = .{ .offload = true } }),
+        .on(.GET, "/slow", injectedOffloaded, .{ .offload = true }),
     },
 };
 
 test "injected handlers get the parameters they declare, validated" {
     const allocator = testing.allocator;
-    var server = try azig.Server(.{}).init(allocator, .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, injected_router, {});
+    var server = azig.Server(.{}).init(allocator, injected_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -351,9 +351,9 @@ test "injected handlers get the parameters they declare, validated" {
 const InjApp = struct { greeting: []const u8 };
 const InjState = struct { user: []const u8 = "" };
 
-fn injectedSetUser(state: *InjState, user: azig.Header("X-User"), action: Action) !void {
+fn injectedSetUser(state: *InjState, user: azig.Header("X-User"), next: Next) !void {
     state.user = user.value;
-    try action.next();
+    try next.run();
 }
 
 fn injectedGreet(response: *Response, state: *InjState, app: *InjApp) !void {
@@ -363,10 +363,10 @@ fn injectedGreet(response: *Response, state: *InjState, app: *InjApp) !void {
 test "injected handlers take the app and request contexts in any order" {
     const allocator = testing.allocator;
     var app: InjApp = .{ .greeting = "hi" };
-    var server = try azig.Server(.{ .AppContext = InjApp, .RequestContext = InjState }).init(allocator, .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, .{
+    var server = azig.Server(.{ .AppContext = InjApp, .RequestContext = InjState }).init(allocator, .{
         .middlewares = .of(.{injectedSetUser}),
         .handlers = &.{.get("/", injectedGreet)},
-    }, &app);
+    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, .app = &app });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -389,9 +389,9 @@ fn countRequest(state: *CountState, response: *Response) !void {
 
 test "every request starts with a fresh request context" {
     const allocator = testing.allocator;
-    var server = try azig.Server(.{ .RequestContext = CountState }).init(allocator, .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, .{
+    var server = azig.Server(.{ .RequestContext = CountState }).init(allocator, .{
         .handlers = &.{.get("/", countRequest)},
-    }, {});
+    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -414,10 +414,10 @@ fn negotiatedOwnHeader(_: std.Io, _: *Request, response: *Response) !void {
 }
 
 const negotiated_router: Router = .{
-    .config = .{ .produces = &.{ "application/json", "text/html" } },
+    .produces = &.{ "application/json", "text/html" },
     .handlers = &.{
         .get("/doc", negotiatedDoc),
-        .on(.GET, "/own", negotiatedOwnHeader, .{ .config = .{ .produces = &.{"application/json"} } }),
+        .on(.GET, "/own", negotiatedOwnHeader, .{ .produces = &.{"application/json"} }),
     },
     .routes = &.{.{
         .path = "/api",
@@ -429,7 +429,7 @@ const negotiated_router: Router = .{
 test "produces negotiates the response type from Accept" {
     const allocator = testing.allocator;
 
-    var server = try azig.Server(.{}).init(allocator, .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, negotiated_router, {});
+    var server = azig.Server(.{}).init(allocator, negotiated_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -491,7 +491,8 @@ fn consumedEcho(_: std.Io, request: *Request, response: *Response) !void {
 }
 
 const consumes_router: Router = .{
-    .config = .{ .consumes = &.{ "application/json", "image/*" }, .produces = &.{"text/plain"} },
+    .consumes = &.{ "application/json", "image/*" },
+    .produces = &.{"text/plain"},
     .handlers = &.{
         .get("/items", consumedEcho),
         .post("/items", consumedEcho),
@@ -500,7 +501,7 @@ const consumes_router: Router = .{
     },
     .routes = &.{
         .{ .path = "/api", .middlewares = .of(.{requireUser}), .handlers = &.{.post("/items", consumedEcho)} },
-        .{ .path = "/raw", .config = .{ .consumes = &.{} }, .handlers = &.{.post("", consumedEcho)} },
+        .{ .path = "/raw", .consumes = &.{}, .handlers = &.{.post("", consumedEcho)} },
     },
 };
 
@@ -515,7 +516,7 @@ fn bodyRequest(allocator: mem.Allocator, port: u16, comptime request_line: []con
 test "consumes checks the Content-Type of request bodies" {
     const allocator = testing.allocator;
 
-    var server = try azig.Server(.{}).init(allocator, .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, consumes_router, {});
+    var server = azig.Server(.{}).init(allocator, consumes_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();

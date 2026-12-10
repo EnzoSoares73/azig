@@ -30,7 +30,7 @@ test {
 
     _ = @import("pools/reuse_pool.zig");
 
-    _ = @import("routing/action.zig");
+    _ = @import("routing/next.zig");
     _ = @import("routing/form_schema.zig");
     _ = @import("routing/inject.zig");
     _ = @import("routing/router.zig");

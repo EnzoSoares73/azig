@@ -43,15 +43,8 @@ exe.root_module.addImport("azig", azig);
 const std = @import("std");
 const azig = @import("azig");
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
-    var server = try azig.Server(.{}).init(allocator, .{}, .{ .handlers = &.{.get("/", hello)} }, {});
-    defer server.deinit();
-
-    try server.start();
+pub fn main(init: std.process.Init) !void {
+    try azig.run(init.gpa, .{ .handlers = &.{.get("/", hello)} }, .{});
 }
 
 fn hello(response: *azig.Response) !void {
@@ -60,7 +53,7 @@ fn hello(response: *azig.Response) !void {
 }
 ```
 
-`start()` blocks until the server is stopped. The allocator passed to `init` must be thread-safe.
+`azig.run` blocks until the server is stopped. Its allocator must be thread-safe, as `init.gpa` is.
 
 ## Handlers
 
@@ -73,7 +66,7 @@ A handler declares the parameters it needs, in any order, and gets them filled f
 | `std.Io`                                   | The `Io` to wait through (see [Handlers and std.Io](#handlers-and-stdio)).   |
 | `*AppContext`, `*RequestContext`           | The [contexts](#contexts).                                                    |
 | `azig.Path(S)`, `azig.Query(S)`, `azig.Body(S)`, `azig.Header(name)` | Parts of the request, [validated](#validation).     |
-| `azig.Action`                              | Only in [middlewares](#middlewares): what continues the request.              |
+| `azig.Next`                              | Only in [middlewares](#middlewares): what continues the request.              |
 
 ```zig
 fn getUser(path: azig.Path(UserId), response: *azig.Response) !void {
@@ -89,7 +82,7 @@ A parameter the server cannot fill fails the build, naming the route: `GET /user
 you don't need: `azig.Server(.{})` has none.
 
 The **app context** is shared by every request, for database pools or other shared resources. It is
-passed to `Server.init`, and handlers take it as `*AppContext`. It must be thread-safe when the
+passed as the server's `.app` option, and handlers take it as `*AppContext`. It must be thread-safe when the
 server runs several threads, or [offloads](#offloading-blocking-and-cpu-heavy-work) handlers.
 
 The **request context** belongs to one request. Middlewares usually fill it in (the current user,
@@ -103,24 +96,18 @@ const azig = @import("azig");
 const AppContext = struct { greeting: []const u8 };
 const RequestContext = struct { user: []const u8 = "" };
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
+pub fn main(init: std.process.Init) !void {
     var app_context: AppContext = .{ .greeting = "Hello" };
 
-    var server = try azig.Server(.{ .AppContext = AppContext, .RequestContext = RequestContext }).init(allocator, .{}, .{
+    try azig.Server(.{ .AppContext = AppContext, .RequestContext = RequestContext }).run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
-    }, &app_context);
-    defer server.deinit();
-    try server.start();
+    }, .{ .app = &app_context });
 }
 
-fn authenticate(user: azig.Header("X-User"), context: *RequestContext, action: azig.Action) !void {
+fn authenticate(user: azig.Header("X-User"), context: *RequestContext, next: azig.Next) !void {
     context.* = .{ .user = user.value };
-    try action.next();
+    try next.run();
 }
 
 fn greet(app: *AppContext, context: *RequestContext, response: *azig.Response) !void {
@@ -148,7 +135,7 @@ A handler can also return its body: a `[]const u8` is sent as is, and an `azig.J
 Returning an error from a handler or middleware sends an error response. Errors from
 `azig.HttpError` map to their status code (`error.NotFound` becomes a `404`, and so on); any
 other error becomes a `500`. The body is dropped, but the headers set so far are kept, so headers
-a middleware adds before calling `action.next()` (CORS, request IDs, ...) are sent with error
+a middleware adds before calling `next.run()` (CORS, request IDs, ...) are sent with error
 responses too.
 
 ```zig
@@ -169,7 +156,7 @@ Routes are declared as a tree of comptime `azig.Router` values. A router has a `
 `middlewares`, its `handlers` and nested routers in `routes`. Handlers are built with `.get`,
 `.post`, `.put`, `.patch`, `.delete`, `.head`, `.options` and `.any` (every method), each taking a
 path (relative to its router) and a handler function. `.on(method, path, handler, options)` also
-takes the handler's own `middlewares` and `config`:
+takes the handler's own `middlewares` and [route settings](#route-settings):
 
 ```zig
 const std = @import("std");
@@ -183,7 +170,7 @@ const router: azig.Router = .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{
             .get("/users", listUsers),
-            .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .config = .{ .status = .created } }),
+            .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .status = .created }),
             .get("/users/me", getMe),
             .get("/users/:id", getUser),
             .get("/users/:id/posts/:post", getPost),
@@ -192,14 +179,8 @@ const router: azig.Router = .{
     }},
 };
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
-    var server = try azig.Server(.{}).init(allocator, .{}, router, {});
-    defer server.deinit();
-    try server.start();
+pub fn main(init: std.process.Init) !void {
+    try azig.run(init.gpa, router, .{});
 }
 ```
 
@@ -208,18 +189,18 @@ pub fn main() !void {
 * A root router without `routes`, whose handlers have no path (`.any("", onRequest)`), handles every path.
 * The router must be known at compile time.
 
-### Route config
+### Route settings
 
-Routers and handlers take an optional `config` (`azig.RouteConfig`). A router's config covers every
+Routers, and handlers through `on`, take these optional fields. A router's value covers every
 route below it; for each field, the value set closest to the handler wins:
 
 ```zig
 const router: azig.Router = .{ .routes = &.{.{
     .path = "/jobs",
-    .config = .{ .status = .accepted },
+    .status = .accepted,
     .handlers = &.{
         .post("", enqueueJob), // 202
-        .on(.PUT, "/:id", replaceJob, .{ .config = .{ .status = .ok } }), // 200
+        .on(.PUT, "/:id", replaceJob, .{ .status = .ok }), // 200
     },
 }} };
 ```
@@ -236,7 +217,7 @@ const router: azig.Router = .{ .routes = &.{.{
 
 Content negotiation is how a client and a route agree on the format of what they exchange. The
 client says what it sends in `Content-Type` and what it wants back in `Accept`. The route declares
-what it handles in its config:
+what it handles in its [settings](#route-settings):
 
 | Config     | Checks the request's | Fails with | The handler finds the result in |
 |------------|----------------------|------------|---------------------------------|
@@ -245,12 +226,12 @@ what it handles in its config:
 
 Both run once the router's middlewares have, before the route's parameters are validated,
 `consumes` first. A failed check stops the request there, so the handler only runs when both
-sides agree. Like every config field, both are inherited by the
+sides agree. Like every route setting, both are inherited by the
 routes below a router, and `&.{}` turns them off for a subtree.
 
 ```zig
 const router: azig.Router = .{
-    .config = .{ .produces = &.{ "application/json", "text/html" } },
+    .produces = &.{ "application/json", "text/html" },
     .handlers = &.{.get("/report", report)},
 };
 
@@ -266,7 +247,7 @@ body's media type, without parameters, in `request.content_type`.
 ### Body size
 
 The server's `limits.max_payload_size` (1 MiB by default) applies to every request, unless the route
-it matches sets its own in its config. Like every config field, a router's value covers the routes
+it matches sets its own. Like every route setting, a router's value covers the routes
 below it:
 
 ```zig
@@ -274,7 +255,7 @@ const router: azig.Router = .{
     .handlers = &.{.post("/comments", addComment)}, // 1 MiB
     .routes = &.{.{
         .path = "/uploads",
-        .config = .{ .max_payload_size = 100 << 20 }, // 100 MiB
+        .max_payload_size = 100 << 20, // 100 MiB
         .handlers = &.{ .post("/videos", addVideo), .post("/avatars", setAvatar) },
     }},
 };
@@ -283,12 +264,12 @@ const router: azig.Router = .{
 ## Middlewares
 
 A middleware is a function that takes, besides any [handler parameter](#handlers), an
-`azig.Action`. `action.next()` runs the rest of the request: the next middleware, or the handler
+`azig.Next`. `next.run()` runs the rest of the request: the next middleware, or the handler
 when there are none left. A middleware that does not call it ends the request there.
 
 ```zig
-fn logRequest(request: *azig.Request, response: *azig.Response, action: azig.Action) !void {
-    try action.next();
+fn logRequest(request: *azig.Request, response: *azig.Response, next: azig.Next) !void {
+    try next.run();
     std.log.info("{s} {s}: {d}", .{ request.method, request.path, response.status_code });
 }
 ```
@@ -311,9 +292,9 @@ const router: azig.Router = .{
     },
 };
 
-fn ownAccountOnly(path: azig.Path(UserId), context: *RequestContext, action: azig.Action) !void {
+fn ownAccountOnly(path: azig.Path(UserId), context: *RequestContext, next: azig.Next) !void {
     if (path.id != context.user_id) return error.Forbidden;
-    try action.next();
+    try next.run();
 }
 ```
 
@@ -397,10 +378,10 @@ const CurrentUser = struct {
 
     id: u32,
 
-    pub fn extract(action: azig.Action, issues: *azig.Issues) !azig.Extraction(CurrentUser) {
-        const token = action.request.getHeader("Authorization") orelse return .missing;
+    pub fn extract(next: azig.Next, issues: *azig.Issues) !azig.Extraction(CurrentUser) {
+        const token = next.request.getHeader("Authorization") orelse return .missing;
         const id = sessions.lookup(token) orelse {
-            try issues.add(action.response.allocator(), location, missing_path, "is not a valid token");
+            try issues.add(location, missing_path, "is not a valid token");
             return .invalid;
         };
         return .{ .ok = .{ .id = id } };
@@ -537,12 +518,12 @@ fn report(io: std.Io, query: azig.Query(Month), response: *azig.Response) !void 
 }
 ```
 
-**A whole handler:** with `.offload = true` in its [route config](#route-config), the handler
+**A whole handler:** with `.offload = true` in its [route settings](#route-settings), the handler
 runs on the pool. Its `std.Io` parameter gets a `std.Io.Threaded` instead of the loop's `io`, so
 blocking calls are fine there. Validation and middlewares still run on the loop first.
 
 ```zig
-.on(.GET, "/legacy", callsBlockingDriver, .{ .config = .{ .offload = true } }),
+.on(.GET, "/legacy", callsBlockingDriver, .{ .offload = true }),
 ```
 
 Offloaded code runs in parallel with the loop and with other offloaded code:
@@ -552,13 +533,13 @@ Offloaded code runs in parallel with the loop and with other offloaded code:
 
 ## Configuration
 
-`Server.init` takes a `Config` (known at compile time); call `deinit` on the server once `start()` has returned. Every field has a default:
+`azig.run` and the server's `.config` option take a `Config`. Every field has a default:
 
 ```zig
-var server = try azig.Server(.{}).init(allocator, .{
+try azig.run(init.gpa, router, .{
     .listen = .{ .address = "127.0.0.1", .port = 8080 },
     .limits = .{ .timeout = 5_000 },
-}, router, {});
+});
 ```
 
 **`listen`**: where the server accepts connections.
@@ -597,20 +578,16 @@ var server = try azig.Server(.{}).init(allocator, .{
 
 ## Stopping the server
 
-`stop()` can be called from any thread. It returns immediately; `start()` returns once open
-connections have been closed
+`azig.run` is `init`, `start` and `deinit`; use them to stop the server. `stop()` can be called
+from any thread. It returns immediately; `start()` returns once open connections have been closed
 
 ```zig
 const std = @import("std");
 const azig = @import("azig");
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
+pub fn main(init: std.process.Init) !void {
     const Server = azig.Server(.{});
-    var server = try Server.init(allocator, .{}, .{ .handlers = &.{.get("/", hello)} }, {});
+    var server = Server.init(init.gpa, .{ .handlers = &.{.get("/", hello)} }, .{});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, Server.start, .{&server});
 

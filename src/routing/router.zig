@@ -1,5 +1,5 @@
 const std = @import("std");
-const Action = @import("action.zig").Action;
+const Next = @import("next.zig").Next;
 const inject = @import("inject.zig");
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const http_response = @import("../http/response.zig");
@@ -36,19 +36,19 @@ pub const Params = struct {
     }
 };
 
-/// Per-route settings; set on a router or handler, inherited and overridden down the tree.
+/// The route settings of a router or handler, inherited and overridden down the tree.
 pub const RouteConfig = struct {
-    /// The status a response starts with, before middlewares and the handler run. Defaults to 200.
     status: ?std.http.Status = null,
-    /// Media types the handler can send ("application/json"), most preferred first.
     produces: ?[]const []const u8 = null,
-    /// Media ranges a request body may have ("application/json", "image/*", "*/*"). A body
-    /// outside them, or without `Content-Type`, gets a 415; requests without a body pass.
     consumes: ?[]const []const u8 = null,
-    /// Runs the handler on the offload pool's threads instead of the event loop. Defaults to false.
     offload: ?bool = null,
-    /// Largest accepted request body, in bytes, replacing `Config.limits.max_payload_size`.
     max_payload_size: ?u64 = null,
+
+    fn of(comptime x: anytype) RouteConfig {
+        var out: RouteConfig = .{};
+        for (@typeInfo(RouteConfig).@"struct".field_names) |name| @field(out, name) = @field(x, name);
+        return out;
+    }
 
     pub fn merge(self: RouteConfig, over: RouteConfig) RouteConfig {
         var out = self;
@@ -110,8 +110,8 @@ pub const ResolvedRouteConfig = struct {
     }
 };
 
-const MiddlewareFn = Action.Fn;
-const EndpointFn = Action.Fn;
+const MiddlewareFn = Next.Fn;
+const EndpointFn = Next.Fn;
 
 /// A comptime tree of routes. Its handlers are only compiled by the server, which knows the
 /// context types they take.
@@ -121,8 +121,18 @@ pub const Router = struct {
     middlewares: Middlewares = .{},
     handlers: []const Handler = &.{},
     routes: []const Router = &.{},
-    /// Inherited by every handler and router below this one. See `RouteConfig`.
-    config: RouteConfig = .{},
+
+    /// The status a response starts with, before middlewares and the handler run. Defaults to 200.
+    status: ?std.http.Status = null,
+    /// Media types the handlers can send ("application/json"), most preferred first.
+    produces: ?[]const []const u8 = null,
+    /// Media ranges a request body may have ("application/json", "image/*", "*/*"). A body
+    /// outside them, or without `Content-Type`, gets a 415; requests without a body pass.
+    consumes: ?[]const []const u8 = null,
+    /// Runs the handlers on the offload pool's threads instead of the event loop. Defaults to false.
+    offload: ?bool = null,
+    /// Largest accepted request body, in bytes, replacing `Config.limits.max_payload_size`.
+    max_payload_size: ?u64 = null,
 
     /// `.of(.{ authenticate, logRequest })`
     pub const Middlewares = struct {
@@ -151,13 +161,17 @@ pub const Router = struct {
         /// A tuple type holding the handler function, like `Middlewares.fns`.
         func: type,
         middlewares: Middlewares,
-        /// Overrides the routers' config for this handler only. See `RouteConfig`.
         config: RouteConfig,
 
+        /// The route settings override the routers' for this handler only; see `Router`.
         pub const Options = struct {
             /// Run after the route's parameters, theirs included, are validated.
             middlewares: Middlewares = .{},
-            config: RouteConfig = .{},
+            status: ?std.http.Status = null,
+            produces: ?[]const []const u8 = null,
+            consumes: ?[]const []const u8 = null,
+            offload: ?bool = null,
+            max_payload_size: ?u64 = null,
         };
 
         pub fn on(comptime method: ?std.http.Method, comptime path: []const u8, comptime f: anytype, comptime opts: Options) Handler {
@@ -166,7 +180,7 @@ pub const Router = struct {
                 .method = method,
                 .func = @TypeOf(.{f}),
                 .middlewares = opts.middlewares,
-                .config = inject.configFor(f, opts.middlewares.tuple(), opts.config, whereOf(method, path)),
+                .config = inject.configFor(f, opts.middlewares.tuple(), .of(opts), whereOf(method, path)),
             };
         }
 
@@ -277,7 +291,7 @@ pub fn failWith(err: MatchError) EndpointFn {
 
 fn failEndpoint(comptime err: MatchError) EndpointFn {
     return struct {
-        fn f(_: Action) anyerror!void {
+        fn f(_: Next) anyerror!void {
             return err;
         }
     }.f;
@@ -504,7 +518,7 @@ fn insert(
     const at = descend(nodes, count, parent, router.path);
     const mws: []const MiddlewareFn = inherited ++ compileMiddlewares(Injector, router.middlewares, false);
     const miss_mws: []const MiddlewareFn = inherited_miss ++ compileMiddlewares(Injector, router.middlewares, true);
-    const cfg = inherited_config.merge(router.config);
+    const cfg = inherited_config.merge(.of(router));
     mount(&nodes[at], miss_mws);
 
     for (router.handlers) |h| {
@@ -636,7 +650,7 @@ const testing = std.testing;
 const TestRouter = Router;
 const http_request = @import("../http/request.zig");
 const TestRequest = http_request.Request;
-const TestAction = Action;
+const TestAction = Next;
 
 var last_tag: ?u8 = null;
 
@@ -655,16 +669,16 @@ fn tagOf(entry: *const Entry) !u8 {
     defer http_response.deinit(&response);
     last_tag = null;
     const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };
-    try action.next();
+    try action.run();
     return last_tag.?;
 }
 
 fn testMiddleware(action: TestAction) anyerror!void {
-    try action.next();
+    try action.run();
 }
 
 fn testMiddleware2(action: TestAction) anyerror!void {
-    try action.next();
+    try action.run();
 }
 
 const test_root: TestRouter = .{
@@ -804,7 +818,7 @@ var route_middleware_runs: u32 = 0;
 
 fn countingMiddleware(action: TestAction) !void {
     route_middleware_runs += 1;
-    try action.next();
+    try action.run();
 }
 
 test "router: a handler's own middlewares run in its endpoint, and only for that handler" {
@@ -956,14 +970,14 @@ test "router: config is inherited and the closest one wins" {
         .handlers = &.{.get("/plain", cb(1))},
         .routes = &.{.{
             .path = "/api",
-            .config = .{ .status = .accepted },
+            .status = .accepted,
             .handlers = &.{
                 .get("/inherit", cb(2)),
-                .on(.POST, "/own", cb(3), .{ .config = .{ .status = .created } }),
+                .on(.POST, "/own", cb(3), .{ .status = .created }),
             },
             .routes = &.{
                 .{ .path = "/deeper", .handlers = &.{.get("", cb(4))} },
-                .{ .path = "/reset", .config = .{ .status = .ok }, .handlers = &.{.get("", cb(5))} },
+                .{ .path = "/reset", .status = .ok, .handlers = &.{.get("", cb(5))} },
             },
         }},
     });
@@ -986,11 +1000,11 @@ test "router: RouteConfig.merge replaces only the fields that are set" {
 
 test "router: produces is inherited, and an empty list turns it off" {
     const Cfg = Compiled(void, void, .{
-        .config = .{ .produces = &.{ "application/json", "text/html" } },
+        .produces = &.{ "application/json", "text/html" },
         .handlers = &.{
             .get("/a", cb(1)),
-            .on(.GET, "/b", cb(2), .{ .config = .{ .produces = &.{} } }),
-            .on(.GET, "/c", cb(3), .{ .config = .{ .status = .created } }),
+            .on(.GET, "/b", cb(2), .{ .produces = &.{} }),
+            .on(.GET, "/c", cb(3), .{ .status = .created }),
         },
     });
     var params: Params = .{};
@@ -1003,11 +1017,11 @@ test "router: produces is inherited, and an empty list turns it off" {
 
 test "router: consumes is inherited, allows wildcards, and an empty list turns it off" {
     const Cfg = Compiled(void, void, .{
-        .config = .{ .consumes = &.{ "application/json", "image/*" } },
+        .consumes = &.{ "application/json", "image/*" },
         .handlers = &.{
             .post("/a", cb(1)),
-            .on(.POST, "/b", cb(2), .{ .config = .{ .consumes = &.{} } }),
-            .on(.POST, "/c", cb(3), .{ .config = .{ .consumes = &.{"*/*"} } }),
+            .on(.POST, "/b", cb(2), .{ .consumes = &.{} }),
+            .on(.POST, "/c", cb(3), .{ .consumes = &.{"*/*"} }),
         },
     });
     var params: Params = .{};
@@ -1023,10 +1037,10 @@ test "router: max_payload_size is inherited, and the table knows whether any rou
         .handlers = &.{.post("/plain", cb(1))},
         .routes = &.{.{
             .path = "/uploads",
-            .config = .{ .max_payload_size = 1 << 20 },
+            .max_payload_size = 1 << 20,
             .handlers = &.{
                 .post("/big", cb(2)),
-                .on(.POST, "/small", cb(3), .{ .config = .{ .max_payload_size = 10 } }),
+                .on(.POST, "/small", cb(3), .{ .max_payload_size = 10 }),
             },
         }},
     });
@@ -1039,7 +1053,7 @@ test "router: max_payload_size is inherited, and the table knows whether any rou
 }
 
 fn pathMiddleware(_: inject.Path(@import("schema_validator").Schema(.{ .id = @import("schema_validator").Number(u32, .{}) }, .{})), action: TestAction) anyerror!void {
-    try action.next();
+    try action.run();
 }
 
 test "router: middlewares that take extractors do not run on 404 and 405" {
@@ -1060,7 +1074,7 @@ test "router: consumes and produces are checked before the parameters" {
         fn handler(_: inject.Body(Name)) void {}
     };
     const Routes = Compiled(void, void, .{ .handlers = &.{
-        .on(.PUT, "/x", S.handler, .{ .config = .{ .produces = &.{"application/json"} } }),
+        .on(.PUT, "/x", S.handler, .{ .produces = &.{"application/json"} }),
     } });
     var params: Params = .{};
     const entry = try Routes.match(.PUT, "/x", &params);
@@ -1073,5 +1087,5 @@ test "router: consumes and produces are checked before the parameters" {
     request.body = "{\"name\": \"\"}";
     var response = http_response.init(arena.allocator());
     const action: TestAction = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };
-    try testing.expectError(error.NotAcceptable, action.next());
+    try testing.expectError(error.NotAcceptable, action.run());
 }

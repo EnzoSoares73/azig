@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 4) return error.InvalidArguments;
 
     const router: azig.Router = comptime .{ .handlers = &.{.get("", whoAmI)} };
-    var server = try azig.Server(.{}).init(std.heap.smp_allocator, .{ .listen = .{ .address = "127.0.0.1" }, .workers = .{ .processes = 2, .threads = 1 } }, router, {});
+    var server = azig.Server(.{}).init(std.heap.smp_allocator, router, .{ .config = .{ .listen = .{ .address = "127.0.0.1" }, .workers = .{ .processes = 2, .threads = 1 } } });
     defer server.deinit();
     server.config.listen.port = try std.fmt.parseInt(u16, args[1], 10);
     server.config.listen.reuse_port = std.mem.eql(u8, args[2], "1");

@@ -1,5 +1,5 @@
 //! The server `bench/wrk.sh` benchmarks: an empty 200 on every path. The worker layout comes
-//! from build options (`zig build bench -Dbench-workers=4 ...`), since `Config` is comptime.
+//! from build options (`zig build bench -Dbench-workers=4 ...`).
 
 const std = @import("std");
 const azig = @import("azig");
@@ -16,9 +16,7 @@ pub fn main() !void {
         .workers = .{ .processes = options.num_workers, .threads = options.threads },
     };
 
-    var server = try azig.Server(.{}).init(std.heap.smp_allocator, config, router, {});
-    defer server.deinit();
-    try server.start();
+    try azig.run(std.heap.smp_allocator, router, config);
 }
 
 fn onResponse(_: std.Io, _: *azig.Request, _: *azig.Response) !void {}

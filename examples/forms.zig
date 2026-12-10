@@ -17,19 +17,13 @@ const Photo = azig.Form(.{
 
 const router: azig.Router = .{
     .handlers = &.{
-        .on(.POST, "/photos", addPhoto, .{ .config = .{ .max_payload_size = 32 << 20 } }),
+        .on(.POST, "/photos", addPhoto, .{ .max_payload_size = 32 << 20 }),
         .post("/search", search),
     },
 };
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
-    var server = try azig.Server(.{}).init(allocator, .{}, router, {});
-    defer server.deinit();
-    try server.start();
+pub fn main(init: std.process.Init) !void {
+    try azig.run(init.gpa, router, .{});
 }
 
 fn addPhoto(form: azig.Body(Photo), response: *azig.Response) !void {

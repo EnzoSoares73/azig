@@ -11,8 +11,8 @@ const http_request = @import("../http/request.zig");
 const Request = http_request.Request;
 const HttpError = @import("../http/http_error.zig").HttpError;
 const negotiation = @import("../http/negotiation.zig");
-const action_mod = @import("action.zig");
-const Action = action_mod.Action;
+const next_mod = @import("next.zig");
+const Next = next_mod.Next;
 const RouteConfig = @import("router.zig").RouteConfig;
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const libuv_io = @import("../io/libuv.zig");
@@ -27,18 +27,20 @@ pub const Issue = struct {
 };
 
 pub const Issues = struct {
+    arena: std.mem.Allocator,
     list: std.ArrayList(Issue) = .empty,
     malformed: bool = false,
 
-    pub fn add(self: *Issues, arena: std.mem.Allocator, location: []const u8, path: []const u8, message: []const u8) !void {
-        try self.list.append(arena, .{ .location = location, .path = path, .message = message });
+    pub fn add(self: *Issues, location: []const u8, path: []const u8, message: []const u8) !void {
+        try self.list.append(self.arena, .{ .location = location, .path = path, .message = message });
     }
 
-    fn addAll(self: *Issues, arena: std.mem.Allocator, location: []const u8, found: []const sv.Issue) !void {
+    fn addAll(self: *Issues, location: []const u8, found: []const sv.Issue) !void {
+        const arena = self.arena;
         for (found) |issue| {
             var message: std.Io.Writer.Allocating = .init(arena);
             sv.English.writeCode(issue.code, &message.writer) catch return error.OutOfMemory;
-            try self.add(arena, location, try std.fmt.allocPrint(arena, "{f}", .{issue.path("")}), message.written());
+            try self.add(location, try std.fmt.allocPrint(arena, "{f}", .{issue.path("")}), message.written());
         }
     }
 
@@ -114,7 +116,7 @@ pub fn Path(comptime S: type) type {
             switch (try S.parseFieldsLeaky(arena, action.request.path_params.items())) {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
-                    try issues.addAll(arena, location, found);
+                    try issues.addAll(location, found);
                     return .invalid;
                 },
             }
@@ -132,7 +134,7 @@ pub fn Query(comptime S: type) type {
             switch (try S.parseFieldsLeaky(arena, action.request.query_params.list.items)) {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
-                    try issues.addAll(arena, location, found);
+                    try issues.addAll(location, found);
                     return .invalid;
                 },
             }
@@ -162,7 +164,7 @@ pub fn Body(comptime B: type) type {
                 };
                 if (outcome.value) |v| return .{ .ok = v };
                 issues.malformed = issues.malformed or outcome.malformed;
-                try issues.addAll(arena, location, outcome.issues);
+                try issues.addAll(location, outcome.issues);
                 return .invalid;
             }
             _ = try bodyType(action.request, action.response, &.{json_media_type});
@@ -170,7 +172,7 @@ pub fn Body(comptime B: type) type {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
                     issues.malformed = issues.malformed or found[0].code == .invalid_json;
-                    try issues.addAll(arena, location, found);
+                    try issues.addAll(location, found);
                     return .invalid;
                 },
             }
@@ -411,8 +413,8 @@ pub fn configFor(comptime f: anytype, comptime middlewares: anytype, comptime co
 pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
     return struct {
         /// False when the request was rejected; the response then holds the 400 or 422.
-        fn extractAll(comptime params: []const type, store: *Store(params), action: Action) !bool {
-            var issues: Issues = .{};
+        fn extractAll(comptime params: []const type, store: *Store(params), action: Next) !bool {
+            var issues: Issues = .{ .arena = action.response.allocator() };
             var rejected = false;
             inline for (params, 0..) |P, i| {
                 const T = comptime extractorOf(P).?;
@@ -424,7 +426,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                     } else {
                         const location = if (@hasDecl(Impl, "location")) Impl.location else "request";
                         const path = if (@hasDecl(Impl, "missing_path")) Impl.missing_path else "";
-                        try issues.add(action.response.allocator(), location, path, "is required");
+                        try issues.add(location, path, "is required");
                         rejected = true;
                     },
                     .invalid => rejected = true,
@@ -441,7 +443,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
             comptime is_handler: bool,
             comptime params: []const type,
             store: *const Store(params),
-            action: Action,
+            action: Next,
             io: std.Io,
         ) std.meta.ArgsTuple(FnType(f)) {
             var args: std.meta.ArgsTuple(FnType(f)) = undefined;
@@ -459,8 +461,8 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                     args[i] = @ptrCast(@alignCast(action.chain.app_context));
                 } else if (comptime RequestContext != void and T == *RequestContext) {
                     args[i] = @ptrCast(@alignCast(action.chain.request_context));
-                } else if (comptime T == Action) {
-                    if (is_handler) @compileError(where ++ ": only middlewares can take an Action, to call next");
+                } else if (comptime T == Next) {
+                    if (is_handler) @compileError(where ++ ": only middlewares can take an Next, to call next");
                     args[i] = action;
                 } else {
                     @compileError(where ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T));
@@ -477,7 +479,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
             };
         }
 
-        pub fn endpoint(comptime f: anytype, comptime middlewares: anytype, comptime where: []const u8) Action.Fn {
+        pub fn endpoint(comptime f: anytype, comptime middlewares: anytype, comptime where: []const u8) Next.Fn {
             comptime checkConcrete(f, where);
             comptime checkReturn(f, where, true);
             inline for (0..middlewares.len) |k| {
@@ -488,8 +490,8 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                 const params = extractorParams(f, middlewares);
                 const S = Store(params);
 
-                fn run(action: Action) anyerror!void {
-                    try action_mod.checkRoute(action);
+                fn run(action: Next) anyerror!void {
+                    try next_mod.checkRoute(action);
                     var store: S = undefined;
                     if (!try extractAll(params, &store, action)) return;
                     var inner = action;
@@ -499,9 +501,9 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                     return step(0)(inner);
                 }
 
-                fn step(comptime k: usize) Action.Fn {
+                fn step(comptime k: usize) Next.Fn {
                     return struct {
-                        fn run(action: Action) anyerror!void {
+                        fn run(action: Next) anyerror!void {
                             const store: *const S = @ptrCast(@alignCast(action.chain.extracted.?));
                             if (k == middlewares.len) return finish(action, store);
                             var next = action;
@@ -511,7 +513,7 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                     }.run;
                 }
 
-                fn finish(action: Action, store: *const S) anyerror!void {
+                fn finish(action: Next, store: *const S) anyerror!void {
                     const offloaded = action.chain.config.offload;
                     const io = if (offloaded) libuv_io.threadedIo(action.io) else action.io;
                     const args = argsFor(f, where, true, params, store, action, io);
@@ -524,15 +526,15 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
             }.run;
         }
 
-        pub fn middleware(comptime f: anytype) Action.Fn {
-            if (comptime FnType(f) == @typeInfo(Action.Fn).pointer.child) return f;
+        pub fn middleware(comptime f: anytype) Next.Fn {
+            if (comptime FnType(f) == @typeInfo(Next.Fn).pointer.child) return f;
             const where = "middleware " ++ @typeName(FnType(f));
             comptime checkConcrete(f, where);
             comptime checkReturn(f, where, false);
             return struct {
                 const params = extractorParams(f, .{});
 
-                fn run(next: Action) anyerror!void {
+                fn run(next: Next) anyerror!void {
                     var store: Store(params) = undefined;
                     if (!try extractAll(params, &store, next)) return;
                     try Caller(f).call(argsFor(f, where, false, params, &store, next, next.io));
@@ -547,7 +549,7 @@ const form_schema = @import("form_schema.zig");
 const test_allowed_methods: *const [6][]const u8 = &.{ "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD" };
 const TestContext = struct { user: u32 = 0 };
 const TestRequest = Request;
-const TestAction = Action;
+const TestAction = Next;
 const TestInjector = Injector(void, TestContext);
 
 const Search = sv.Schema(.{
@@ -576,7 +578,7 @@ const Harness = struct {
         }
         self.request.body = body;
         const action: TestAction = .{ .io = testing.io, .request = &self.request, .response = &self.response, .chain = .{ .request_context = &self.context, .middleware_list = &.{}, .endpoint = endpoint } };
-        try action.next();
+        try action.run();
     }
 
     fn deinit(self: *Harness) void {
@@ -593,7 +595,7 @@ const Rename = struct {
     fn middleware(path: Path(UserPath), context: *TestContext, action: TestAction) !void {
         seen_by_middleware = true;
         context.user = path.id * 10;
-        try action.next();
+        try action.run();
     }
 
     fn handler(query: Query(Search), path: Path(UserPath), body: Body(NewName), context: *TestContext) !void {
@@ -740,7 +742,7 @@ test "router middlewares extract their own parameters" {
         var id: u32 = 0;
         fn mw(path: Path(UserPath), action: TestAction) !void {
             id = path.id;
-            try action.next();
+            try action.run();
         }
         fn handler() void {}
     };
@@ -753,21 +755,21 @@ test "router middlewares extract their own parameters" {
     h.request.path_params.fields[0] = .{ .name = "id", .value = "0" };
     h.request.path_params.len = 1;
     const action: TestAction = .{ .io = testing.io, .request = &h.request, .response = &h.response, .chain = .{ .middleware_list = &.{TestInjector.middleware(S.mw)}, .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id") } };
-    try action.next();
+    try action.run();
     try testing.expectEqual(@as(u16, 400), h.response.status_code);
 
     h.request.path_params.fields[0].value = "6";
     h.response.status_code = 200;
-    try action.next();
+    try action.run();
     try testing.expectEqual(@as(u32, 6), S.id);
 }
 
 test "handlers and middlewares get the app context" {
     const App = struct { hits: u32 = 0 };
     const S = struct {
-        fn mw(app: *App, path: Path(UserPath), action: Action) !void {
+        fn mw(app: *App, path: Path(UserPath), action: Next) !void {
             app.hits += path.id;
-            try action.next();
+            try action.run();
         }
         fn handler(path: Path(UserPath), app: *App) void {
             app.hits += path.id;
@@ -781,8 +783,8 @@ test "handlers and middlewares get the app context" {
     try http_request.parseRequest(&request, try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
     request.path_params.fields[0] = .{ .name = "id", .value = "4" };
     request.path_params.len = 1;
-    const action: Action = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .app_context = &app, .middleware_list = &.{}, .endpoint = Injector(App, void).endpoint(S.handler, .{S.mw}, "GET /u/:id") } };
-    try action.next();
+    const action: Next = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .app_context = &app, .middleware_list = &.{}, .endpoint = Injector(App, void).endpoint(S.handler, .{S.mw}, "GET /u/:id") } };
+    try action.run();
     try testing.expectEqual(@as(u32, 8), app.hits);
 }
 
@@ -965,7 +967,7 @@ const CurrentUser = struct {
     pub fn extract(action: TestAction, issues: *Issues) !Extraction(CurrentUser) {
         const token = action.request.getHeader("Authorization") orelse return .missing;
         if (!std.mem.eql(u8, token, "secret")) {
-            try issues.add(action.response.allocator(), location, missing_path, "is not a valid token");
+            try issues.add(location, missing_path, "is not a valid token");
             return .invalid;
         }
         return .{ .ok = .{ .id = 42 } };
@@ -1002,7 +1004,7 @@ test "an extractor taken required and optional is extracted once" {
     const S = struct {
         var id: ?u32 = null;
         fn mw(_: ?Path(UserPath), _: Body(NewName), action: TestAction) !void {
-            try action.next();
+            try action.run();
         }
         fn handler(path: ?Path(UserPath), _: ?Body(NewName)) void {
             id = if (path) |p| p.id else null;

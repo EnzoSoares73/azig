@@ -14,18 +14,12 @@ const router: azig.Router = .{
     .handlers = &.{
         .post("/checksum", checksum),
         .get("/primes", primes),
-        .on(.GET, "/blocking", blocking, .{ .config = .{ .offload = true } }),
+        .on(.GET, "/blocking", blocking, .{ .offload = true }),
     },
 };
 
-pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }).init;
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
-
-    var server = try azig.Server(.{}).init(allocator, .{}, router, {});
-    defer server.deinit();
-    try server.start();
+pub fn main(init: std.process.Init) !void {
+    try azig.run(init.gpa, router, .{});
 }
 
 /// Stays on the event loop, but lets it serve other requests every 64 KiB.
