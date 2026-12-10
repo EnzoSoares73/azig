@@ -12,20 +12,25 @@ pub const Field = struct {
 pub const ValueIterator = struct {
     items: []const Field,
     name: []const u8,
+    eql: *const fn (stored: []const u8, name: []const u8) bool = exact,
     index: usize = 0,
 
     pub fn next(it: *ValueIterator) ?[]const u8 {
         while (it.index < it.items.len) {
             const field = it.items[it.index];
             it.index += 1;
-            if (mem.eql(u8, field.name, it.name)) return field.value;
+            if (it.eql(field.name, it.name)) return field.value;
         }
         return null;
     }
 };
 
+fn exact(stored: []const u8, name: []const u8) bool {
+    return mem.eql(u8, stored, name);
+}
+
 /// Ordered name/value pairs (headers, query parameters). Repeated names are kept. Names are
-/// matched exactly: request header names are stored in canonical form (`Content-Length`).
+/// matched exactly; `Request.getHeader` normalizes its argument instead.
 /// Only the list is owned; names and values are borrowed.
 pub const Fields = struct {
     allocator: Allocator,

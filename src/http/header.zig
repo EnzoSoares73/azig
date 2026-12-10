@@ -26,6 +26,35 @@ pub fn isTokenChar(c: u8) bool {
     };
 }
 
+/// Rewrites a header name in canonical form: `content-type` becomes `Content-Type`.
+pub fn canonicalize(name: []u8) void {
+    var casing: Casing = .{};
+    for (name) |*c| c.* = casing.next(c.*);
+}
+
+/// Whether `name`, in canonical form, is `other` once canonicalized.
+pub fn eqlCanonical(name: []const u8, other: []const u8) bool {
+    if (name.len != other.len) return false;
+    var casing: Casing = .{};
+    for (name, other) |a, b| {
+        if (a != casing.next(b)) return false;
+    }
+    return true;
+}
+
+const Casing = struct {
+    upper: bool = true,
+
+    fn next(self: *Casing, c: u8) u8 {
+        if (self.upper and ascii.isAlphabetic(c)) {
+            self.upper = false;
+            return ascii.toUpper(c);
+        }
+        self.upper = c == '-';
+        return ascii.toLower(c);
+    }
+};
+
 const testing = std.testing;
 
 test "header name validation" {
@@ -35,6 +64,17 @@ test "header name validation" {
     try testing.expect(!isValidName("Content-Length "));
     try testing.expect(!isValidName("Bad:Name"));
     try testing.expect(!isValidName("X-Injected\r\nSet-Cookie"));
+}
+
+test "canonical header names" {
+    var name = "x-REQUEST-id".*;
+    canonicalize(&name);
+    try testing.expectEqualStrings("X-Request-Id", &name);
+    try testing.expect(eqlCanonical("Content-Type", "content-type"));
+    try testing.expect(eqlCanonical("Content-Type", "CONTENT-TYPE"));
+    try testing.expect(eqlCanonical("Content-Type", "Content-Type"));
+    try testing.expect(!eqlCanonical("Content-Type", "Content-Length"));
+    try testing.expect(!eqlCanonical("Content-Type", "content-type "));
 }
 
 test "header value validation" {

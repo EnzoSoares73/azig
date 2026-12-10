@@ -21,15 +21,15 @@ pub const Request = struct {
     /// The body's media type without parameters, set when the route has `consumes`.
     content_type: ?[]const u8 = null,
 
-    /// The first value of a header. `name` must be canonical (`Content-Length`, not
-    /// `content-length`): the parser stores names that way.
+    /// The first value of a header. `name` is matched case-insensitively.
     pub fn getHeader(self: *const Request, name: []const u8) ?[]const u8 {
-        return self.headers.get(name);
+        var values = self.getHeaders(name);
+        return values.next();
     }
 
-    /// Every value of a header, in order. `name` must be canonical, as in `getHeader`.
+    /// Every value of a header, in order.
     pub fn getHeaders(self: *const Request, name: []const u8) ValueIterator {
-        return self.headers.getAll(name);
+        return .{ .items = self.headers.items(), .name = name, .eql = http_header.eqlCanonical };
     }
 
     pub fn parseForm(self: *const Request, arena: mem.Allocator, options: form.Options) (HttpError || mem.Allocator.Error)!form.FormData {
@@ -295,7 +295,7 @@ fn parseHeaders(self: *Request, request_raw: []u8, start: usize) !usize {
         }
         const value = mem.trim(u8, request_raw[i + colon_pos + 1 .. line_end], " \t");
 
-        capitalizeHeaderName(key);
+        http_header.canonicalize(key);
 
         // These decide how the request is routed and framed, so a repeated value is
         // ambiguous (and a request smuggling vector).
@@ -321,19 +321,6 @@ fn isSingletonHeader(name: []const u8) bool {
     return std.mem.eql(u8, name, "Host") or
         std.mem.eql(u8, name, "Content-Length") or
         std.mem.eql(u8, name, "Transfer-Encoding");
-}
-
-fn capitalizeHeaderName(name: []u8) void {
-    var capitalize = true;
-    for (name) |*c| {
-        if (capitalize and ascii.isAlphabetic(c.*)) {
-            c.* = ascii.toUpper(c.*);
-            capitalize = false;
-        } else {
-            c.* = ascii.toLower(c.*);
-            capitalize = (c.* == '-');
-        }
-    }
 }
 
 fn isValidHost(host: []const u8) bool {

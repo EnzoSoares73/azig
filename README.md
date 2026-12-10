@@ -146,9 +146,9 @@ fn onlyRoot(request: *azig.Request) !void {
 
 On the request side, `request.method`, `request.path`, `request.body`, `request.getHeader(name)`,
 `request.getHeaders(name)` (every value of a repeated header), `request.query_params` and
-`request.path_params` (both with `get(name)`) are available. Header names are normalized
-(`content-type` becomes `Content-Type`), and lookups only match that canonical form:
-`getHeader("Content-Type")`. For validated access, use [extractors](#validation) instead.
+`request.path_params` (both with `get(name)`) are available. Header names are case-insensitive:
+`getHeader("content-type")` finds `Content-Type`. For validated access, use
+[extractors](#validation) instead.
 
 ## Routing
 

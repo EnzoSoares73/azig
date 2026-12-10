@@ -75,6 +75,12 @@ test "parse POST request with body" {
 
     try testing.expectEqualStrings("application/json", request.getHeader("Content-Type").?);
     try testing.expectEqualStrings("18", request.getHeader("Content-Length").?);
+    try testing.expectEqualStrings("application/json", request.getHeader("content-type").?);
+    try testing.expectEqualStrings("example.com", request.getHeader("HOST").?);
+    try testing.expect(request.getHeader("content-typ") == null);
+    var lengths = request.getHeaders("CONTENT-length");
+    try testing.expectEqualStrings("18", lengths.next().?);
+    try testing.expect(lengths.next() == null);
 
     http_request.deinit(&request);
 }
@@ -610,7 +616,7 @@ test "parseRequest keeps every value of other repeated headers, in order" {
 
     try testing.expectEqual(@as(usize, 3), request.headers.count());
     try testing.expectEqualStrings("text/html", request.getHeader("Accept").?);
-    try testing.expectEqual(@as(?[]const u8, null), request.getHeader("accept"));
+    try testing.expectEqualStrings("text/html", request.getHeader("accept").?);
     var values = request.getHeaders("Accept");
     try testing.expectEqualStrings("text/html", values.next().?);
     try testing.expectEqualStrings("application/json", values.next().?);
