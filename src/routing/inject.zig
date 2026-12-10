@@ -80,6 +80,19 @@ pub const ExtractContext = struct {
     /// The request's arena, freed once the response has been sent.
     arena: std.mem.Allocator,
     io: std.Io,
+    /// Used by azig only; see `app`.
+    internal: struct {
+        app_context: *anyopaque,
+        app_type: []const u8,
+    },
+
+    /// The server's app context. `AppContext` must be the server's app context type; safe
+    /// builds panic otherwise.
+    pub fn app(self: ExtractContext, comptime AppContext: type) *AppContext {
+        if (std.debug.runtime_safety and !std.mem.eql(u8, self.internal.app_type, @typeName(AppContext)))
+            std.debug.panic("ExtractContext.app({s}): the server's app context is {s}", .{ @typeName(AppContext), self.internal.app_type });
+        return @ptrCast(@alignCast(self.internal.app_context));
+    }
 };
 
 /// `missing` is a 400 for a required parameter and null for an optional one.
@@ -461,6 +474,10 @@ pub fn Injector(comptime AppContext: type, comptime RequestContext: type) type {
                 .request = action.internal.request,
                 .arena = http_response.arenaAllocator(response),
                 .io = action.internal.io,
+                .internal = .{
+                    .app_context = action.internal.chain.app_context,
+                    .app_type = @typeName(AppContext),
+                },
             };
             var all: IssueList = .{ .arena = ctx.arena };
             var rejected = false;
@@ -864,6 +881,32 @@ test "handlers and middlewares get the app context" {
     const action: Next = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .app_context = &app, .middleware_list = &.{}, .endpoint = Injector(App, void).endpoint(S.handler, .{S.mw}, "GET /u/:id") } } };
     try action.run();
     try testing.expectEqual(@as(u32, 8), app.hits);
+}
+
+test "custom extractors get the app context" {
+    const App = struct { prefix: []const u8 };
+    const Greeting = struct {
+        text: []const u8,
+
+        pub fn extract(ctx: ExtractContext, _: *Issues) !Extraction(@This()) {
+            return .{ .ok = .{ .text = ctx.app(App).prefix } };
+        }
+    };
+    const S = struct {
+        var seen: []const u8 = "";
+        fn handler(greeting: Greeting) void {
+            seen = greeting.text;
+        }
+    };
+    var app: App = .{ .prefix = "hi" };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var response = http_response.init(arena.allocator());
+    var request = http_request.init(arena.allocator());
+    try http_request.parseRequest(&request, try arena.allocator().dupe(u8, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    const action: Next = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .app_context = &app, .middleware_list = &.{}, .endpoint = Injector(App, void).endpoint(S.handler, .{}, "GET /") } } };
+    try action.run();
+    try testing.expectEqualStrings("hi", S.seen);
 }
 
 const UserOut = sv.Schema(.{

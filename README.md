@@ -380,9 +380,9 @@ See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for eve
 ### Custom extractors
 
 Any type with an `extract` function can be a parameter. `extract` gets an `azig.ExtractContext`
-(`request`, `arena`, `io`) and returns an `azig.Extraction(T)`: `.{ .ok = value }`, `.missing`
-(a `400` with "is required", or `null` for an optional parameter), or `.invalid` after adding its
-issues:
+(`request`, `arena`, `io`, and the [app context](#contexts) through `ctx.app(AppContext)`) and
+returns an `azig.Extraction(T)`: `.{ .ok = value }`, `.missing` (a `400` with "is required", or
+`null` for an optional parameter), or `.invalid` after adding its issues:
 
 ```zig
 const CurrentUser = struct {
@@ -393,7 +393,7 @@ const CurrentUser = struct {
 
     pub fn extract(ctx: azig.ExtractContext, issues: *azig.Issues) !azig.Extraction(CurrentUser) {
         const token = ctx.request.getHeader("Authorization") orelse return .missing;
-        const id = sessions.lookup(token) orelse {
+        const id = ctx.app(AppContext).sessions.lookup(token) orelse {
             try issues.add("is not a valid token");
             return .invalid;
         };
