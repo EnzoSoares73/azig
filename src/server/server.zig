@@ -14,7 +14,7 @@ const suggested_buffer_size = @import("../constants.zig").suggested_buffer_size;
 const read_chunk_size = @import("../constants.zig").read_chunk_size;
 const ReusePool = @import("../pools/reuse_pool.zig").ReusePool;
 const Fields = @import("../http/fields.zig").Fields;
-const errorToStatusCode = @import("../http/http_error.zig").errorToStatusCode;
+const failure = @import("../http/failure.zig");
 const HttpError = @import("../http/http_error.zig").HttpError;
 const toHttpError = @import("../http/http_error.zig").toHttpError;
 const routing = @import("../routing/router.zig");
@@ -512,7 +512,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             } else if (over_limit) {
                 logger.debug("Connection rejected: max_connections reached", .{});
                 _ = uv.uv_tcp_nodelay(client, 1);
-                setResponseAndSend(state, 503, .linger);
+                setResponseAndSend(state, HttpError.ServiceUnavailable, .linger);
             } else {
                 logger.debug("Connection accepted", .{});
                 // Responses are written in one go, so there is nothing to gain from Nagle's algorithm.
@@ -593,7 +593,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                     // HEAD: the GET response's headers (Content-Length included), no body.
                     sendResponse(state, r, state.request.?.method != .HEAD);
                 } else {
-                    setResponseAndSend(state, 500, .close);
+                    setResponseAndSend(state, HttpError.InternalServerError, .close);
                 }
             }
 
@@ -672,6 +672,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 },
             };
             var allow: []const u8 = "";
+            var on_error: failure.Formatter = undefined;
 
             const matched = routes.match(request.method, request.path, &http_request.slotOf(request).path_params);
             http_request.syncFields(request);
@@ -681,22 +682,20 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 state.chain.allow = entry.allow;
                 response.status = entry.config.status;
                 state.chain.config = &entry.config;
+                on_error = entry.config.on_error;
             } else |err| {
                 // The middlewares still run.
                 const miss = routes.miss(request.path);
                 state.chain.middleware_list = miss.middlewares;
                 state.chain.allow = miss.allow;
                 state.chain.endpoint = routing.failWith(err);
+                on_error = miss.on_error;
                 if (err == error.MethodNotAllowed) allow = miss.allow;
             }
 
             next_mod.of(&state).run() catch |err| {
-                // `Response.fail` already filled the response in.
-                if (err == error.Responded) return;
-                const http_error = toHttpError(err, HttpError.InternalServerError);
-                const code = errorToStatusCode(http_error);
-                http_response.setResponseError(response, code);
-                if (code == 405 and allow.len > 0) {
+                failure.respond(on_error, failure.of(response, err), request, response);
+                if (allow.len > 0 and response.status == .method_not_allowed) {
                     response.addHeader("Allow", allow) catch http_response.setResponseError(response, 500);
                 }
             };
@@ -800,7 +799,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                     return .failed;
                 },
                 else => |http_error| {
-                    handleErrorAndStopReading(state, errorToStatusCode(http_error));
+                    handleErrorAndStopReading(state, http_error);
                     return .failed;
                 },
             };
@@ -923,7 +922,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             state.task = ctx.lio.spawnDetached(process, afterProcess, state) catch {
                 logger.err("Failed to start a handler task", .{});
                 discardRequest(state);
-                setResponseAndSend(state, 503, .close);
+                setResponseAndSend(state, HttpError.ServiceUnavailable, .close);
                 return .failed;
             };
             state.phase = .processing;
@@ -1027,7 +1026,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         /// Sends an error response; once it has been written, the connection is closed the way
         /// `after_write` says (`.close` or `.linger`).
-        fn setResponseAndSend(state: *State, code: u16, after_write: AfterWrite) void {
+        fn setResponseAndSend(state: *State, http_error: HttpError, after_write: AfterWrite) void {
             std.debug.assert(after_write != .read_next);
             const ctx = state.context;
 
@@ -1042,16 +1041,16 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             };
             defer destroyResponse(ctx, response);
 
-            http_response.setResponseError(response, code);
+            failure.respond(ctx.routes.on_error, .{ .status = failure.statusOf(http_error), .err = http_error }, null, response);
             sendResponse(state, response, true);
         }
 
         /// Rejects the request being read. The client may still be sending it (e.g. the body
         /// of a 413), so the connection is closed with lingeringClose once the response is out.
-        fn handleErrorAndStopReading(state: *State, code: u16) void {
+        fn handleErrorAndStopReading(state: *State, err: HttpError) void {
             stopReading(state);
             discardRequest(state);
-            setResponseAndSend(state, code, .linger);
+            setResponseAndSend(state, err, .linger);
         }
 
         /// Closing a socket with unread input sends a RST, which can destroy the error response
@@ -1174,7 +1173,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 logger.debug("Request handler exceeded the timeout", .{});
                 const ctx = state.context;
                 ctx.lio.cancelTask(state.task.?);
-                setResponseAndSend(state, 408, .close);
+                setResponseAndSend(state, HttpError.RequestTimeout, .close);
                 return;
             }
 
@@ -1182,7 +1181,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             logger.debug("Connection closing due to inactivity", .{});
             stopReading(state);
             discardRequest(state);
-            setResponseAndSend(state, 408, .close);
+            setResponseAndSend(state, HttpError.RequestTimeout, .close);
         }
 
         /// Starts closing the connection's stream. The state is freed once its close callback

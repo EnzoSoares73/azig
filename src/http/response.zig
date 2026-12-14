@@ -2,6 +2,8 @@ const std = @import("std");
 const mem = std.mem;
 const Fields = @import("fields.zig").Fields;
 const View = @import("fields.zig").View;
+const HttpError = @import("http_error.zig").HttpError;
+const Issue = @import("failure.zig").Issue;
 const testing = std.testing;
 const http_header = @import("header.zig");
 
@@ -37,17 +39,10 @@ pub const Response = struct {
         self.body = try std.fmt.allocPrint(arenaAllocator(self), format, args);
     }
 
-    /// Answers with an error status and a text/plain `message`, keeping the other headers set
-    /// so far. Return what it returns: `return response.fail(.bad_request, "q is required");`
-    pub fn fail(self: *Response, status: std.http.Status, message: []const u8) error{ Responded, OutOfMemory } {
-        std.debug.assert(@backingInt(status) >= 400);
-        self.setHeader("Content-Type", "text/plain") catch |err| switch (err) {
-            error.InvalidHeader => unreachable,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        self.status = status;
-        self.body = message;
-        return error.Responded;
+    /// Fails the request with `err`'s status, and `message` for the error formatter to send
+    /// (see `Router.on_error`). Return what it returns: `return response.fail(error.BadRequest, "q is too short");`
+    pub fn fail(self: *Response, err: HttpError, message: []const u8) HttpError {
+        return recordFailure(self, .{ .err = err, .message = message });
     }
 };
 
@@ -56,7 +51,20 @@ pub const Slot = struct {
     response: Response = .{},
     headers: Fields,
     arena: std.heap.ArenaAllocator,
+    failure: ?FailureDetail = null,
 };
+
+/// What `fail` or validation recorded about the error the request is failing with.
+pub const FailureDetail = struct {
+    err: HttpError,
+    message: ?[]const u8 = null,
+    issues: []const Issue = &.{},
+};
+
+pub fn recordFailure(self: *Response, detail: FailureDetail) HttpError {
+    slotOf(self).failure = detail;
+    return detail.err;
+}
 
 pub fn slotOf(self: *Response) *Slot {
     return @fieldParentPtr("response", self);
@@ -82,6 +90,7 @@ pub fn reset(slot: *Slot) void {
     slot.headers.reset();
     _ = slot.arena.reset(.{ .retain_with_limit = retained_arena_bytes });
     slot.response = .{};
+    slot.failure = null;
 }
 
 pub fn deinit(slot: *Slot) void {
@@ -423,17 +432,18 @@ test "Response sends every value of a repeated header" {
     try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n", out);
 }
 
-test "Response fail sets a text error body and keeps the headers" {
+test "Response fail records its message for the error, without touching the response" {
     var slot = init(testing.allocator);
     const response = &slot.response;
     defer deinit(&slot);
 
-    try response.addHeader("X-Request-Id", "1");
-    try testing.expectEqual(error.Responded, response.fail(.bad_request, "q is required"));
-    try testing.expectEqual(.bad_request, response.status);
-    try testing.expectEqualStrings("text/plain", response.headers.get("Content-Type").?);
-    try testing.expectEqualStrings("q is required", response.body.?);
-    try testing.expectEqualStrings("1", response.headers.get("X-Request-Id").?);
+    try testing.expectEqual(HttpError.BadRequest, response.fail(HttpError.BadRequest, "q is required"));
+    try testing.expectEqual(.ok, response.status);
+    try testing.expectEqual(@as(?[]const u8, null), response.body);
+    try testing.expectEqualStrings("q is required", slot.failure.?.message.?);
+
+    reset(&slot);
+    try testing.expectEqual(@as(?FailureDetail, null), slot.failure);
 }
 
 test "Response reset clears everything set by the previous request" {

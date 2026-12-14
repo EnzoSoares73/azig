@@ -323,11 +323,11 @@ test "injected handlers get the parameters they declare, validated" {
     const bodies = [_][]const u8{
         "\r\n\r\n7:Ana",
         // Validated together, before the route's middleware runs.
-        "\r\n\r\n{\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"},{\"location\":\"body\",\"path\":\"name\",\"message\":\"must be at least 1 character\"}]}",
+        "\r\n\r\n{\"title\":\"Bad Request\",\"status\":400,\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"},{\"location\":\"body\",\"path\":\"name\",\"message\":\"must be at least 1 character\"}]}",
         "\r\n\r\n",
         "\r\n\r\n{\"id\":7,\"name\":\"Ana\"}",
         "\r\n\r\nbo",
-        "\r\n\r\n{\"errors\":[{\"location\":\"headers\",\"path\":\"X-User\",\"message\":\"is required\"}]}",
+        "\r\n\r\n{\"title\":\"Bad Request\",\"status\":400,\"errors\":[{\"location\":\"headers\",\"path\":\"X-User\",\"message\":\"is required\"}]}",
         "\r\n\r\nbo (b)",
         "\r\n\r\nnone",
         "\r\n\r\nhi",
@@ -462,7 +462,9 @@ test "produces negotiates the response type from Accept" {
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 406 Not Acceptable\r\n"));
         try testing.expect(mem.indexOf(u8, received, "Vary: Accept\r\n") != null);
-        try testing.expect(mem.indexOf(u8, received, "Content-Type:") == null);
+        // The negotiated type was dropped with the body; the error has its own.
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, received, "Content-Type:"));
+        try testing.expect(mem.indexOf(u8, received, "Content-Type: application/problem+json\r\n") != null);
     }
     {
         // The handler's own Content-Type wins; a single type needs no Vary.
@@ -561,4 +563,74 @@ test "consumes checks the Content-Type of request bodies" {
         if (c.expect.len > 0) try testing.expect(mem.indexOf(u8, received, c.expect) != null);
         if (c.absent.len > 0) try testing.expect(mem.indexOf(u8, received, c.absent) == null);
     }
+}
+
+fn plainError(failure: azig.Failure, request: ?*const Request, response: *Response) !void {
+    try response.setHeader("Content-Type", "text/plain");
+    const path = if (request) |r| r.path else "-";
+    try response.print("plain {d} {s} {s}", .{ @backingInt(failure.status), path, failure.message orelse "" });
+}
+
+fn brokenError(_: azig.Failure, _: ?*const Request, response: *Response) !void {
+    response.body = "half";
+    return error.Broken;
+}
+
+fn conflicting(response: *Response) !void {
+    return response.fail(error.Conflict, "taken");
+}
+
+fn crashing() !void {
+    return error.DatabaseDown;
+}
+
+const formatted_router: Router = .{
+    .on_error = plainError,
+    .handlers = &.{
+        .on(.GET, "/conflict", conflicting, .{}),
+        .on(.GET, "/crash", crashing, .{}),
+        .on(.GET, "/default", conflicting, .{ .on_error = azig.problemJson }),
+    },
+    .routes = &.{
+        .{ .path = "/api", .on_error = azig.problemJson, .handlers = &.{.on(.GET, "/conflict", conflicting, .{})} },
+        .{ .path = "/broken", .on_error = brokenError, .handlers = &.{.on(.GET, "/conflict", conflicting, .{})} },
+    },
+};
+
+test "on_error formats the errors of the routes below it, misses and malformed requests included" {
+    const allocator = testing.allocator;
+
+    var server = azig.Server(.{}).init(allocator, formatted_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+    const port = running.port;
+
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "GET /conflict", "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain\r\nContent-Length: 25\r\n\r\nplain 409 /conflict taken" },
+        // The original error is not sent.
+        .{ "GET /crash", "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 17\r\n\r\nplain 500 /crash " },
+        .{ "GET /nope", "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 16\r\n\r\nplain 404 /nope " },
+        .{ "GET /api/conflict", "\r\n\r\n{\"title\":\"Conflict\",\"status\":409,\"detail\":\"taken\"}" },
+        .{ "GET /api/nope", "\r\n\r\n{\"title\":\"Not Found\",\"status\":404}" },
+        .{ "GET /default", "\r\n\r\n{\"title\":\"Conflict\",\"status\":409,\"detail\":\"taken\"}" },
+        // A failing formatter leaves the bare status.
+        .{ "GET /broken/conflict", "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n" },
+    };
+    inline for (cases) |c| {
+        const received = try guardedRequest(allocator, port, c[0], "");
+        defer allocator.free(received);
+        if (!mem.endsWith(u8, received, c[1])) {
+            std.debug.print("{s}: got\n{s}\n", .{ c[0], received });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Found before routing: the root's formatter, without a request.
+    const stream = try raw_client.connect(port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, "GET /conflict HTTP/1.1\r\n\r\n");
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    try testing.expectEqualStrings("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\nplain 400 - ", received);
 }

@@ -1,5 +1,7 @@
 const std = @import("std");
 const next_mod = @import("next.zig");
+const failure = @import("../http/failure.zig");
+const Formatter = failure.Formatter;
 const Next = next_mod.Next;
 const inject = @import("inject.zig");
 const comptimeJoin = @import("../util.zig").comptimeJoin;
@@ -44,6 +46,7 @@ pub const RouteConfig = struct {
     consumes: ?[]const []const u8 = null,
     offload: ?bool = null,
     max_payload_size: ?u64 = null,
+    on_error: ?Formatter = null,
 
     fn of(comptime x: anytype) RouteConfig {
         var out: RouteConfig = .{};
@@ -71,6 +74,7 @@ pub const ResolvedRouteConfig = struct {
     offload: bool = false,
     /// Null when the server's `max_payload_size` applies.
     max_payload_size: ?u64 = null,
+    on_error: Formatter = failure.problemJson,
 
     pub const default: ResolvedRouteConfig = .{};
 
@@ -98,6 +102,7 @@ pub const ResolvedRouteConfig = struct {
             .consumes_header = comptimeJoin(consumes, ", "),
             .offload = o.offload orelse false,
             .max_payload_size = o.max_payload_size,
+            .on_error = o.on_error orelse failure.problemJson,
         };
     }
 
@@ -134,6 +139,10 @@ pub const Router = struct {
     offload: ?bool = null,
     /// Largest accepted request body, in bytes, replacing `Config.limits.max_payload_size`.
     max_payload_size: ?u64 = null,
+    /// Turns the errors requests end with into responses: `fn (azig.Failure, ?*const azig.Request,
+    /// *azig.Response) !void`. Defaults to `azig.problemJson`. The root's also answers errors found
+    /// before routing, like malformed requests.
+    on_error: ?Formatter = null,
 
     /// `.of(.{ authenticate, logRequest })`
     pub const Middlewares = struct {
@@ -179,6 +188,7 @@ pub const Router = struct {
             consumes: ?[]const []const u8 = null,
             offload: ?bool = null,
             max_payload_size: ?u64 = null,
+            on_error: ?Formatter = null,
         };
 
         pub fn on(comptime method: Method, comptime path: []const u8, comptime f: anytype, comptime opts: Options) Handler {
@@ -238,6 +248,8 @@ pub const Miss = struct {
     middlewares: []const MiddlewareFn,
     /// The value of the `Allow` header ("GET, HEAD, POST") when the path exists, "" otherwise.
     allow: []const u8,
+    /// The deepest router's, like `middlewares`.
+    on_error: Formatter,
 };
 
 /// `method` is null for methods `std.http.Method` does not know; only handlers with a
@@ -258,6 +270,8 @@ pub const Table = struct {
     miss: *const fn (path: []const u8) Miss,
     /// Every handler, in declaration order.
     list: []const RouteInfo,
+    /// The root router's, for errors found before routing.
+    on_error: Formatter = failure.problemJson,
     /// Whether some route sets `max_payload_size`; when none does, the server skips
     /// matching before it reads the body.
     has_payload_limits: bool = false,
@@ -292,7 +306,7 @@ pub fn Compiled(comptime Injected: type, comptime RequestContext: type, comptime
 
         pub const list: []const RouteInfo = listRoutes(root);
 
-        pub const table: Table = .{ .match = match, .miss = miss, .list = list, .has_payload_limits = has_payload_limits };
+        pub const table: Table = .{ .match = match, .miss = miss, .list = list, .has_payload_limits = has_payload_limits, .on_error = root.on_error orelse failure.problemJson };
 
         const has_payload_limits = blk: {
             for (nodes) |n| {
@@ -313,14 +327,15 @@ pub fn Compiled(comptime Injected: type, comptime RequestContext: type, comptime
 
         pub fn miss(path: []const u8) Miss {
             var params: Params = .{};
-            const n, const middlewares = walk(path, &params);
-            return .{ .middlewares = middlewares, .allow = if (n) |found| found.allow else "" };
+            const n, const mount_at = walk(path, &params);
+            return .{ .middlewares = mount_at.mount.?, .allow = if (n) |found| found.allow else "", .on_error = mount_at.on_error.? };
         }
 
-        fn walk(path: []const u8, params: *Params) struct { ?*const CNode, []const MiddlewareFn } {
+        /// The node `path` leads to, if it has handlers, and the deepest node routers are mounted on.
+        fn walk(path: []const u8, params: *Params) struct { ?*const CNode, *const CNode } {
             params.len = 0;
-            var middlewares = nodes[0].mount.?;
-            if (comptime catch_all) return .{ &nodes[0], middlewares };
+            var mount_at = &nodes[0];
+            if (comptime catch_all) return .{ &nodes[0], mount_at };
             var cur: u16 = 0;
             var it = std.mem.tokenizeScalar(u8, path, '/');
             while (it.next()) |seg| {
@@ -332,11 +347,11 @@ pub fn Compiled(comptime Injected: type, comptime RequestContext: type, comptime
                     params.fields[params.len] = .{ .name = p.name, .value = seg };
                     params.len += 1;
                     cur = p.child;
-                } else return .{ null, middlewares };
-                if (nodes[cur].mount) |m| middlewares = m;
+                } else return .{ null, mount_at };
+                if (nodes[cur].mount != null) mount_at = &nodes[cur];
             }
             const n = &nodes[cur];
-            return .{ if (n.entries.len == 0) null else n, middlewares };
+            return .{ if (n.entries.len == 0) null else n, mount_at };
         }
     };
 }
@@ -414,6 +429,8 @@ const CNode = struct {
     allow: []const u8,
     /// Middlewares (from the root down) that every router mounted on this node shares, if any.
     mount: ?[]const MiddlewareFn,
+    /// Set with `mount`: the formatter of the routers mounted here.
+    on_error: ?Formatter,
 };
 
 const max_nodes = 512;
@@ -429,6 +446,7 @@ const BuildNode = struct {
     entries: [max_methods]Entry = undefined,
     entries_len: usize = 0,
     mount: ?[]const MiddlewareFn = null,
+    on_error: ?Formatter = null,
     /// Route that created this node, for error messages.
     path: []const u8 = "/",
     /// Number of params captured on the way to this node.
@@ -460,7 +478,7 @@ fn build(comptime Injector: type, comptime root: Router) []const CNode {
         @setEvalBranchQuota(1_000_000);
         var nodes: [max_nodes]BuildNode = undefined;
         // The root's middlewares cover every path, even outside a root `path`.
-        nodes[0] = .{ .mount = compileMiddlewares(Injector, root.middlewares, true) };
+        nodes[0] = .{ .mount = compileMiddlewares(Injector, root.middlewares, true), .on_error = root.on_error orelse failure.problemJson };
         var count: u16 = 1;
         insert(Injector, &nodes, &count, 0, root, &.{}, &.{}, .{});
         checkShadowing(nodes[0..count], 0);
@@ -479,6 +497,7 @@ fn build(comptime Injector: type, comptime root: Router) []const CNode {
                 .entries = &final_entries,
                 .allow = allow,
                 .mount = b.mount,
+                .on_error = b.on_error,
             };
         }
         const final = out; // const copy, so the pointer may escape to runtime
@@ -500,7 +519,7 @@ fn insert(
     const mws: []const MiddlewareFn = inherited ++ compileMiddlewares(Injector, router.middlewares, false);
     const miss_mws: []const MiddlewareFn = inherited_miss ++ compileMiddlewares(Injector, router.middlewares, true);
     const cfg = inherited_config.merge(.of(router));
-    mount(&nodes[at], miss_mws);
+    mount(&nodes[at], miss_mws, cfg.on_error orelse failure.problemJson, inherited_config.on_error orelse failure.problemJson);
 
     for (router.handlers) |h| {
         const n = &nodes[descend(nodes, count, at, h.path)];
@@ -542,12 +561,14 @@ fn descend(comptime nodes: *[max_nodes]BuildNode, comptime count: *u16, comptime
 }
 
 /// When several routers cover the same node, misses there run only the middlewares
-/// they all share.
-fn mount(comptime n: *BuildNode, comptime mws: []const MiddlewareFn) void {
+/// they all share, and use their formatter only when they agree on it.
+fn mount(comptime n: *BuildNode, comptime mws: []const MiddlewareFn, comptime on_error: Formatter, comptime inherited_on_error: Formatter) void {
     const existing = n.mount orelse {
         n.mount = mws;
+        n.on_error = on_error;
         return;
     };
+    if (n.on_error.? != on_error) n.on_error = inherited_on_error;
     var shared: usize = 0;
     while (shared < existing.len and shared < mws.len and existing[shared] == mws[shared]) shared += 1;
     n.mount = existing[0..shared];

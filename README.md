@@ -146,10 +146,8 @@ Middlewares return `void`.
 
 Returning an error from a handler or middleware sends an error response. Errors from
 `azig.HttpError` map to their status code (`error.NotFound` becomes a `404`, and so on); any
-other error becomes a `500`. The body and its `Content-Type` are dropped, but the other headers set
-so far are kept, so headers
-a middleware adds before calling `next.run()` (CORS, request IDs, ...) are sent with error
-responses too.
+other error becomes a `500`. Errors go back up through the middlewares, which can catch them
+(`next.run() catch |err| ...`) to log them or undo work.
 
 ```zig
 fn onlyRoot(request: *azig.Request) !void {
@@ -157,15 +155,50 @@ fn onlyRoot(request: *azig.Request) !void {
 }
 ```
 
-To send a message with the error, return `response.fail(status, message)`: the response gets the
-status and `message` as a `text/plain` body, and the headers set so far are kept.
+To give the error a message, return `response.fail(err, message)`:
 
 ```zig
 fn search(query: azig.Query(Search), response: *azig.Response) !void {
-    if (query.q.len < 3) return response.fail(.bad_request, "q needs at least 3 characters");
+    if (query.q.len < 3) return response.fail(error.BadRequest, "q needs at least 3 characters");
     ...
 }
 ```
+
+### Error responses
+
+Every error a request ends with, a 404 or a failed [validation](#validation) included, is
+answered the same way: by default with an `application/problem+json` body (RFC 9457), holding the
+message as `detail` and validation issues as `errors`:
+
+```json
+{"title":"Bad Request","status":400,"detail":"q needs at least 3 characters"}
+```
+
+The response's body and its `Content-Type` are replaced, but the other headers set so far are
+kept, so headers a middleware adds before calling `next.run()` (CORS, request IDs, ...) are sent
+with error responses too.
+
+To answer differently, set a router's `on_error` to a function taking an `azig.Failure` (`status`,
+`message`, `issues`, and `err`, the error itself, for logging: it is never sent), the request and
+the response. It covers the routes below the router, like any [route setting](#route-settings),
+and paths under it that match no route. The root's also answers errors found before a route is
+looked for (a malformed request, a body too large, a timeout, ...); the request is `null` then:
+
+```zig
+const router: azig.Router = .{
+    .on_error = htmlError,
+    .routes = &.{.{ .path = "/api", .on_error = azig.problemJson, .handlers = &.{...} }},
+    .handlers = &.{...},
+};
+
+fn htmlError(failure: azig.Failure, _: ?*const azig.Request, response: *azig.Response) !void {
+    if (failure.status == .internal_server_error) std.log.err("{t}", .{failure.err});
+    try response.setHeader("Content-Type", "text/html");
+    try response.print("<h1>{d} {s}</h1>", .{ @backingInt(failure.status), failure.status.phrase() orelse "" });
+}
+```
+
+If `on_error` itself fails, the response is the bare status, without a body.
 
 On the request side, `request.method` (a `std.http.Method`), `request.path`, `request.body`, `request.getHeader(name)`,
 `request.getHeaders(name)` (every value of a repeated header), and the read-only lists
@@ -236,6 +269,7 @@ const router: azig.Router = .{ .routes = &.{.{
 | `consumes`         | none     | Media ranges a request body may have. See [Content negotiation](#content-negotiation).                                  |
 | `offload`          | `false`  | Runs the handler on the offload pool instead of the event loop. See [Offloading](#offloading-blocking-and-cpu-heavy-work). |
 | `max_payload_size` | server's | Largest accepted request body, in bytes, replacing the server's `limits.max_payload_size` (larger or smaller). See [Body size](#body-size). |
+| `on_error`         | `azig.problemJson` | Turns the errors requests end with into responses. See [Error responses](#error-responses). |
 
 ### Content negotiation
 
@@ -373,11 +407,11 @@ fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Bod
 ```
 
 Every extractor of a route, its handler's and its own middlewares', is checked before those
-middlewares run. When any fails, the request gets a `400` listing every issue, and neither the
-middlewares nor the handler run:
+middlewares run. When any fails, the request fails with a `400` listing every issue (see
+[Error responses](#error-responses)), and neither the middlewares nor the handler run:
 
 ```json
-{"errors":[{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
+{"title":"Bad Request","status":400,"errors":[{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
 ```
 
 * A body that is not valid JSON is a `422`, and one with another `Content-Type` a `415`: a JSON

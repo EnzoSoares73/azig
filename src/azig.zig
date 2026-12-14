@@ -30,6 +30,11 @@ pub const FormData = @import("http/form.zig").FormData;
 pub const File = @import("http/form.zig").File;
 /// Errors handlers and middlewares return to send the matching status code.
 pub const HttpError = @import("http/http_error.zig").HttpError;
+/// Why a request failed, for `Router.on_error`.
+pub const Failure = @import("http/failure.zig").Failure;
+pub const Issue = @import("http/failure.zig").Issue;
+/// The default error formatter: an `application/problem+json` body (RFC 9457).
+pub const problemJson = @import("http/failure.zig").problemJson;
 /// Runs a function on the offload pool's threads, off the event loop.
 pub const offload = @import("io/libuv.zig").offload;
 /// Lets the event loop serve other requests during a long computation.

@@ -21,11 +21,8 @@ const libuv_io = @import("../io/libuv.zig");
 const logger = std.log.scoped(.route);
 const json_media_type = "application/json";
 
-pub const Issue = struct {
-    location: []const u8,
-    path: []const u8,
-    message: []const u8,
-};
+const failure = @import("../http/failure.zig");
+const Issue = failure.Issue;
 
 /// Every issue found in a request, by all of its extractors.
 const IssueList = struct {
@@ -34,12 +31,10 @@ const IssueList = struct {
     /// A 422 rather than a 400: the body could not be parsed at all.
     malformed: bool = false,
 
-    fn reject(self: *const IssueList, response: *Response) !void {
-        var out: std.Io.Writer.Allocating = .init(http_response.arenaAllocator(response));
-        try std.json.Stringify.value(.{ .errors = self.list.items }, .{}, &out.writer);
-        response.status = if (self.malformed) .unprocessable_entity else .bad_request;
-        try response.setHeader("Content-Type", json_media_type);
-        response.body = out.written();
+    /// Fails the request with a 400, or a 422, listing the issues.
+    fn reject(self: *const IssueList, response: *Response) HttpError {
+        const err = if (self.malformed) HttpError.UnprocessableContent else HttpError.BadRequest;
+        return http_response.recordFailure(response, .{ .err = err, .issues = self.list.items });
     }
 };
 
@@ -496,8 +491,8 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             return args;
         }
 
-        /// False when the request was rejected; the response then holds the 400 or 422.
-        fn extractAll(comptime params: []const type, comptime where: []const u8, store: *Store(params), action: Next) !bool {
+        /// Fails with a 400 or 422 listing every issue when any extractor rejects the request.
+        fn extractAll(comptime params: []const type, comptime where: []const u8, store: *Store(params), action: Next) !void {
             const response = next_mod.stateOf(action).response;
             const ctx: ExtractContext = .{
                 .request = next_mod.stateOf(action).request,
@@ -531,9 +526,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                     .invalid => rejected = true,
                 }
             }
-            if (!rejected) return true;
-            try all.reject(response);
-            return false;
+            if (rejected) return all.reject(response);
         }
 
         fn argsFor(
@@ -594,7 +587,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 fn run(action: Next) anyerror!void {
                     try next_mod.checkRoute(action);
                     var store: S = undefined;
-                    if (!try extractAll(params, where, &store, action)) return;
+                    try extractAll(params, where, &store, action);
                     var inner = next_mod.stateOf(action).*;
                     inner.chain.middleware_list = &.{};
                     inner.chain.index = 0;
@@ -637,7 +630,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
 
                 fn run(next: Next) anyerror!void {
                     var store: Store(params) = undefined;
-                    if (!try extractAll(params, where, &store, next)) return;
+                    try extractAll(params, where, &store, next);
                     try Caller(f).call(argsFor(f, where, false, params, &store, next, next_mod.stateOf(next).io));
                 }
             }.run;
@@ -667,8 +660,11 @@ const Harness = struct {
     request: *TestRequest,
     response: *Response,
     context: TestContext,
+    /// The error the request failed with; the response then holds `problemJson`'s answer.
+    failed: ?anyerror = null,
 
     fn setup(self: *Harness, raw: []const u8) !void {
+        self.failed = null;
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
         self.response_slot = http_response.init(allocator);
@@ -688,7 +684,15 @@ const Harness = struct {
         }
         self.request.body = body;
         const state: next_mod.State = .{ .io = testing.io, .request = self.request, .response = self.response, .chain = .{ .request_context = &self.context, .middleware_list = &.{}, .endpoint = endpoint } };
-        try next_mod.of(&state).run();
+        self.finish(next_mod.of(&state));
+    }
+
+    /// Runs the request, answering its error like the server does.
+    fn finish(self: *Harness, action: Next) void {
+        action.run() catch |err| {
+            self.failed = err;
+            failure.respond(failure.problemJson, failure.of(self.response, err), self.request, self.response);
+        };
     }
 
     fn deinit(self: *Harness) void {
@@ -755,9 +759,9 @@ test "every invalid part is reported in one 400, before the route's middlewares 
     try testing.expect(Rename.seen == null);
     try testing.expect(!Rename.seen_by_middleware);
     try testing.expectEqual(400, @backingInt(h.response.status));
-    try testing.expectEqualStrings("application/json", h.response.headers.get("Content-Type").?);
+    try testing.expectEqualStrings("application/problem+json", h.response.headers.get("Content-Type").?);
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"query_params","path":"q","message":"is required"},{"location":"query_params","path":"page","message":"must be a number"},{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at most 5 characters"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"query_params","path":"q","message":"is required"},{"location":"query_params","path":"page","message":"must be a number"},{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at most 5 characters"}]}
     , h.response.body.?);
 }
 
@@ -766,7 +770,7 @@ test "malformed JSON is a 422, even with other issues" {
     try Rename.run(&h, json_put, "7", "{\"name\": ");
     try testing.expectEqual(422, @backingInt(h.response.status));
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"body","path":"","message":"must be valid JSON"}]}
+        \\{"title":"Unprocessable Entity","status":422,"errors":[{"location":"body","path":"","message":"must be valid JSON"}]}
     , h.response.body.?);
     h.deinit();
 
@@ -782,7 +786,7 @@ test "valid JSON of the wrong shape is a 400" {
     defer h.deinit();
     try testing.expectEqual(400, @backingInt(h.response.status));
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"body","path":"","message":"must be an object"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"body","path":"","message":"must be an object"}]}
     , h.response.body.?);
 }
 
@@ -790,7 +794,7 @@ test "a missing required body or header is reported" {
     var h: Harness = undefined;
     try Rename.run(&h, json_put, "7", null);
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"body","path":"","message":"is required"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"body","path":"","message":"is required"}]}
     , h.response.body.?);
     h.deinit();
 
@@ -801,14 +805,15 @@ test "a missing required body or header is reported" {
     defer h.deinit();
     try testing.expectEqual(400, @backingInt(h.response.status));
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"headers","path":"X-Id","message":"is required"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"headers","path":"X-Id","message":"is required"}]}
     , h.response.body.?);
 }
 
 test "a body that is not JSON is a 415" {
     var h: Harness = undefined;
     defer h.deinit();
-    try testing.expectError(HttpError.UnsupportedMediaType, Rename.run(&h, "PUT /users/7?q=zig HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\n", "7", "{\"name\": \"Ana\"}"));
+    try Rename.run(&h, "PUT /users/7?q=zig HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\n", "7", "{\"name\": \"Ana\"}");
+    try testing.expectEqual(@as(?anyerror, HttpError.UnsupportedMediaType), h.failed);
 }
 
 test "optional extractors are null when their part is missing" {
@@ -864,7 +869,7 @@ test "router middlewares extract their own parameters" {
     http_request.syncFields(h.request);
     const state: next_mod.State = .{ .io = testing.io, .request = h.request, .response = h.response, .chain = .{ .middleware_list = &.{TestInjector.middleware(S.mw)}, .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id") } };
     const action = next_mod.of(&state);
-    try action.run();
+    h.finish(action);
     try testing.expectEqual(400, @backingInt(h.response.status));
 
     h.request_slot.path_params.fields[0].value = "6";
@@ -995,7 +1000,7 @@ test "a Header name is matched in any case and reported in canonical form" {
     try h.run(endpoint, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
     defer h.deinit();
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"headers","path":"X-Id","message":"is required"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"headers","path":"X-Id","message":"is required"}]}
     , h.response.body.?);
 }
 
@@ -1014,7 +1019,8 @@ test "debug builds check a returned Json against the schema's constraints" {
     };
     var h: Harness = undefined;
     S.name = "";
-    try testing.expectError(HttpError.InternalServerError, runGet(S.handler, &h));
+    try runGet(S.handler, &h);
+    try testing.expectEqual(@as(?anyerror, HttpError.InternalServerError), h.failed);
     h.deinit();
     S.name = "ok";
     try runGet(S.handler, &h);
@@ -1079,14 +1085,14 @@ test "an invalid form is a 400 and a malformed one a 422" {
     try testing.expect(Upload.title == null);
     try testing.expectEqual(400, @backingInt(h.response.status));
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"body","path":"title","message":"is required"},{"location":"body","path":"photo","message":"must be a file"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"body","path":"title","message":"is required"},{"location":"body","path":"photo","message":"must be a file"}]}
     , h.response.body.?);
     h.deinit();
 
     try Upload.run(&h, form_head, "--B\r\ngarbage");
     try testing.expectEqual(422, @backingInt(h.response.status));
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"body","path":"","message":"must be valid multipart/form-data"}]}
+        \\{"title":"Unprocessable Entity","status":422,"errors":[{"location":"body","path":"","message":"must be valid multipart/form-data"}]}
     , h.response.body.?);
     h.deinit();
 
@@ -1097,15 +1103,18 @@ test "an invalid form is a 400 and a malformed one a 422" {
 
 test "a form route rejects other media types and broken boundaries" {
     var h: Harness = undefined;
-    try testing.expectError(HttpError.UnsupportedMediaType, Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "{}"));
+    try Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "{}");
+    try testing.expectEqual(@as(?anyerror, HttpError.UnsupportedMediaType), h.failed);
     try testing.expectEqualStrings("multipart/form-data", h.response.headers.get("Accept-Post").?);
     h.deinit();
 
     // Files can only be sent as multipart.
-    try testing.expectError(HttpError.UnsupportedMediaType, Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "title=x"));
+    try Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "title=x");
+    try testing.expectEqual(@as(?anyerror, HttpError.UnsupportedMediaType), h.failed);
     h.deinit();
 
-    try testing.expectError(HttpError.BadRequest, Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data\r\n\r\n", form_body));
+    try Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data\r\n\r\n", form_body);
+    try testing.expectEqual(@as(?anyerror, HttpError.BadRequest), h.failed);
     h.deinit();
 }
 
@@ -1149,14 +1158,14 @@ test "custom extractors" {
 
     try h.run(endpoint, "GET /me HTTP/1.1\r\nHost: x\r\nAuthorization: nope\r\n\r\n", null, null);
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"headers","path":"Authorization","message":"is not a valid token"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"headers","path":"Authorization","message":"is not a valid token"}]}
     , h.response.body.?);
     h.deinit();
 
     try h.run(endpoint, "GET /me HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
     defer h.deinit();
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"headers","path":"Authorization","message":"is required"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"headers","path":"Authorization","message":"is required"}]}
     , h.response.body.?);
 }
 
@@ -1174,13 +1183,13 @@ test "an extractor taken required and optional is extracted once" {
     var h: Harness = undefined;
     try h.run(endpoint, json_put, "0", "{\"name\": \"\"}");
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
     , h.response.body.?);
     h.deinit();
 
     try h.run(endpoint, json_put, "7", null);
     try testing.expectEqualStrings(
-        \\{"errors":[{"location":"body","path":"","message":"is required"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"body","path":"","message":"is required"}]}
     , h.response.body.?);
     h.deinit();
 

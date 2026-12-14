@@ -82,7 +82,7 @@ test "testing server" {
             } else if (mem.eql(u8, request.path, "/bad-request")) {
                 return HttpError.BadRequest;
             } else if (mem.eql(u8, request.path, "/fail")) {
-                return response.fail(.conflict, "already exists");
+                return response.fail(error.Conflict, "already exists");
             } else if (mem.eql(u8, request.path, "/timeout")) {
                 response.status = .request_timeout;
             } else if (mem.eql(u8, request.path, "/custom-status")) {
@@ -138,7 +138,7 @@ test "testing server" {
         const req = try client.fetch(.{ .method = .GET, .location = .{ .uri = uri }, .response_writer = &allocating.writer });
 
         try testing.expectEqual(std.http.Status.conflict, req.status);
-        try testing.expectEqualStrings("already exists", allocating.written());
+        try testing.expectEqualStrings("{\"title\":\"Conflict\",\"status\":409,\"detail\":\"already exists\"}", allocating.written());
     }
 
     {
@@ -517,7 +517,7 @@ test "connections past max_connections get a 503 and the slot is reused once fre
         raw_client.send(second, "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {};
         const received = try raw_client.receiveAll(second, allocator);
         defer allocator.free(received);
-        try testing.expectEqualStrings("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", received);
+        try testing.expectEqualStrings("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/problem+json\r\nContent-Length: 44\r\n\r\n{\"title\":\"Service Unavailable\",\"status\":503}", received);
     }
 
     // Retried until the server has seen the first connection close.
@@ -559,7 +559,7 @@ test "an oversized request head gets a 431, whether it is complete or not" {
 
         const received = try raw_client.receiveAll(stream, allocator);
         defer allocator.free(received);
-        try testing.expectEqualStrings("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n", received);
+        try testing.expectEqualStrings("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/problem+json\r\nContent-Length: 56\r\n\r\n{\"title\":\"Request Header Fields Too Large\",\"status\":431}", received);
     }
 }
 
@@ -611,7 +611,7 @@ test "a rejected request's body is drained, so the error response is not lost to
 
     const received = try raw_client.receiveAll(stream, allocator);
     defer allocator.free(received);
-    try testing.expectEqualStrings("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n", received);
+    try testing.expectEqualStrings("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/problem+json\r\nContent-Length: 42\r\n\r\n{\"title\":\"Payload Too Large\",\"status\":413}", received);
 }
 
 const limited_router: Router = .{
@@ -708,7 +708,7 @@ test "Expect: 100-continue gets no 100 when the body is too large or already sen
         try raw_client.send(stream, "POST /uploads/big HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 1000\r\n\r\n");
         const received = try raw_client.receiveAll(stream, allocator);
         defer allocator.free(received);
-        try testing.expectEqualStrings("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n", received);
+        try testing.expectEqualStrings("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/problem+json\r\nContent-Length: 42\r\n\r\n{\"title\":\"Payload Too Large\",\"status\":413}", received);
     }
     {
         const stream = try raw_client.connect(running.port);

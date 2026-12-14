@@ -12,6 +12,7 @@ test {
     _ = @import("http/form.zig");
     _ = @import("http/header.zig");
     _ = @import("http/http_error.zig");
+    _ = @import("http/failure.zig");
     _ = @import("http/multipart.zig");
     _ = @import("http/negotiation.zig");
     _ = @import("http/percent.zig");
