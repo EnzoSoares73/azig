@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
 
     try Server.run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
-        .handlers = &.{.get("/", greet)},
+        .handlers = &.{.on(.GET, "/", greet, .{})},
     }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } } });
 }
 

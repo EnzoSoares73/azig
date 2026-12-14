@@ -1305,13 +1305,13 @@ fn routeListHandler(_: std.Io, _: *Request, _: *Response) !void {}
 test "routes are formatted as one message, without a trailing newline" {
     const router: Router = comptime .{
         .handlers = &.{
-            .get("/users", routeListHandler),
-            .post("/users", routeListHandler),
-            .get("/users/:id", routeListHandler),
+            .on(.GET, "/users", routeListHandler, .{}),
+            .on(.POST, "/users", routeListHandler, .{}),
+            .on(.GET, "/users/:id", routeListHandler, .{}),
         },
         .routes = &.{.{
             .path = "/jobs",
-            .handlers = &.{ .post("", routeListHandler), .put("", routeListHandler) },
+            .handlers = &.{ .on(.POST, "", routeListHandler, .{}), .on(.PUT, "", routeListHandler, .{}) },
         }},
     };
     var buf: std.ArrayList(u8) = .empty;

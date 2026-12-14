@@ -12,8 +12,8 @@ const Below = sv.Schema(.{ .below = sv.Number(u64, .{ .required = false, .max = 
 
 const router: azig.Router = .{
     .handlers = &.{
-        .post("/checksum", checksum),
-        .get("/primes", primes),
+        .on(.POST, "/checksum", checksum, .{}),
+        .on(.GET, "/primes", primes, .{}),
         .on(.GET, "/blocking", blocking, .{ .offload = true }),
     },
 };

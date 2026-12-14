@@ -67,7 +67,7 @@ test "should call middlewares in order" {
 
     var server = TestServer.init(allocator, .{
         .middlewares = .of(.{ mid1, mid2, mid3 }),
-        .handlers = &.{.any("", onResponse)},
+        .handlers = &.{.on(.ANY, "", onResponse, .{})},
     }, .{ .config = Config{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
@@ -109,14 +109,14 @@ fn routedOverride(_: std.Io, _: *Request, response: *Response) !void {
 
 const routed_router: Router = .{
     .handlers = &.{
-        .get("/users", routedUsers),
-        .post("/users", routedCreate),
-        .get("/users/:id", routedUser),
+        .on(.GET, "/users", routedUsers, .{}),
+        .on(.POST, "/users", routedCreate, .{}),
+        .on(.GET, "/users/:id", routedUser, .{}),
     },
     .routes = &.{.{
         .path = "/jobs",
         .status = .accepted,
-        .handlers = &.{ .post("", routedAccepted), .put("", routedOverride) },
+        .handlers = &.{ .on(.POST, "", routedAccepted, .{}), .on(.PUT, "", routedOverride, .{}) },
     }},
 };
 
@@ -210,7 +210,7 @@ const guarded_router: Router = .{
     .routes = &.{.{
         .path = "/api",
         .middlewares = .of(.{requireUser}),
-        .handlers = &.{.get("/users", routedUsers)},
+        .handlers = &.{.on(.GET, "/users", routedUsers, .{})},
     }},
 };
 
@@ -294,9 +294,9 @@ fn injectedOffloaded(io: std.Io) ![]const u8 {
 const injected_router: Router = .{
     .handlers = &.{
         .on(.PUT, "/users/:id", injectedRename, .{ .middlewares = .of(.{injectedNotThirteen}) }),
-        .get("/users/:id", injectedGetUser),
-        .get("/me", injectedWhoAmI),
-        .post("/notes", injectedNote),
+        .on(.GET, "/users/:id", injectedGetUser, .{}),
+        .on(.GET, "/me", injectedWhoAmI, .{}),
+        .on(.POST, "/notes", injectedNote, .{}),
         .on(.GET, "/slow", injectedOffloaded, .{ .offload = true }),
     },
 };
@@ -365,7 +365,7 @@ test "handlers take injected values and the request context in any order" {
     var app: InjApp = .{ .greeting = "hi" };
     var server = azig.Server(.{ .Injected = struct { *InjApp }, .RequestContext = InjState }).init(allocator, .{
         .middlewares = .of(.{injectedSetUser}),
-        .handlers = &.{.get("/", injectedGreet)},
+        .handlers = &.{.on(.GET, "/", injectedGreet, .{})},
     }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, .inject = .{&app} });
     defer server.deinit();
     var running = try startServer(&server);
@@ -390,7 +390,7 @@ fn countRequest(state: *CountState, response: *Response) !void {
 test "every request starts with a fresh request context" {
     const allocator = testing.allocator;
     var server = azig.Server(.{ .RequestContext = CountState }).init(allocator, .{
-        .handlers = &.{.get("/", countRequest)},
+        .handlers = &.{.on(.GET, "/", countRequest, .{})},
     }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
     defer server.deinit();
     var running = try startServer(&server);
@@ -416,13 +416,13 @@ fn negotiatedOwnHeader(_: std.Io, _: *Request, response: *Response) !void {
 const negotiated_router: Router = .{
     .produces = &.{ "application/json", "text/html" },
     .handlers = &.{
-        .get("/doc", negotiatedDoc),
+        .on(.GET, "/doc", negotiatedDoc, .{}),
         .on(.GET, "/own", negotiatedOwnHeader, .{ .produces = &.{"application/json"} }),
     },
     .routes = &.{.{
         .path = "/api",
         .middlewares = .of(.{requireUser}),
-        .handlers = &.{.get("/doc", negotiatedDoc)},
+        .handlers = &.{.on(.GET, "/doc", negotiatedDoc, .{})},
     }},
 };
 
@@ -494,14 +494,14 @@ const consumes_router: Router = .{
     .consumes = &.{ "application/json", "image/*" },
     .produces = &.{"text/plain"},
     .handlers = &.{
-        .get("/items", consumedEcho),
-        .post("/items", consumedEcho),
-        .put("/items", consumedEcho),
-        .patch("/items", consumedEcho),
+        .on(.GET, "/items", consumedEcho, .{}),
+        .on(.POST, "/items", consumedEcho, .{}),
+        .on(.PUT, "/items", consumedEcho, .{}),
+        .on(.PATCH, "/items", consumedEcho, .{}),
     },
     .routes = &.{
-        .{ .path = "/api", .middlewares = .of(.{requireUser}), .handlers = &.{.post("/items", consumedEcho)} },
-        .{ .path = "/raw", .consumes = &.{}, .handlers = &.{.post("", consumedEcho)} },
+        .{ .path = "/api", .middlewares = .of(.{requireUser}), .handlers = &.{.on(.POST, "/items", consumedEcho, .{})} },
+        .{ .path = "/raw", .consumes = &.{}, .handlers = &.{.on(.POST, "", consumedEcho, .{})} },
     },
 };
 

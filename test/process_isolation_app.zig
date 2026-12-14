@@ -10,7 +10,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4) return error.InvalidArguments;
 
-    const router: azig.Router = comptime .{ .handlers = &.{.get("", whoAmI)} };
+    const router: azig.Router = comptime .{ .handlers = &.{.on(.GET, "", whoAmI, .{})} };
     var server = azig.Server(.{}).init(std.heap.smp_allocator, router, .{ .config = .{ .listen = .{ .address = "127.0.0.1" }, .workers = .{ .processes = 2, .threads = 1 } } });
     defer server.deinit();
     server.config.listen.port = try std.fmt.parseInt(u16, args[1], 10);

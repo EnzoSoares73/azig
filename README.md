@@ -44,7 +44,7 @@ const std = @import("std");
 const azig = @import("azig");
 
 pub fn main(init: std.process.Init) !void {
-    try azig.Server(.{}).run(init.gpa, .{ .handlers = &.{.get("/", hello)} }, .{});
+    try azig.Server(.{}).run(init.gpa, .{ .handlers = &.{.on(.GET, "/", hello, .{})} }, .{});
 }
 
 fn hello() []const u8 {
@@ -108,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
 
     try Server.run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
-        .handlers = &.{.get("/", greet)},
+        .handlers = &.{.on(.GET, "/", greet, .{})},
     }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } } });
 }
 
@@ -177,10 +177,10 @@ On the request side, `request.method` (a `std.http.Method`), `request.path`, `re
 ## Routing
 
 Routes are declared as a tree of comptime `azig.Router` values. A router has a `path`,
-`middlewares`, its `handlers` and nested routers in `routes`. Handlers are built with `.get`,
-`.post`, `.put`, `.patch`, `.delete`, `.head`, `.options` and `.any` (every method), each taking a
-path (relative to its router) and a handler function. `.on(method, path, handler, options)` also
-takes the handler's own `middlewares` and [route settings](#route-settings):
+`middlewares`, its `handlers` and nested routers in `routes`. Handlers are built with
+`.on(method, path, handler, options)`: the method is one of `std.http.Method`'s (`.GET`, `.POST`,
+...) or `.ANY` for every method, the path is relative to its router, and the options hold the
+handler's own `middlewares` and [route settings](#route-settings), `.{}` for none:
 
 ```zig
 const std = @import("std");
@@ -188,17 +188,17 @@ const azig = @import("azig");
 
 const router: azig.Router = .{
     .middlewares = .of(.{logRequest}),
-    .handlers = &.{.get("/", home)},
+    .handlers = &.{.on(.GET, "/", home, .{})},
     .routes = &.{.{
         .path = "/api/v1",
         .middlewares = .of(.{authenticate}),
         .handlers = &.{
-            .get("/users", listUsers),
+            .on(.GET, "/users", listUsers, .{}),
             .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .status = .created }),
-            .get("/users/me", getMe),
-            .get("/users/:id", getUser),
-            .get("/users/:id/posts/:post", getPost),
-            .get("/users/me/posts/:post", getPost),
+            .on(.GET, "/users/me", getMe, .{}),
+            .on(.GET, "/users/:id", getUser, .{}),
+            .on(.GET, "/users/:id/posts/:post", getPost, .{}),
+            .on(.GET, "/users/me/posts/:post", getPost, .{}),
         },
     }},
 };
@@ -210,7 +210,7 @@ pub fn main(init: std.process.Init) !void {
 
 * Segments starting with `:` are path params, read with [`azig.Path`](#validation) or `request.path_params.get(name)`.
 * A static segment wins over a param one: `/users/me` above never reaches `/users/:id`.
-* A root router without `routes`, whose handlers have no path (`.any("", onRequest)`), handles every path.
+* A root router without `routes`, whose handlers have no path (`.on(.ANY, "", onRequest, .{})`), handles every path.
 * The router must be known at compile time.
 
 ### Route settings
@@ -223,7 +223,7 @@ const router: azig.Router = .{ .routes = &.{.{
     .path = "/jobs",
     .status = .accepted,
     .handlers = &.{
-        .post("", enqueueJob), // 202
+        .on(.POST, "", enqueueJob, .{}), // 202
         .on(.PUT, "/:id", replaceJob, .{ .status = .ok }), // 200
     },
 }} };
@@ -256,7 +256,7 @@ routes below a router, and `&.{}` turns them off for a subtree.
 ```zig
 const router: azig.Router = .{
     .produces = &.{ "application/json", "text/html" },
-    .handlers = &.{.get("/report", report)},
+    .handlers = &.{.on(.GET, "/report", report, .{})},
 };
 
 fn report(response: *azig.Response) void {
@@ -276,11 +276,11 @@ below it:
 
 ```zig
 const router: azig.Router = .{
-    .handlers = &.{.post("/comments", addComment)}, // 1 MiB
+    .handlers = &.{.on(.POST, "/comments", addComment, .{})}, // 1 MiB
     .routes = &.{.{
         .path = "/uploads",
         .max_payload_size = 100 << 20, // 100 MiB
-        .handlers = &.{ .post("/videos", addVideo), .post("/avatars", setAvatar) },
+        .handlers = &.{ .on(.POST, "/videos", addVideo, .{}), .on(.POST, "/avatars", setAvatar, .{}) },
     }},
 };
 ```
@@ -364,7 +364,7 @@ const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
 const Notify = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{});
 const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 50 }) }, .{});
 
-const router: azig.Router = .{ .handlers = &.{.put("/users/:id", renameUser)} };
+const router: azig.Router = .{ .handlers = &.{.on(.PUT, "/users/:id", renameUser, .{})} };
 
 fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Body(NewName), response: *azig.Response) !void {
     const notify = query.notify orelse false;
@@ -614,7 +614,7 @@ const azig = @import("azig");
 
 pub fn main(init: std.process.Init) !void {
     const Server = azig.Server(.{});
-    var server = Server.init(init.gpa, .{ .handlers = &.{.get("/", hello)} }, .{});
+    var server = Server.init(init.gpa, .{ .handlers = &.{.on(.GET, "/", hello, .{})} }, .{});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, Server.start, .{&server});
 

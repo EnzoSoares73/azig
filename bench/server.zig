@@ -9,7 +9,7 @@ pub const std_options: std.Options = .{ .log_level = .info };
 
 pub fn main() !void {
     const router: azig.Router = comptime .{
-        .handlers = &.{.get("", onResponse)},
+        .handlers = &.{.on(.GET, "", onResponse, .{})},
     };
     const config: azig.Config = .{
         .listen = .{ .reuse_port = options.reuse_port },

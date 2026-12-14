@@ -152,12 +152,18 @@ pub const Router = struct {
         }
     };
 
-    /// Built with `on`, `get`, `post`, ...
+    /// A route's method: `std.http.Method`'s, or `ANY` for every method.
+    pub const Method = blk: {
+        const names = @typeInfo(std.http.Method).@"enum".field_names ++ &[_][:0]const u8{"ANY"};
+        break :blk @Enum(u8, .exhaustive, names, &std.simd.iota(u8, names.len));
+    };
+
+    /// `.on(.GET, "/users/:id", getUser, .{})`, or with options: `.on(.POST, "/users", createUser, .{ .status = .created })`.
     pub const Handler = struct {
         /// Relative to the router's path; "" is the router's path itself. Segments starting
         /// with ':' are params: "/users/:id".
         path: []const u8,
-        /// The method this handler answers. `null` answers every method.
+        /// `null` answers every method.
         method: ?std.http.Method,
         /// A tuple type holding the handler function, like `Middlewares.fns`.
         func: type,
@@ -175,45 +181,19 @@ pub const Router = struct {
             max_payload_size: ?u64 = null,
         };
 
-        pub fn on(comptime method: ?std.http.Method, comptime path: []const u8, comptime f: anytype, comptime opts: Options) Handler {
+        pub fn on(comptime method: Method, comptime path: []const u8, comptime f: anytype, comptime opts: Options) Handler {
             return .{
                 .path = path,
-                .method = method,
+                .method = if (method == .ANY) null else @field(std.http.Method, @tagName(method)),
                 .func = @TypeOf(.{f}),
                 .middlewares = opts.middlewares,
-                .config = inject.configFor(f, opts.middlewares.tuple(), .of(opts), whereOf(method, path)),
+                .config = .of(opts),
             };
         }
 
         fn function(comptime self: Handler) @FieldType(self.func, "0") {
             const t: self.func = .{};
             return t[0];
-        }
-
-        pub fn get(comptime path: []const u8, comptime f: anytype) Handler {
-            return on(.GET, path, f, .{});
-        }
-        pub fn post(comptime path: []const u8, comptime f: anytype) Handler {
-            return on(.POST, path, f, .{});
-        }
-        pub fn put(comptime path: []const u8, comptime f: anytype) Handler {
-            return on(.PUT, path, f, .{});
-        }
-        pub fn patch(comptime path: []const u8, comptime f: anytype) Handler {
-            return on(.PATCH, path, f, .{});
-        }
-        pub fn delete(comptime path: []const u8, comptime f: anytype) Handler {
-            return on(.DELETE, path, f, .{});
-        }
-        pub fn head(comptime path: []const u8, comptime f: anytype) Handler {
-            return on(.HEAD, path, f, .{});
-        }
-        pub fn options(comptime path: []const u8, comptime f: anytype) Handler {
-            return on(.OPTIONS, path, f, .{});
-        }
-        /// Answers every method.
-        pub fn any(comptime path: []const u8, comptime f: anytype) Handler {
-            return on(null, path, f, .{});
         }
     };
 };
@@ -530,12 +510,14 @@ fn insert(
             if (e.method == h.method)
                 @compileError("duplicate route: " ++ @tagName(h.method.?) ++ " " ++ n.path);
         }
+        const where = whereOf(h.method, h.path);
+        const own = inject.configFor(h.function(), h.middlewares.tuple(), h.config, where);
         n.entries[n.entries_len] = .{
             .method = h.method,
-            .endpoint = Injector.endpoint(h.function(), h.middlewares.tuple(), whereOf(h.method, h.path)),
+            .endpoint = Injector.endpoint(h.function(), h.middlewares.tuple(), where),
             .middlewares = mws,
             .allow = &.{},
-            .config = .resolve(cfg.merge(h.config), n.path),
+            .config = .resolve(cfg.merge(own), n.path),
         };
         n.entries_len += 1;
     }
@@ -684,16 +666,16 @@ fn testMiddleware2(action: TestAction) anyerror!void {
 
 const test_root: TestRouter = .{
     .middlewares = .of(.{testMiddleware}),
-    .handlers = &.{ .get("/", cb(0)), .get("/health", cb(1)) },
+    .handlers = &.{ .on(.GET, "/", cb(0), .{}), .on(.GET, "/health", cb(1), .{}) },
     .routes = &.{.{
         .path = "/api/v1",
         .middlewares = .of(.{testMiddleware2}),
         .handlers = &.{
-            .get("/users", cb(2)),
-            .get("/users/me", cb(3)),
-            .get("/users/:id", cb(4)),
-            .get("/users/:id/posts/:post", cb(5)),
-            .get("/users/me/posts/:post", cb(6)),
+            .on(.GET, "/users", cb(2), .{}),
+            .on(.GET, "/users/me", cb(3), .{}),
+            .on(.GET, "/users/:id", cb(4), .{}),
+            .on(.GET, "/users/:id/posts/:post", cb(5), .{}),
+            .on(.GET, "/users/me/posts/:post", cb(6), .{}),
         },
     }},
 };
@@ -790,13 +772,13 @@ test "router: failWith ends the chain with the lookup error" {
 }
 
 test "router: a root with only path-less handlers handles every path" {
-    const Catch = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.get("", cb(7))} });
+    const Catch = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.on(.GET, "", cb(7), .{})} });
     var params: Params = .{};
     try testing.expectEqual(@as(u8, 7), try tagOf((try Catch.match(.GET, "/", &params))));
     try testing.expectEqual(@as(u8, 7), try tagOf((try Catch.match(.GET, "/any/thing", &params))));
 
     // "/" is an ordinary path.
-    const Root = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.get("/", cb(7))} });
+    const Root = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.on(.GET, "/", cb(7), .{})} });
     try testing.expectEqual(@as(u8, 7), try tagOf((try Root.match(.GET, "/", &params))));
     try testing.expectError(error.NotFound, Root.match(.GET, "/any/thing", &params));
 }
@@ -806,7 +788,7 @@ test "router: handler paths are relative to their router" {
         .path = "/api",
         .routes = &.{.{
             .path = "/users",
-            .handlers = &.{ .get("", cb(1)), .get("/:id", cb(2)), .post("/", cb(3)) },
+            .handlers = &.{ .on(.GET, "", cb(1), .{}), .on(.GET, "/:id", cb(2), .{}), .on(.POST, "/", cb(3), .{}) },
         }},
     });
     var params: Params = .{};
@@ -827,7 +809,7 @@ test "router: a handler's own middlewares run in its endpoint, and only for that
     const Admin = Compiled(@Tuple(&.{}), void, .{
         .middlewares = .of(.{testMiddleware}),
         .handlers = &.{
-            .get("/admin", cb(1)),
+            .on(.GET, "/admin", cb(1), .{}),
             .on(.DELETE, "/admin", cb(2), .{ .middlewares = .of(.{countingMiddleware}) }),
         },
     });
@@ -848,8 +830,8 @@ test "router: a handler's own middlewares run in its endpoint, and only for that
 test "router: a router without a path groups handlers under extra middlewares" {
     const Grouped = Compiled(@Tuple(&.{}), void, .{
         .middlewares = .of(.{testMiddleware}),
-        .handlers = &.{.get("/public", cb(1))},
-        .routes = &.{.{ .middlewares = .of(.{testMiddleware2}), .handlers = &.{.get("/secret", cb(2))} }},
+        .handlers = &.{.on(.GET, "/public", cb(1), .{})},
+        .routes = &.{.{ .middlewares = .of(.{testMiddleware2}), .handlers = &.{.on(.GET, "/secret", cb(2), .{})} }},
     });
     var params: Params = .{};
     try testing.expectEqual(@as(usize, 1), (try Grouped.match(.GET, "/public", &params)).middlewares.len);
@@ -859,12 +841,12 @@ test "router: a router without a path groups handlers under extra middlewares" {
 }
 
 const method_root: TestRouter = .{ .middlewares = .of(.{testMiddleware}), .handlers = &.{
-    .get("/users", cb(1)),
-    .post("/users", cb(2)),
-    .delete("/users/:id", cb(3)),
-    .any("/any", cb(4)),
-    .head("/head", cb(5)),
-    .get("/head", cb(6)),
+    .on(.GET, "/users", cb(1), .{}),
+    .on(.POST, "/users", cb(2), .{}),
+    .on(.DELETE, "/users/:id", cb(3), .{}),
+    .on(.ANY, "/any", cb(4), .{}),
+    .on(.HEAD, "/head", cb(5), .{}),
+    .on(.GET, "/head", cb(6), .{}),
 } };
 
 const MethodCompiled = Compiled(@Tuple(&.{}), void, method_root);
@@ -884,10 +866,10 @@ fn expectNotAllowed(method: ?std.http.Method, path: []const u8, allow: []const u
 
 test "router: the constructors set the method" {
     const constructors = comptime [_]struct { TestRouter.Handler, ?std.http.Method }{
-        .{ .get("/x", cb(0)), .GET },         .{ .post("/x", cb(0)), .POST },
-        .{ .put("/x", cb(0)), .PUT },         .{ .patch("/x", cb(0)), .PATCH },
-        .{ .delete("/x", cb(0)), .DELETE },   .{ .head("/x", cb(0)), .HEAD },
-        .{ .options("/x", cb(0)), .OPTIONS }, .{ .any("/x", cb(0)), null },
+        .{ .on(.GET, "/x", cb(0), .{}), .GET },         .{ .on(.POST, "/x", cb(0), .{}), .POST },
+        .{ .on(.PUT, "/x", cb(0), .{}), .PUT },         .{ .on(.PATCH, "/x", cb(0), .{}), .PATCH },
+        .{ .on(.DELETE, "/x", cb(0), .{}), .DELETE },   .{ .on(.HEAD, "/x", cb(0), .{}), .HEAD },
+        .{ .on(.OPTIONS, "/x", cb(0), .{}), .OPTIONS }, .{ .on(.ANY, "/x", cb(0), .{}), null },
     };
     inline for (constructors) |c| {
         try testing.expectEqual(c[1], c[0].method);
@@ -927,13 +909,13 @@ test "router: unknown paths are not found whatever the method" {
 }
 
 test "router: a catch-all root answers only its methods" {
-    const PostOnly = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.post("", cb(8))} });
+    const PostOnly = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.on(.POST, "", cb(8), .{})} });
     var params: Params = .{};
     try testing.expectEqual(@as(u8, 8), try tagOf((try PostOnly.match(.POST, "/some/path", &params))));
     try testing.expectError(error.MethodNotAllowed, PostOnly.match(.GET, "/some/path", &params));
     try testing.expectEqualStrings("POST", PostOnly.miss("/some/path").allow);
 
-    const Guarded = Compiled(@Tuple(&.{}), void, .{ .middlewares = .of(.{testMiddleware}), .handlers = &.{.post("", cb(9))} });
+    const Guarded = Compiled(@Tuple(&.{}), void, .{ .middlewares = .of(.{testMiddleware}), .handlers = &.{.on(.POST, "", cb(9), .{})} });
     try testing.expectEqual(@as(usize, 1), Guarded.miss("/some/path").middlewares.len);
 }
 
@@ -955,13 +937,13 @@ test "router: lists every route in declaration order" {
 
     const Nested = Compiled(@Tuple(&.{}), void, .{
         .path = "api",
-        .routes = &.{.{ .path = "/users/", .handlers = &.{ .get("", cb(1)), .any("/:id", cb(2)) } }},
+        .routes = &.{.{ .path = "/users/", .handlers = &.{ .on(.GET, "", cb(1), .{}), .on(.ANY, "/:id", cb(2), .{}) } }},
     });
     try testing.expectEqualStrings("/api/users", Nested.list[0].path);
     try testing.expectEqualStrings("/api/users/:id", Nested.list[1].path);
     try testing.expectEqual(@as(?std.http.Method, null), Nested.list[1].method);
 
-    const Catch = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{ .get("", cb(1)), .post("", cb(2)) } });
+    const Catch = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{ .on(.GET, "", cb(1), .{}), .on(.POST, "", cb(2), .{}) } });
     try testing.expectEqual(@as(usize, 2), Catch.list.len);
     try testing.expectEqualStrings("*", Catch.list[1].path);
     try testing.expectEqual(@as(?std.http.Method, .POST), Catch.list[1].method);
@@ -969,17 +951,17 @@ test "router: lists every route in declaration order" {
 
 test "router: config is inherited and the closest one wins" {
     const Cfg = Compiled(@Tuple(&.{}), void, .{
-        .handlers = &.{.get("/plain", cb(1))},
+        .handlers = &.{.on(.GET, "/plain", cb(1), .{})},
         .routes = &.{.{
             .path = "/api",
             .status = .accepted,
             .handlers = &.{
-                .get("/inherit", cb(2)),
+                .on(.GET, "/inherit", cb(2), .{}),
                 .on(.POST, "/own", cb(3), .{ .status = .created }),
             },
             .routes = &.{
-                .{ .path = "/deeper", .handlers = &.{.get("", cb(4))} },
-                .{ .path = "/reset", .status = .ok, .handlers = &.{.get("", cb(5))} },
+                .{ .path = "/deeper", .handlers = &.{.on(.GET, "", cb(4), .{})} },
+                .{ .path = "/reset", .status = .ok, .handlers = &.{.on(.GET, "", cb(5), .{})} },
             },
         }},
     });
@@ -1004,7 +986,7 @@ test "router: produces is inherited, and an empty list turns it off" {
     const Cfg = Compiled(@Tuple(&.{}), void, .{
         .produces = &.{ "application/json", "text/html" },
         .handlers = &.{
-            .get("/a", cb(1)),
+            .on(.GET, "/a", cb(1), .{}),
             .on(.GET, "/b", cb(2), .{ .produces = &.{} }),
             .on(.GET, "/c", cb(3), .{ .status = .created }),
         },
@@ -1021,7 +1003,7 @@ test "router: consumes is inherited, allows wildcards, and an empty list turns i
     const Cfg = Compiled(@Tuple(&.{}), void, .{
         .consumes = &.{ "application/json", "image/*" },
         .handlers = &.{
-            .post("/a", cb(1)),
+            .on(.POST, "/a", cb(1), .{}),
             .on(.POST, "/b", cb(2), .{ .consumes = &.{} }),
             .on(.POST, "/c", cb(3), .{ .consumes = &.{"*/*"} }),
         },
@@ -1036,12 +1018,12 @@ test "router: consumes is inherited, allows wildcards, and an empty list turns i
 
 test "router: max_payload_size is inherited, and the table knows whether any route sets it" {
     const Cfg = Compiled(@Tuple(&.{}), void, .{
-        .handlers = &.{.post("/plain", cb(1))},
+        .handlers = &.{.on(.POST, "/plain", cb(1), .{})},
         .routes = &.{.{
             .path = "/uploads",
             .max_payload_size = 1 << 20,
             .handlers = &.{
-                .post("/big", cb(2)),
+                .on(.POST, "/big", cb(2), .{}),
                 .on(.POST, "/small", cb(3), .{ .max_payload_size = 10 }),
             },
         }},
@@ -1051,7 +1033,7 @@ test "router: max_payload_size is inherited, and the table knows whether any rou
     try testing.expectEqual(@as(?u64, 1 << 20), (try Cfg.match(.POST, "/uploads/big", &params)).config.max_payload_size);
     try testing.expectEqual(@as(?u64, 10), (try Cfg.match(.POST, "/uploads/small", &params)).config.max_payload_size);
     try testing.expect(Cfg.table.has_payload_limits);
-    try testing.expect(!Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.post("/plain", cb(1))} }).table.has_payload_limits);
+    try testing.expect(!Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.on(.POST, "/plain", cb(1), .{})} }).table.has_payload_limits);
 }
 
 fn pathMiddleware(_: inject.Path(@import("schema_validator").Schema(.{ .id = @import("schema_validator").Number(u32, .{}) }, .{})), action: TestAction) anyerror!void {
@@ -1061,7 +1043,7 @@ fn pathMiddleware(_: inject.Path(@import("schema_validator").Schema(.{ .id = @im
 test "router: middlewares that take extractors do not run on 404 and 405" {
     const Routes = Compiled(@Tuple(&.{}), void, .{
         .middlewares = .of(.{ testMiddleware, pathMiddleware }),
-        .handlers = &.{.get("/u/:id", cb(1))},
+        .handlers = &.{.on(.GET, "/u/:id", cb(1), .{})},
     });
     var params: Params = .{};
     try testing.expectEqual(@as(usize, 2), (try Routes.match(.GET, "/u/1", &params)).middlewares.len);

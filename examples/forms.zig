@@ -18,7 +18,7 @@ const Photo = azig.Form(.{
 const router: azig.Router = .{
     .handlers = &.{
         .on(.POST, "/photos", addPhoto, .{ .max_payload_size = 32 << 20 }),
-        .post("/search", search),
+        .on(.POST, "/search", search, .{}),
     },
 };
 

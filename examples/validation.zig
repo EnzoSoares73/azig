@@ -20,7 +20,7 @@ const User = sv.Schema(.{
 const router: azig.Router = .{
     .handlers = &.{
         .on(.PUT, "/users/:id", renameUser, .{ .middlewares = .of(.{notReserved}) }),
-        .get("/users/:id", getUser),
+        .on(.GET, "/users/:id", getUser, .{}),
     },
 };
 
