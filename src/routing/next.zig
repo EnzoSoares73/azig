@@ -10,19 +10,29 @@ const ResolvedRouteConfig = @import("router.zig").ResolvedRouteConfig;
 pub const Next = struct {
     pub const Fn = *const fn (Next) anyerror!void;
 
-    /// Used by azig only.
-    internal: Internal,
+    state: *const anyopaque,
 
+    /// Runs the rest of the request: the next middleware, or the handler.
     pub fn run(self: Next) !void {
-        const chain = self.internal.chain;
+        const state = stateOf(self);
+        const chain = state.chain;
         if (chain.index == chain.middleware_list.len) return chain.endpoint(self);
-        var action = self;
-        action.internal.chain.index += 1;
-        return chain.middleware_list[chain.index](action);
+        var after = state.*;
+        after.chain.index += 1;
+        return chain.middleware_list[chain.index](of(&after));
     }
 };
 
-pub const Internal = struct {
+/// Valid while the call it is passed to runs.
+pub fn of(state: *const State) Next {
+    return .{ .state = state };
+}
+
+pub fn stateOf(next: Next) *const State {
+    return @ptrCast(@alignCast(next.state));
+}
+
+pub const State = struct {
     io: std.Io,
     request: *Request,
     response: *Response,
@@ -46,30 +56,30 @@ pub const Chain = struct {
 /// `consumes` and `produces` are checked after the router's middlewares, before the route's
 /// parameters are validated.
 pub fn checkRoute(action: Next) !void {
-    if (action.internal.chain.config.consumes.len > 0) try checkContentType(action);
-    if (action.internal.chain.config.produces.len > 0) try negotiate(action);
+    if (stateOf(action).chain.config.consumes.len > 0) try checkContentType(action);
+    if (stateOf(action).chain.config.produces.len > 0) try negotiate(action);
 }
 
 fn negotiate(action: Next) !void {
-    const produces = action.internal.chain.config.produces;
+    const produces = stateOf(action).chain.config.produces;
     // Caches must not reuse a response for requests with another Accept.
-    if (produces.len > 1) try action.internal.response.addHeader("Vary", "Accept");
-    const i = negotiation.select(produces, action.internal.request.getHeaders("Accept")) orelse
+    if (produces.len > 1) try stateOf(action).response.addHeader("Vary", "Accept");
+    const i = negotiation.select(produces, stateOf(action).request.getHeaders("Accept")) orelse
         return HttpError.NotAcceptable;
-    action.internal.response.content_type = produces[i];
+    try stateOf(action).response.setHeader("Content-Type", produces[i]);
 }
 
 fn checkContentType(action: Next) !void {
-    const config = action.internal.chain.config;
-    const body = action.internal.request.body orelse return;
+    const config = stateOf(action).chain.config;
+    const body = stateOf(action).request.body orelse return;
     if (body.len == 0) return;
-    const value = try http_request.bodyContentType(action.internal.request);
-    action.internal.request.content_type = negotiation.matchContentType(config.consumes, value) catch |err| switch (err) {
+    const value = try http_request.bodyContentType(stateOf(action).request);
+    stateOf(action).request.content_type = negotiation.matchContentType(config.consumes, value) catch |err| switch (err) {
         error.Malformed => return HttpError.BadRequest,
         error.Unsupported => {
-            switch (action.internal.request.method) {
-                .POST => try action.internal.response.addHeader("Accept-Post", config.consumes_header),
-                .PATCH => try action.internal.response.addHeader("Accept-Patch", config.consumes_header),
+            switch (stateOf(action).request.method) {
+                .POST => try stateOf(action).response.addHeader("Accept-Post", config.consumes_header),
+                .PATCH => try stateOf(action).response.addHeader("Accept-Patch", config.consumes_header),
                 else => {},
             }
             return HttpError.UnsupportedMediaType;
@@ -111,8 +121,8 @@ const Trace = struct {
         len = 0;
         var request: Request = undefined;
         var response: Response = undefined;
-        const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = middlewares, .endpoint = endpoint_fn } } };
-        try action.run();
+        const state: State = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = middlewares, .endpoint = endpoint_fn } };
+        try of(&state).run();
         return log[0..len];
     }
 };

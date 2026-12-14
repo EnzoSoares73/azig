@@ -1,5 +1,6 @@
 const std = @import("std");
-const Next = @import("next.zig").Next;
+const next_mod = @import("next.zig");
+const Next = next_mod.Next;
 const inject = @import("inject.zig");
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const http_response = @import("../http/response.zig");
@@ -668,8 +669,8 @@ fn tagOf(entry: *const Entry) !u8 {
     var response = http_response.init(testing.allocator);
     defer http_response.deinit(&response);
     last_tag = null;
-    const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } } };
-    try action.run();
+    const state: next_mod.State = .{ .io = testing.io, .request = &request.request, .response = &response.response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };
+    try next_mod.of(&state).run();
     return last_tag.?;
 }
 
@@ -782,7 +783,8 @@ test "router: params are cleared when nothing is found" {
 test "router: failWith ends the chain with the lookup error" {
     var request: TestRequest = undefined;
     var response: Response = undefined;
-    const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .index = 0, .middleware_list = &.{}, .endpoint = undefined } } };
+    const state: next_mod.State = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = undefined } };
+    const action = next_mod.of(&state);
     try testing.expectError(error.NotFound, failWith(error.NotFound)(action));
     try testing.expectError(error.MethodNotAllowed, failWith(error.MethodNotAllowed)(action));
 }
@@ -1083,9 +1085,9 @@ test "router: consumes and produces are checked before the parameters" {
     defer arena.deinit();
     const raw = "PUT /x HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\nContent-Type: application/json\r\n\r\n";
     var request = http_request.init(arena.allocator());
-    try http_request.parseRequest(&request, try arena.allocator().dupe(u8, raw), &.{.PUT});
-    request.body = "{\"name\": \"\"}";
+    try http_request.parseRequest(&request.request, try arena.allocator().dupe(u8, raw), &.{.PUT});
+    request.request.body = "{\"name\": \"\"}";
     var response = http_response.init(arena.allocator());
-    const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } } };
-    try testing.expectError(error.NotAcceptable, action.run());
+    const state: next_mod.State = .{ .io = testing.io, .request = &request.request, .response = &response.response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };
+    try testing.expectError(error.NotAcceptable, next_mod.of(&state).run());
 }

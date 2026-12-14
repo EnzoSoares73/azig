@@ -25,7 +25,7 @@ const router: azig.Router = .{
 };
 
 pub fn main(init: std.process.Init) !void {
-    try azig.run(init.gpa, router, .{});
+    try azig.Server(.{}).run(init.gpa, router, .{});
 }
 
 /// A route's middlewares run once every parameter, theirs and the handler's, has been validated.

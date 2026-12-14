@@ -9,7 +9,7 @@ const http_request = @import("../http/request.zig");
 const Request = http_request.Request;
 const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
-const Next = @import("../routing/next.zig").Next;
+const next_mod = @import("../routing/next.zig");
 const suggested_buffer_size = @import("../constants.zig").suggested_buffer_size;
 const read_chunk_size = @import("../constants.zig").read_chunk_size;
 const ReusePool = @import("../pools/reuse_pool.zig").ReusePool;
@@ -46,8 +46,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
     comptime checkRequestContext(RequestContext);
 
     // Requests are created and released only on the loop's own context, never by handler tasks.
-    const RequestPool = ReusePool(Request, http_request);
-    const ResponsePool = ReusePool(Response, http_response);
+    const RequestPool = ReusePool(http_request.Slot, http_request);
+    const ResponsePool = ReusePool(http_response.Slot, http_response);
 
     const Phase = enum {
         reading,
@@ -542,10 +542,9 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             std.debug.assert(!state.write_in_flight);
 
             http_response.serializeInto(response, allocator, &state.write_buf, send_body) catch |err| {
-                // E.g. a handler set a header containing CR/LF. Send a plain 500 instead, without
-                // the headers: the invalid one would make serialization fail again.
+                // Out of memory: send a plain 500 instead, which is smaller.
                 logger.warn("Failed to serialize response: {}", .{err});
-                response.headers.clear();
+                http_response.clearHeaders(response);
                 http_response.setResponseError(response, 500);
                 http_response.serializeInto(response, allocator, &state.write_buf, send_body) catch {
                     closeConnection(state);
@@ -661,7 +660,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         fn handleCallback(ctx: *Context, request: *Request, request_context: *RequestContext, response: *Response) void {
             const routes = ctx.routes;
-            var action: Next = .{ .internal = .{
+            var state: next_mod.State = .{
                 .io = ctx.lio.io(),
                 .request = request,
                 .response = response,
@@ -671,25 +670,27 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                     .middleware_list = undefined,
                     .endpoint = undefined,
                 },
-            } };
+            };
             var allow: []const u8 = "";
 
-            if (routes.match(request.method, request.path, &request.path_params)) |entry| {
-                action.internal.chain.middleware_list = entry.middlewares;
-                action.internal.chain.endpoint = entry.endpoint;
-                action.internal.chain.allow = entry.allow;
+            const matched = routes.match(request.method, request.path, &http_request.slotOf(request).path_params);
+            http_request.syncFields(request);
+            if (matched) |entry| {
+                state.chain.middleware_list = entry.middlewares;
+                state.chain.endpoint = entry.endpoint;
+                state.chain.allow = entry.allow;
                 response.status = entry.config.status;
-                action.internal.chain.config = &entry.config;
+                state.chain.config = &entry.config;
             } else |err| {
                 // The middlewares still run.
                 const miss = routes.miss(request.path);
-                action.internal.chain.middleware_list = miss.middlewares;
-                action.internal.chain.allow = miss.allow;
-                action.internal.chain.endpoint = routing.failWith(err);
+                state.chain.middleware_list = miss.middlewares;
+                state.chain.allow = miss.allow;
+                state.chain.endpoint = routing.failWith(err);
                 if (err == error.MethodNotAllowed) allow = miss.allow;
             }
 
-            action.run() catch |err| {
+            next_mod.of(&state).run() catch |err| {
                 // `Response.fail` already filled the response in.
                 if (err == error.Responded) return;
                 const http_error = toHttpError(err, HttpError.InternalServerError);
@@ -717,8 +718,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 request.body = transferBufferSlice(old_buffer, @constCast(body), new_buffer);
             }
 
-            transferFields(&request.headers, old_buffer, new_buffer);
-            transferFields(&request.query_params, old_buffer, new_buffer);
+            const slot = http_request.slotOf(request);
+            transferFields(&slot.headers, old_buffer, new_buffer);
+            transferFields(&slot.query_params, old_buffer, new_buffer);
+            http_request.syncFields(request);
         }
 
         fn transferFields(fields: *Fields, old_buffer: []u8, new_buffer: []u8) void {
@@ -820,10 +823,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 return if (data.len > max_head_size) HttpError.RequestHeaderFieldsTooLarge else error.NeedMore;
             if (head_len > max_head_size) return HttpError.RequestHeaderFieldsTooLarge;
 
-            const request = ctx.request_allocator.acquire() catch |err| {
+            const request = &(ctx.request_allocator.acquire() catch |err| {
                 logger.err("There was an error initializing the request: {}", .{err});
                 return err;
-            };
+            }).request;
             state.request = request;
             state.head_len = head_len;
 
@@ -981,11 +984,11 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         }
 
         fn createResponse(ctx: *Context) !*Response {
-            return ctx.response_allocator.acquire();
+            return &(try ctx.response_allocator.acquire()).response;
         }
 
         fn destroyResponse(ctx: *Context, response: *Response) void {
-            ctx.response_allocator.release(response);
+            ctx.response_allocator.release(http_response.slotOf(response));
         }
 
         /// Releases the parsed request (if any). Its bytes stay in the read buffer.
@@ -993,7 +996,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const ctx = state.context;
 
             if (state.request) |request| {
-                ctx.request_allocator.release(request);
+                ctx.request_allocator.release(http_request.slotOf(request));
                 state.request = null;
             }
             state.head_len = 0;

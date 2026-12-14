@@ -2,6 +2,7 @@ const std = @import("std");
 const mem = std.mem;
 const ascii = std.ascii;
 const Fields = @import("fields.zig").Fields;
+const View = @import("fields.zig").View;
 const ValueIterator = @import("fields.zig").ValueIterator;
 const supported_versions = @import("../constants.zig").supported_versions;
 const HttpError = @import("http_error.zig").HttpError;
@@ -14,22 +15,24 @@ pub const Request = struct {
     method: std.http.Method,
     path: []const u8,
     version: []const u8,
-    headers: Fields,
-    query_params: Fields,
-    path_params: Params,
-    body: ?[]const u8,
+    /// Read-only. Names are matched case-insensitively.
+    headers: View = .{ .eql = http_header.eqlCanonical },
+    /// Read-only, percent-decoded.
+    query_params: View = .{},
+    /// Read-only.
+    path_params: View = .{},
+    body: ?[]const u8 = null,
     /// The body's media type without parameters, set when the route has `consumes`.
     content_type: ?[]const u8 = null,
 
     /// The first value of a header. `name` is matched case-insensitively.
     pub fn getHeader(self: *const Request, name: []const u8) ?[]const u8 {
-        var values = self.getHeaders(name);
-        return values.next();
+        return self.headers.get(name);
     }
 
     /// Every value of a header, in order.
     pub fn getHeaders(self: *const Request, name: []const u8) ValueIterator {
-        return .{ .items = self.headers.items(), .name = name, .eql = http_header.eqlCanonical };
+        return self.headers.getAll(name);
     }
 
     pub fn parseForm(self: *const Request, arena: mem.Allocator, options: form.Options) (HttpError || mem.Allocator.Error)!form.FormData {
@@ -44,33 +47,44 @@ pub const Request = struct {
     }
 };
 
-pub fn init(allocator: mem.Allocator) Request {
-    return Request{
-        .body = null,
-        .headers = Fields.init(allocator),
-        .query_params = Fields.init(allocator),
-        .path_params = .{},
-        .method = undefined,
-        .path = undefined,
-        .version = undefined,
+/// A pooled request, with the storage behind its read-only fields.
+pub const Slot = struct {
+    request: Request = .{ .method = undefined, .path = undefined, .version = undefined },
+    headers: Fields,
+    query_params: Fields,
+    path_params: Params = .{},
+};
+
+pub fn slotOf(self: *Request) *Slot {
+    return @fieldParentPtr("request", self);
+}
+
+pub fn init(allocator: mem.Allocator) Slot {
+    return .{
+        .headers = .initWith(allocator, http_header.eqlCanonical),
+        .query_params = .init(allocator),
     };
 }
 
-pub fn reset(self: *Request) void {
-    self.headers.reset();
-    self.query_params.reset();
-    self.body = null;
-    self.content_type = null;
-    self.path_params = .{};
-    self.method = undefined;
-    self.path = undefined;
-    self.version = undefined;
+pub fn reset(slot: *Slot) void {
+    slot.headers.reset();
+    slot.query_params.reset();
+    slot.path_params = .{};
+    slot.request = .{ .method = undefined, .path = undefined, .version = undefined };
 }
 
-pub fn deinit(self: *Request) void {
-    self.headers.deinit();
-    self.query_params.deinit();
-    self.* = undefined;
+pub fn deinit(slot: *Slot) void {
+    slot.headers.deinit();
+    slot.query_params.deinit();
+    slot.* = undefined;
+}
+
+/// Points the request's read-only lists at their storage again, after it changed.
+pub fn syncFields(self: *Request) void {
+    const slot = slotOf(self);
+    self.headers = slot.headers.view();
+    self.query_params = slot.query_params.view();
+    self.path_params = .{ .list = slot.path_params.items() };
 }
 
 pub fn bodyContentType(self: *const Request) HttpError![]const u8 {
@@ -213,6 +227,7 @@ fn parseMethod(raw: []const u8, allowed_methods: []const std.http.Method) ?std.h
 }
 
 pub fn parseRequest(self: *Request, request_raw: []u8, allowed_methods: []const std.http.Method) !void {
+    defer syncFields(self);
     const headers_start = try parseRequestLine(self, request_raw, allowed_methods);
     const body_start = try parseHeaders(self, request_raw, headers_start);
     if (body_start < request_raw.len) {
@@ -250,12 +265,12 @@ fn parseTarget(self: *Request, target: []u8) !void {
     while (query_iter.next()) |param_const| {
         const param = @constCast(param_const);
         if (mem.indexOfScalar(u8, param, '=')) |equals_pos| {
-            try self.query_params.append(
+            try slotOf(self).query_params.append(
                 try percentDecode(param[0..equals_pos], .query),
                 try percentDecode(param[equals_pos + 1 ..], .query),
             );
         } else if (param.len > 0) {
-            try self.query_params.append(try percentDecode(param, .query), "");
+            try slotOf(self).query_params.append(try percentDecode(param, .query), "");
         }
     }
 }
@@ -292,10 +307,11 @@ fn parseHeaders(self: *Request, request_raw: []u8, start: usize) !usize {
 
         // These decide how the request is routed and framed, so a repeated value is
         // ambiguous (and a request smuggling vector).
-        if (isSingletonHeader(key) and self.headers.get(key) != null) {
+        const headers = &slotOf(self).headers;
+        if (isSingletonHeader(key) and headers.get(key) != null) {
             return HttpError.BadRequest;
         }
-        try self.headers.append(key, value);
+        try headers.append(key, value);
 
         if (mem.eql(u8, key, "Host")) {
             has_host_header = isValidHost(value);

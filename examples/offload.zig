@@ -19,7 +19,7 @@ const router: azig.Router = .{
 };
 
 pub fn main(init: std.process.Init) !void {
-    try azig.run(init.gpa, router, .{});
+    try azig.Server(.{}).run(init.gpa, router, .{});
 }
 
 /// Stays on the event loop, but lets it serve other requests every 64 KiB.

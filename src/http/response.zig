@@ -1,82 +1,108 @@
 const std = @import("std");
 const mem = std.mem;
 const Fields = @import("fields.zig").Fields;
+const View = @import("fields.zig").View;
 const testing = std.testing;
 const http_header = @import("header.zig");
 
 pub const Response = struct {
-    status: std.http.Status,
-    headers: Fields,
-    body: ?[]const u8,
-    /// Freed when the response is done; a reused response keeps up to `retained_arena_bytes`.
-    arena: std.heap.ArenaAllocator,
-    content_type: ?[]const u8 = null,
+    status: std.http.Status = .ok,
+    body: ?[]const u8 = null,
+    /// Read-only: set them with `addHeader` and `setHeader`. Names are matched
+    /// case-insensitively.
+    headers: View = .{ .eql = std.ascii.eqlIgnoreCase },
 
-    pub const Error = error{InvalidHeader};
+    pub const Error = error{InvalidHeader} || mem.Allocator.Error;
 
     /// Returns error.InvalidHeader if the name is not a valid token or the value contains
-    /// CR, LF or NUL, which would allow header injection. Repeated names are all sent
+    /// CR, LF or NUL, which would allow header injection, and for `Content-Length` and
+    /// `Transfer-Encoding`, which the server sets from the body. Repeated names are all sent
     /// (e.g. several `Set-Cookie`); use `setHeader` to replace a value.
-    pub fn addHeader(self: *Response, name: []const u8, value: []const u8) !void {
+    pub fn addHeader(self: *Response, name: []const u8, value: []const u8) Error!void {
         try validateHeader(name, value);
-        try self.headers.append(name, value);
+        const slot = slotOf(self);
+        defer self.headers = slot.headers.view();
+        try slot.headers.append(name, value);
     }
 
     /// Like `addHeader`, but replaces every previous value of `name`.
-    pub fn setHeader(self: *Response, name: []const u8, value: []const u8) !void {
+    pub fn setHeader(self: *Response, name: []const u8, value: []const u8) Error!void {
         try validateHeader(name, value);
-        try self.headers.put(name, value);
+        const slot = slotOf(self);
+        defer self.headers = slot.headers.view();
+        try slot.headers.put(name, value);
     }
 
     pub fn print(self: *Response, comptime format: []const u8, args: anytype) !void {
         self.body = try std.fmt.allocPrint(arenaAllocator(self), format, args);
     }
 
-    /// Answers with an error status and a text/plain `message`, keeping the headers set so far.
-    /// Return what it returns: `return response.fail(.bad_request, "q is required");`
-    pub fn fail(self: *Response, status: std.http.Status, message: []const u8) error{Responded} {
+    /// Answers with an error status and a text/plain `message`, keeping the other headers set
+    /// so far. Return what it returns: `return response.fail(.bad_request, "q is required");`
+    pub fn fail(self: *Response, status: std.http.Status, message: []const u8) error{ Responded, OutOfMemory } {
         std.debug.assert(@backingInt(status) >= 400);
+        self.setHeader("Content-Type", "text/plain") catch |err| switch (err) {
+            error.InvalidHeader => unreachable,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
         self.status = status;
-        self.content_type = "text/plain";
         self.body = message;
         return error.Responded;
     }
 };
 
+/// A pooled response, with the storage behind its read-only fields.
+pub const Slot = struct {
+    response: Response = .{},
+    headers: Fields,
+    arena: std.heap.ArenaAllocator,
+};
+
+pub fn slotOf(self: *Response) *Slot {
+    return @fieldParentPtr("response", self);
+}
+
 /// The request's arena, freed once the response has been sent. Handlers take it as a
 /// `std.mem.Allocator` parameter.
 pub fn arenaAllocator(self: *Response) mem.Allocator {
-    return self.arena.allocator();
+    return slotOf(self).arena.allocator();
 }
 
 const retained_arena_bytes = 64 * 1024;
 
-pub fn init(allocator: mem.Allocator) Response {
-    return Response{
-        .body = null,
-        .headers = Fields.init(allocator),
-        .status = .ok,
-        .arena = std.heap.ArenaAllocator.init(allocator),
+pub fn init(allocator: mem.Allocator) Slot {
+    return .{
+        .headers = .initWith(allocator, std.ascii.eqlIgnoreCase),
+        .arena = .init(allocator),
     };
 }
 
 /// Prepares the response for the next request, keeping some of its memory.
-pub fn reset(self: *Response) void {
-    self.headers.reset();
-    _ = self.arena.reset(.{ .retain_with_limit = retained_arena_bytes });
-    self.body = null;
-    self.status = .ok;
-    self.content_type = null;
+pub fn reset(slot: *Slot) void {
+    slot.headers.reset();
+    _ = slot.arena.reset(.{ .retain_with_limit = retained_arena_bytes });
+    slot.response = .{};
 }
 
-pub fn deinit(self: *Response) void {
-    self.headers.deinit();
-    self.arena.deinit();
-    self.* = undefined;
+pub fn deinit(slot: *Slot) void {
+    slot.headers.deinit();
+    slot.arena.deinit();
+    slot.* = undefined;
+}
+
+/// Removes every header, for a response replaced as a whole.
+pub fn clearHeaders(self: *Response) void {
+    const slot = slotOf(self);
+    slot.headers.clear();
+    self.headers = slot.headers.view();
 }
 
 fn validateHeader(name: []const u8, value: []const u8) Response.Error!void {
     if (!http_header.isValidName(name) or !http_header.isValidValue(value)) {
+        return Response.Error.InvalidHeader;
+    }
+    // A second framing header could let the client read the body differently.
+    if (std.ascii.eqlIgnoreCase(name, "Content-Length") or std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
         return Response.Error.InvalidHeader;
     }
 }
@@ -96,7 +122,7 @@ pub fn toString(self: *Response, allocator: std.mem.Allocator, send_body: bool) 
 pub fn serializeInto(self: *Response, allocator: std.mem.Allocator, out: *std.ArrayList(u8), send_body: bool) !void {
     out.clearRetainingCapacity();
 
-    const size = try calculateSerializedSize(self, send_body);
+    const size = calculateSerializedSize(self, send_body);
     try out.ensureTotalCapacity(allocator, size);
 
     var writer = std.Io.Writer.fixed(out.allocatedSlice()[0..size]);
@@ -106,7 +132,7 @@ pub fn serializeInto(self: *Response, allocator: std.mem.Allocator, out: *std.Ar
     out.items.len = size;
 }
 
-fn calculateSerializedSize(self: *Response, send_body: bool) !usize {
+fn calculateSerializedSize(self: *Response, send_body: bool) usize {
     var size: usize = 0;
 
     const status_text = reasonPhrase(self.status);
@@ -116,18 +142,11 @@ fn calculateSerializedSize(self: *Response, send_body: bool) !usize {
     size += status_text.len;
     size += "\r\n".len;
 
-    for (self.headers.items()) |field| {
-        // Checked here too, since handlers can also write to the headers directly.
-        try validateHeader(field.name, field.value);
+    for (slotOf(self).headers.items()) |field| {
         size += field.name.len;
         size += ": ".len;
         size += field.value.len;
         size += "\r\n".len;
-    }
-
-    if (implicitContentType(self)) |ct| {
-        if (!http_header.isValidValue(ct)) return Response.Error.InvalidHeader;
-        size += "Content-Type: ".len + ct.len + "\r\n".len;
     }
 
     const content_length = "Content-Length";
@@ -154,11 +173,9 @@ fn writeToStream(self: *Response, writer: *std.Io.Writer, send_body: bool) !void
         reasonPhrase(self.status),
     });
 
-    for (self.headers.items()) |field| {
+    for (slotOf(self).headers.items()) |field| {
         try writer.print("{s}: {s}\r\n", .{ field.name, field.value });
     }
-
-    if (implicitContentType(self)) |ct| try writer.print("Content-Type: {s}\r\n", .{ct});
 
     const len = if (self.body) |b| b.len else 0;
     try writer.print("Content-Length: {d}\r\n", .{len});
@@ -176,17 +193,11 @@ fn reasonPhrase(status: std.http.Status) []const u8 {
     return status.phrase() orelse "Unknown";
 }
 
-/// Should be sent when there is a body and no explicit header.
-fn implicitContentType(self: *const Response) ?[]const u8 {
-    const ct = self.content_type orelse return null;
-    if (self.body == null) return null;
-    for (self.headers.items()) |field| {
-        if (std.ascii.eqlIgnoreCase(field.name, "Content-Type")) return null;
-    }
-    return ct;
-}
-
+/// Drops the body, and its `Content-Type`, keeping the other headers.
 pub fn setResponseError(self: *Response, code: u16) void {
+    const slot = slotOf(self);
+    slot.headers.remove("Content-Type");
+    self.headers = slot.headers.view();
     self.body = null;
     self.status = @fromBackingInt(@as(u10, @intCast(code)));
 }
@@ -196,13 +207,14 @@ test "Response initialization and cleanup" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
+    var slot = init(allocator);
+    const response = &slot.response;
 
     try testing.expectEqual(200, @backingInt(response.status));
     try testing.expectEqual(@as(?[]const u8, null), response.body);
     try testing.expectEqual(@as(usize, 0), response.headers.count());
 
-    deinit(&response);
+    deinit(&slot);
 }
 
 test "Response addHeader" {
@@ -210,7 +222,8 @@ test "Response addHeader" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
+    var slot = init(allocator);
+    const response = &slot.response;
 
     try response.addHeader("Content-Type", "application/json");
     try response.addHeader("X-Custom-Header", "test-value");
@@ -219,7 +232,7 @@ test "Response addHeader" {
     try testing.expectEqualStrings("application/json", response.headers.get("Content-Type").?);
     try testing.expectEqualStrings("test-value", response.headers.get("X-Custom-Header").?);
 
-    deinit(&response);
+    deinit(&slot);
 }
 
 test "Response toString with small response" {
@@ -227,12 +240,13 @@ test "Response toString with small response" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
+    var slot = init(allocator);
+    const response = &slot.response;
 
     try response.addHeader("Content-Type", "text/plain");
     response.body = "Hello, World!";
 
-    const response_str = try toString(&response, allocator, true);
+    const response_str = try toString(response, allocator, true);
     defer allocator.free(response_str);
 
     try testing.expect(mem.startsWith(u8, response_str, "HTTP/1.1 200 OK\r\n"));
@@ -240,7 +254,7 @@ test "Response toString with small response" {
     try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 13\r\n") != null);
     try testing.expect(mem.endsWith(u8, response_str, "\r\n\r\nHello, World!"));
 
-    deinit(&response);
+    deinit(&slot);
 }
 
 test "Response toString with large response" {
@@ -248,7 +262,8 @@ test "Response toString with large response" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
+    var slot = init(allocator);
+    const response = &slot.response;
 
     const body_size = 5000;
     const large_body = try allocator.alloc(u8, body_size);
@@ -256,14 +271,14 @@ test "Response toString with large response" {
     @memset(large_body, 'A');
     response.body = large_body;
 
-    const response_str = try toString(&response, allocator, true);
+    const response_str = try toString(response, allocator, true);
     defer allocator.free(response_str);
 
     try testing.expect(mem.startsWith(u8, response_str, "HTTP/1.1 200 OK\r\n"));
     try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 5000\r\n") != null);
     try testing.expect(mem.indexOf(u8, response_str, "\r\n\r\n").? + 4 + body_size == response_str.len);
 
-    deinit(&response);
+    deinit(&slot);
 }
 
 test "Response status code strings" {
@@ -271,24 +286,25 @@ test "Response status code strings" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
+    var slot = init(allocator);
+    const response = &slot.response;
 
     response.status = .ok;
-    const ok_str = try toString(&response, allocator, true);
+    const ok_str = try toString(response, allocator, true);
     defer allocator.free(ok_str);
     try testing.expect(mem.startsWith(u8, ok_str, "HTTP/1.1 200 OK\r\n"));
 
     response.status = .not_found;
-    const not_found_str = try toString(&response, allocator, true);
+    const not_found_str = try toString(response, allocator, true);
     defer allocator.free(not_found_str);
     try testing.expect(mem.startsWith(u8, not_found_str, "HTTP/1.1 404 Not Found\r\n"));
 
     response.status = @fromBackingInt(999);
-    const unknown_str = try toString(&response, allocator, true);
+    const unknown_str = try toString(response, allocator, true);
     defer allocator.free(unknown_str);
     try testing.expect(mem.startsWith(u8, unknown_str, "HTTP/1.1 999 Unknown\r\n"));
 
-    deinit(&response);
+    deinit(&slot);
 }
 
 test "Response with no body" {
@@ -296,11 +312,12 @@ test "Response with no body" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
+    var slot = init(allocator);
+    const response = &slot.response;
     try response.addHeader("X-Empty", "true");
     response.body = null;
 
-    const response_str = try toString(&response, allocator, true);
+    const response_str = try toString(response, allocator, true);
     defer allocator.free(response_str);
 
     try testing.expect(mem.startsWith(u8, response_str, "HTTP/1.1 200 OK\r\n"));
@@ -308,7 +325,7 @@ test "Response with no body" {
     try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 0\r\n") != null);
     try testing.expect(mem.endsWith(u8, response_str, "\r\n\r\n"));
 
-    deinit(&response);
+    deinit(&slot);
 }
 
 test "Response calculateSerializedSize" {
@@ -316,12 +333,13 @@ test "Response calculateSerializedSize" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
+    var slot = init(allocator);
+    const response = &slot.response;
 
     try response.addHeader("Content-Type", "text/html");
     response.body = "<html></html>";
 
-    const size = try calculateSerializedSize(&response, true);
+    const size = calculateSerializedSize(response, true);
     const expected_size =
         "HTTP/1.1 200 OK\r\n".len +
         "Content-Type: text/html\r\n".len +
@@ -331,7 +349,7 @@ test "Response calculateSerializedSize" {
 
     try testing.expectEqual(expected_size, size);
 
-    deinit(&response);
+    deinit(&slot);
 }
 
 test "Response without send_body keeps Content-Length but omits the body (HEAD)" {
@@ -339,12 +357,13 @@ test "Response without send_body keeps Content-Length but omits the body (HEAD)"
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
-    defer deinit(&response);
+    var slot = init(allocator);
+    const response = &slot.response;
+    defer deinit(&slot);
 
     response.body = "Hello, World!";
 
-    const response_str = try toString(&response, allocator, false);
+    const response_str = try toString(response, allocator, false);
     defer allocator.free(response_str);
 
     try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 13\r\n") != null);
@@ -357,25 +376,16 @@ test "Response addHeader rejects header injection" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
-    defer deinit(&response);
+    var slot = init(allocator);
+    const response = &slot.response;
+    defer deinit(&slot);
 
     try testing.expectError(Response.Error.InvalidHeader, response.addHeader("X-Name", "value\r\nSet-Cookie: session=evil"));
     try testing.expectError(Response.Error.InvalidHeader, response.addHeader("X-Name\r\nSet-Cookie", "evil"));
     try testing.expectError(Response.Error.InvalidHeader, response.addHeader("", "value"));
+    try testing.expectError(Response.Error.InvalidHeader, response.addHeader("content-length", "3"));
+    try testing.expectError(Response.Error.InvalidHeader, response.setHeader("Transfer-Encoding", "chunked"));
     try testing.expectEqual(@as(usize, 0), response.headers.count());
-}
-
-test "Response toString rejects invalid headers written to the map directly" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var response = init(allocator);
-    defer deinit(&response);
-
-    try response.headers.put("X-Name", "value\r\n\r\ninjected body");
-    try testing.expectError(Response.Error.InvalidHeader, toString(&response, allocator, true));
 }
 
 test "Response setResponseError keeps the headers and drops the body" {
@@ -383,12 +393,13 @@ test "Response setResponseError keeps the headers and drops the body" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var response = init(allocator);
+    var slot = init(allocator);
+    const response = &slot.response;
     try response.addHeader("Access-Control-Allow-Origin", "*");
     response.body = "partial";
-    setResponseError(&response, 404);
+    setResponseError(response, 404);
 
-    const response_str = try toString(&response, allocator, true);
+    const response_str = try toString(response, allocator, true);
     defer allocator.free(response_str);
 
     try testing.expect(mem.startsWith(u8, response_str, "HTTP/1.1 404 Not Found\r\n"));
@@ -396,70 +407,74 @@ test "Response setResponseError keeps the headers and drops the body" {
     try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 0\r\n") != null);
     try testing.expect(mem.endsWith(u8, response_str, "\r\n\r\n"));
 
-    deinit(&response);
+    deinit(&slot);
 }
 
 test "Response sends every value of a repeated header" {
-    var response = init(testing.allocator);
-    defer deinit(&response);
+    var slot = init(testing.allocator);
+    const response = &slot.response;
+    defer deinit(&slot);
 
     try response.addHeader("Set-Cookie", "a=1");
     try response.addHeader("Set-Cookie", "b=2");
-    const out = try toString(&response, testing.allocator, true);
+    const out = try toString(response, testing.allocator, true);
     defer testing.allocator.free(out);
 
     try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n", out);
 }
 
 test "Response fail sets a text error body and keeps the headers" {
-    var response = init(testing.allocator);
-    defer deinit(&response);
+    var slot = init(testing.allocator);
+    const response = &slot.response;
+    defer deinit(&slot);
 
     try response.addHeader("X-Request-Id", "1");
     try testing.expectEqual(error.Responded, response.fail(.bad_request, "q is required"));
     try testing.expectEqual(.bad_request, response.status);
-    try testing.expectEqualStrings("text/plain", response.content_type.?);
+    try testing.expectEqualStrings("text/plain", response.headers.get("Content-Type").?);
     try testing.expectEqualStrings("q is required", response.body.?);
     try testing.expectEqualStrings("1", response.headers.get("X-Request-Id").?);
 }
 
 test "Response reset clears everything set by the previous request" {
-    var response = init(testing.allocator);
-    defer deinit(&response);
+    var slot = init(testing.allocator);
+    const response = &slot.response;
+    defer deinit(&slot);
 
     try response.addHeader("X-Old", "1");
-    response.body = try arenaAllocator(&response).dupe(u8, "old body");
+    response.body = try arenaAllocator(response).dupe(u8, "old body");
     response.status = .not_found;
 
-    reset(&response);
+    reset(&slot);
 
     try testing.expectEqual(@as(usize, 0), response.headers.count());
     try testing.expectEqual(@as(?[]const u8, null), response.body);
     try testing.expectEqual(200, @backingInt(response.status));
 }
 
-test "Response content_type is sent only with a body and without an explicit header" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
+test "Response setResponseError drops the body's Content-Type" {
+    var slot = init(testing.allocator);
+    defer deinit(&slot);
+    const response = &slot.response;
 
-    var response = init(allocator);
-    response.content_type = "application/json";
-
-    var out = try toString(&response, allocator, true);
-    try testing.expect(mem.indexOf(u8, out, "Content-Type") == null);
-
+    try response.setHeader("Content-Type", "application/json");
+    try response.addHeader("X-Request-Id", "1");
     response.body = "{}";
-    out = try toString(&response, allocator, true);
-    try testing.expect(mem.indexOf(u8, out, "Content-Type: application/json\r\n") != null);
-    try testing.expect(mem.endsWith(u8, out, "\r\n\r\n{}"));
+    setResponseError(response, 500);
 
-    try response.addHeader("content-type", "text/plain");
-    out = try toString(&response, allocator, true);
-    // Header names are case-insensitive: the explicit one replaces content_type.
-    try testing.expect(mem.indexOf(u8, out, "content-type: text/plain\r\n") != null);
-    try testing.expect(mem.indexOf(u8, out, "application/json") == null);
+    const out = try toString(response, testing.allocator, true);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("HTTP/1.1 500 Internal Server Error\r\nX-Request-Id: 1\r\nContent-Length: 0\r\n\r\n", out);
+    try testing.expectEqual(null, response.headers.get("Content-Type"));
+}
 
-    reset(&response);
-    try testing.expectEqual(@as(?[]const u8, null), response.content_type);
+test "Response header names are matched case-insensitively" {
+    var slot = init(testing.allocator);
+    defer deinit(&slot);
+    const response = &slot.response;
+
+    try response.setHeader("Content-Type", "text/plain");
+    try response.setHeader("content-type", "application/json");
+    try testing.expectEqual(@as(usize, 1), response.headers.count());
+    try testing.expectEqualStrings("application/json", response.headers.get("CONTENT-TYPE").?);
 }

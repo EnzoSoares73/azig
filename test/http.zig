@@ -614,27 +614,6 @@ test "a rejected request's body is drained, so the error response is not lost to
     try testing.expectEqualStrings("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n", received);
 }
 
-fn invalidHeader(_: std.Io, _: *Request, response: *Response) !void {
-    // Bypasses addHeader's validation.
-    try response.headers.put("X-Bad", "a\r\nInjected: 1");
-    response.body = "partial";
-}
-
-test "a response with an invalid header is replaced by a plain 500" {
-    const allocator = testing.allocator;
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.any("", invalidHeader)} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
-    defer server.deinit();
-    var running = try startServer(&server);
-    defer running.stop();
-
-    const stream = try raw_client.connect(running.port);
-    defer stream.close(raw_client.io);
-    try raw_client.send(stream, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    const received = try raw_client.receiveAll(stream, allocator);
-    defer allocator.free(received);
-    try testing.expectEqualStrings("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", received);
-}
-
 const limited_router: Router = .{
     .handlers = &.{.any("/", echoPathAndBody)},
     .routes = &.{.{

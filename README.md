@@ -44,7 +44,7 @@ const std = @import("std");
 const azig = @import("azig");
 
 pub fn main(init: std.process.Init) !void {
-    try azig.run(init.gpa, .{ .handlers = &.{.get("/", hello)} }, .{});
+    try azig.Server(.{}).run(init.gpa, .{ .handlers = &.{.get("/", hello)} }, .{});
 }
 
 fn hello() []const u8 {
@@ -52,7 +52,8 @@ fn hello() []const u8 {
 }
 ```
 
-`azig.run` blocks until the server is stopped. Its allocator must be thread-safe, as `init.gpa` is.
+`azig.Server(.{})` is the server type, and `run` serves the routes until the server is stopped (see
+[Stopping the server](#stopping-the-server)). Its allocator must be thread-safe, as `init.gpa` is.
 
 ## Handlers
 
@@ -78,18 +79,19 @@ A parameter the server cannot fill fails the build, naming the route: `GET /user
 
 ## Injected values and the request context
 
-`azig.run` takes both as options; leave out the ones you don't need.
+Both are declared in the server's type, `azig.Server(.{ .Injected = ..., .RequestContext = ... })`;
+leave out the ones you don't need.
 
 **Injected values** are shared by every request, for database pools, configuration or other shared
-resources. Pass them as a tuple in the `.inject` option, and handlers, middlewares and
+resources. Their types are listed in `.Injected`, a tuple type like `struct { *Db, Config }`, and
+their values passed to `run` or `init` in the `.inject` option. Handlers, middlewares and
 [custom extractors](#custom-extractors) take any of them by its exact type: inject `&db` and take
 `*Db`, inject a `Config` and take a `Config` (a copy). Each type may appear once; to inject two
 values of the same type, wrap one in its own struct. Anything a handler changes must be thread-safe
 when the server runs several threads, or [offloads](#offloading-blocking-and-cpu-heavy-work)
 handlers.
 
-The **request context** belongs to one request, and its type is passed in the `.RequestContext`
-option. Middlewares usually fill it in (the current user, a request ID, ...), and handlers take it
+The **request context** belongs to one request, and its type is `.RequestContext`. Middlewares usually fill it in (the current user, a request ID, ...), and handlers take it
 as `*RequestContext`. It must be a struct whose fields all
 have default values: each request starts with `RequestContext{}`.
 
@@ -104,11 +106,13 @@ const RequestContext = struct { user: []const u8 = "" };
 pub fn main(init: std.process.Init) !void {
     var visits: Visits = .{};
 
-    try azig.run(init.gpa, .{
+    try Server.run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
-    }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } }, .RequestContext = RequestContext });
+    }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } } });
 }
+
+const Server = azig.Server(.{ .Injected = struct { *Visits, Greeting }, .RequestContext = RequestContext });
 
 fn authenticate(user: azig.Header("X-User"), context: *RequestContext, next: azig.Next) !void {
     context.* = .{ .user = user.value };
@@ -137,12 +141,13 @@ fn echoPath(arena: std.mem.Allocator, request: *azig.Request, response: *azig.Re
 ```
 
 A handler can also return its body: a `[]const u8` is sent as is (as `text/plain`, unless
-`response.content_type` is set), and an `azig.Json(S)` as [typed JSON](#typed-responses).
+`Content-Type` is set), and an `azig.Json(S)` as [typed JSON](#typed-responses).
 Middlewares return `void`.
 
 Returning an error from a handler or middleware sends an error response. Errors from
 `azig.HttpError` map to their status code (`error.NotFound` becomes a `404`, and so on); any
-other error becomes a `500`. The body is dropped, but the headers set so far are kept, so headers
+other error becomes a `500`. The body and its `Content-Type` are dropped, but the other headers set
+so far are kept, so headers
 a middleware adds before calling `next.run()` (CORS, request IDs, ...) are sent with error
 responses too.
 
@@ -163,9 +168,10 @@ fn search(query: azig.Query(Search), response: *azig.Response) !void {
 ```
 
 On the request side, `request.method` (a `std.http.Method`), `request.path`, `request.body`, `request.getHeader(name)`,
-`request.getHeaders(name)` (every value of a repeated header), `request.query_params` and
-`request.path_params` (both with `get(name)`) are available. Header names are case-insensitive:
-`getHeader("content-type")` finds `Content-Type`. For validated access, use
+`request.getHeaders(name)` (every value of a repeated header), and the read-only lists
+`request.headers`, `request.query_params` and `request.path_params` (with `get(name)`,
+`getAll(name)` and `items()`) are available. Header names are case-insensitive: `getHeader("content-type")` finds
+`Content-Type`. For validated access, use
 [extractors](#validation) instead.
 
 ## Routing
@@ -198,7 +204,7 @@ const router: azig.Router = .{
 };
 
 pub fn main(init: std.process.Init) !void {
-    try azig.run(init.gpa, router, .{});
+    try azig.Server(.{}).run(init.gpa, router, .{});
 }
 ```
 
@@ -240,7 +246,7 @@ what it handles in its [settings](#route-settings):
 | Config     | Checks the request's | Fails with | The handler finds the result in |
 |------------|----------------------|------------|---------------------------------|
 | `consumes` | `Content-Type`       | `415`      | `request.content_type`          |
-| `produces` | `Accept`             | `406`      | `response.content_type`         |
+| `produces` | `Accept`             | `406`      | the response's `Content-Type`   |
 
 Both run once the router's middlewares have, before the route's parameters are validated,
 `consumes` first. A failed check stops the request there, so the handler only runs when both
@@ -254,7 +260,7 @@ const router: azig.Router = .{
 };
 
 fn report(response: *azig.Response) void {
-    response.body = if (std.mem.eql(u8, response.content_type.?, "text/html")) "<h1>Report</h1>" else "{\"report\":1}";
+    response.body = if (std.mem.eql(u8, response.headers.get("Content-Type").?, "text/html")) "<h1>Report</h1>" else "{\"report\":1}";
 }
 ```
 
@@ -553,10 +559,10 @@ Offloaded code runs in parallel with the loop and with other offloaded code:
 
 ## Configuration
 
-The `.config` option of `azig.run` and `Server.init` takes a `Config`. Every field has a default:
+The `.config` option of `Server.run` and `Server.init` takes a `Config`. Every field has a default:
 
 ```zig
-try azig.run(init.gpa, router, .{ .config = .{
+try azig.Server(.{}).run(init.gpa, router, .{ .config = .{
     .listen = .{ .address = "127.0.0.1", .port = 8080 },
     .limits = .{ .timeout = 5_000 },
 } });
@@ -598,10 +604,9 @@ try azig.run(init.gpa, router, .{ .config = .{
 
 ## Stopping the server
 
-`azig.run` is `init`, `start` and `deinit` on an `azig.Server`; use them to stop the server. `azig.Server`
-takes the injected and request context types (`azig.Server(.{ .Injected = struct { *Db, Config },
-.RequestContext = Ctx })`, or `azig.Server(.{})` for none), and `init` the `.config` and `.inject` options. `stop()` can be called
-from any thread. It returns immediately; `start()` returns once open connections have been closed
+`Server.run` is `init`, `start` and `deinit`; call them yourself to be able to stop the server.
+`init` takes the same options as `run`. `stop()` can be called from any thread. It returns
+immediately; `start()` returns once open connections have been closed.
 
 ```zig
 const std = @import("std");
@@ -631,7 +636,7 @@ fn hello(response: *azig.Response) void {
 |----------------------------------------------|------------------------------------------------------------|
 | [`hello`](examples/hello.zig)                | The smallest server                                        |
 | [`routing`](examples/routing.zig)            | Router trees, middlewares, path params, route config, content negotiation |
-| [`contexts`](examples/contexts.zig)          | App and request contexts                                   |
+| [`contexts`](examples/contexts.zig)          | Injected values and the request context                    |
 | [`validation`](examples/validation.zig)      | Extractors, route middlewares and a typed response         |
 | [`forms`](examples/forms.zig)                | Form uploads with `Body(Form)`, and `request.parseForm`    |
 | [`offload`](examples/offload.zig)            | `yield`, `offload` and offloaded handlers                  |

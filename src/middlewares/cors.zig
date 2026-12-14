@@ -4,7 +4,8 @@ const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
 const http_request = @import("../http/request.zig");
 const Request = http_request.Request;
-const Next = @import("../routing/next.zig").Next;
+const next_mod = @import("../routing/next.zig");
+const Next = next_mod.Next;
 
 pub const CorsOptions = struct {
     origins: []const []const u8 = &.{"*"},
@@ -49,8 +50,9 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
         }
 
         fn handle(action: Next) anyerror!void {
-            const request = action.internal.request;
-            const response = action.internal.response;
+            const state = next_mod.stateOf(action);
+            const request = state.request;
+            const response = state.response;
             if (!wildcard) try response.addHeader("Vary", "Origin");
 
             const origin = request.getHeader("Origin") orelse return action.run();
@@ -58,7 +60,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
                 request.getHeader("Access-Control-Request-Method") != null;
 
             // Unknown path: let the router answer 404.
-            if (preflight and action.internal.chain.allow.len == 0) return action.run();
+            if (preflight and state.chain.allow.len == 0) return action.run();
 
             const allowed = allowedOrigin(origin) orelse return action.run();
 
@@ -71,7 +73,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
             }
 
             response.status = .no_content;
-            try response.addHeader("Access-Control-Allow-Methods", action.internal.chain.allow);
+            try response.addHeader("Access-Control-Allow-Methods", state.chain.allow);
             if (allow_headers) |h| {
                 if (h.len > 0) try response.addHeader("Access-Control-Allow-Headers", h);
             } else if (request.getHeader("Access-Control-Request-Headers")) |h| {
@@ -93,8 +95,8 @@ const TestAction = Next;
 
 const Harness = struct {
     arena: std.heap.ArenaAllocator,
-    request: TestRequest,
-    response: Response,
+    request_slot: http_request.Slot,
+    response_slot: http_response.Slot,
     called: bool = false,
 
     var handler_called = false;
@@ -106,18 +108,18 @@ const Harness = struct {
     fn run(self: *Harness, middleware: TestAction.Fn, raw: []const u8, allow: []const u8) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
-        self.response = http_response.init(allocator);
-        self.request = http_request.init(allocator);
-        try http_request.parseRequest(&self.request, try allocator.dupe(u8, raw), test_allowed_methods);
+        self.response_slot = http_response.init(allocator);
+        self.request_slot = http_request.init(allocator);
+        try http_request.parseRequest(&self.request_slot.request, try allocator.dupe(u8, raw), test_allowed_methods);
 
         handler_called = false;
-        const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &self.request, .response = &self.response, .chain = .{ .index = 0, .middleware_list = &.{middleware}, .endpoint = endpoint, .allow = allow } } };
-        try action.run();
+        const state: next_mod.State = .{ .io = testing.io, .request = &self.request_slot.request, .response = &self.response_slot.response, .chain = .{ .middleware_list = &.{middleware}, .endpoint = endpoint, .allow = allow } };
+        try next_mod.of(&state).run();
         self.called = handler_called;
     }
 
     fn header(self: *Harness, name: []const u8) ?[]const u8 {
-        return self.response.headers.get(name);
+        return self.response_slot.response.headers.get(name);
     }
 
     fn deinit(self: *Harness) void {
@@ -139,7 +141,7 @@ test "preflight from a listed origin is answered without reaching the handler" {
     defer h.deinit();
 
     try testing.expect(!h.called);
-    try testing.expectEqual(204, @backingInt(h.response.status));
+    try testing.expectEqual(204, @backingInt(h.response_slot.response.status));
     try testing.expectEqualStrings("https://app.example.com", h.header("Access-Control-Allow-Origin").?);
     try testing.expectEqualStrings("true", h.header("Access-Control-Allow-Credentials").?);
     try testing.expectEqualStrings("GET, HEAD, PUT", h.header("Access-Control-Allow-Methods").?);
@@ -189,7 +191,7 @@ test "cross-origin request gets CORS headers and reaches the handler" {
     defer h.deinit();
 
     try testing.expect(h.called);
-    try testing.expectEqual(200, @backingInt(h.response.status));
+    try testing.expectEqual(200, @backingInt(h.response_slot.response.status));
     try testing.expectEqualStrings("https://app.example.com", h.header("Access-Control-Allow-Origin").?);
     try testing.expectEqualStrings("X-Total", h.header("Access-Control-Expose-Headers").?);
     try testing.expectEqual(@as(?[]const u8, null), h.header("Access-Control-Allow-Methods"));

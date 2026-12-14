@@ -1,7 +1,6 @@
 /// The schema-validator library the extractors and `Json` use: https://github.com/EnzoSoares73/schema-validator
 pub const sv = @import("schema_validator");
 
-const std = @import("std");
 const inject = @import("routing/inject.zig");
 const form_schema = @import("routing/form_schema.zig");
 
@@ -16,37 +15,10 @@ pub const Contexts = struct {
 };
 
 /// `azig.Server(.{})`, or `azig.Server(.{ .Injected = struct { *Db }, .RequestContext = Ctx })`.
+/// `run(allocator, router, .{ .config = ..., .inject = ... })` serves until stopped; `init`,
+/// `start`, `stop` and `deinit` control it.
 pub fn Server(comptime contexts: Contexts) type {
     return @import("server/server.zig").Server(contexts.Injected, contexts.RequestContext);
-}
-
-/// Runs a server until it is stopped. Every option is optional:
-/// `.{ .config = .{...}, .inject = .{ &db, config }, .RequestContext = Ctx }`. To stop the
-/// server, use `Server` instead.
-pub fn run(allocator: std.mem.Allocator, comptime router: Router, options: anytype) !void {
-    const O = @TypeOf(options);
-    if (@typeInfo(O) != .@"struct") @compileError("azig.run takes a struct literal: .{ .config = ..., .inject = ..., .RequestContext = ... }, got " ++ @typeName(O));
-    comptime for (@typeInfo(O).@"struct".field_names) |name| {
-        if (!std.mem.eql(u8, name, "config") and !std.mem.eql(u8, name, "inject") and !std.mem.eql(u8, name, "RequestContext"))
-            @compileError("azig.run: unknown option ." ++ name ++ "; expected .config, .inject or .RequestContext");
-    };
-
-    const S = Server(.{
-        .Injected = if (@hasField(O, "inject")) InjectedOf(@TypeOf(options.inject)) else @Tuple(&.{}),
-        .RequestContext = if (@hasField(O, "RequestContext")) options.RequestContext else void,
-    });
-    return S.run(allocator, router, .{
-        .config = if (@hasField(O, "config")) options.config else .{},
-        .inject = if (@hasField(O, "inject")) options.inject else .{},
-    });
-}
-
-/// A literal's comptime-known values make comptime fields; a plain tuple stores them all.
-fn InjectedOf(comptime T: type) type {
-    const info = @typeInfo(T);
-    if (info != .@"struct" or !info.@"struct".is_tuple)
-        @compileError("azig.run: .inject takes a tuple, like .{ &db, config }, got " ++ @typeName(T));
-    return @Tuple(info.@"struct".field_types);
 }
 
 pub const Request = @import("http/request.zig").Request;

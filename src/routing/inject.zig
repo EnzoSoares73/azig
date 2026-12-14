@@ -38,7 +38,7 @@ const IssueList = struct {
         var out: std.Io.Writer.Allocating = .init(http_response.arenaAllocator(response));
         try std.json.Stringify.value(.{ .errors = self.list.items }, .{}, &out.writer);
         response.status = if (self.malformed) .unprocessable_entity else .bad_request;
-        response.content_type = json_media_type;
+        try response.setHeader("Content-Type", json_media_type);
         response.body = out.written();
     }
 };
@@ -156,7 +156,7 @@ pub fn Query(comptime S: type) type {
         pub const order = 0;
         pub fn extract(ctx: ExtractContext, issues: *Issues) !Extraction(S.Type) {
             const arena = ctx.arena;
-            switch (try S.parseFieldsLeaky(arena, ctx.request.query_params.list.items)) {
+            switch (try S.parseFieldsLeaky(arena, ctx.request.query_params.items())) {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
                     try issues.addAll(found);
@@ -247,7 +247,7 @@ pub fn Json(comptime S: type) type {
             var out: std.Io.Writer.Allocating = .init(arena);
             try S.stringify(self.value, .{}, &out.writer);
             response.body = out.written();
-            response.content_type = json_media_type;
+            try response.setHeader("Content-Type", json_media_type);
         }
 
         fn checkConstraints(arena: std.mem.Allocator, value: S.Type, method: std.http.Method, path: []const u8) !void {
@@ -329,7 +329,7 @@ fn respond(comptime P: type, result: P, response: *Response, method: std.http.Me
     if (P == void) return;
     if (P == []const u8 or P == []u8) {
         response.body = result;
-        if (response.content_type == null) response.content_type = "text/plain";
+        if (response.headers.get("Content-Type") == null) try response.setHeader("Content-Type", "text/plain");
     } else if (comptime isJson(P)) {
         try result.write(response, method, path);
     } else if (result) |value| {
@@ -478,7 +478,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
     comptime checkInjected(Injected, RequestContext);
     return struct {
         fn injected(action: Next) *const Injected {
-            return @ptrCast(@alignCast(action.internal.chain.injected));
+            return @ptrCast(@alignCast(next_mod.stateOf(action).chain.injected));
         }
 
         /// `extract(ExtractContext, *Issues, ...)`: the parameters after `*Issues` are injected.
@@ -498,11 +498,11 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
 
         /// False when the request was rejected; the response then holds the 400 or 422.
         fn extractAll(comptime params: []const type, comptime where: []const u8, store: *Store(params), action: Next) !bool {
-            const response = action.internal.response;
+            const response = next_mod.stateOf(action).response;
             const ctx: ExtractContext = .{
-                .request = action.internal.request,
+                .request = next_mod.stateOf(action).request,
                 .arena = http_response.arenaAllocator(response),
-                .io = action.internal.io,
+                .io = next_mod.stateOf(action).io,
             };
             var all: IssueList = .{ .arena = ctx.arena };
             var rejected = false;
@@ -553,15 +553,15 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 } else if (comptime T == std.Io) {
                     args[i] = io;
                 } else if (comptime T == *Request) {
-                    args[i] = action.internal.request;
+                    args[i] = next_mod.stateOf(action).request;
                 } else if (comptime T == *Response) {
-                    args[i] = action.internal.response;
+                    args[i] = next_mod.stateOf(action).response;
                 } else if (comptime T == std.mem.Allocator) {
-                    args[i] = http_response.arenaAllocator(action.internal.response);
+                    args[i] = http_response.arenaAllocator(next_mod.stateOf(action).response);
                 } else if (comptime injectedIndex(Injected, T)) |k| {
                     args[i] = injected(action)[k];
                 } else if (comptime RequestContext != void and T == *RequestContext) {
-                    args[i] = @ptrCast(@alignCast(action.internal.chain.request_context));
+                    args[i] = @ptrCast(@alignCast(next_mod.stateOf(action).chain.request_context));
                 } else if (comptime T == Next) {
                     if (is_handler) @compileError(where ++ ": only middlewares can take an Next, to call next");
                     args[i] = action;
@@ -595,34 +595,34 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                     try next_mod.checkRoute(action);
                     var store: S = undefined;
                     if (!try extractAll(params, where, &store, action)) return;
-                    var inner = action;
-                    inner.internal.chain.middleware_list = &.{};
-                    inner.internal.chain.index = 0;
-                    inner.internal.chain.extracted = @ptrCast(&store);
-                    return step(0)(inner);
+                    var inner = next_mod.stateOf(action).*;
+                    inner.chain.middleware_list = &.{};
+                    inner.chain.index = 0;
+                    inner.chain.extracted = @ptrCast(&store);
+                    return step(0)(next_mod.of(&inner));
                 }
 
                 fn step(comptime k: usize) Next.Fn {
                     return struct {
                         fn run(action: Next) anyerror!void {
-                            const store: *const S = @ptrCast(@alignCast(action.internal.chain.extracted.?));
+                            const store: *const S = @ptrCast(@alignCast(next_mod.stateOf(action).chain.extracted.?));
                             if (k == middlewares.len) return finish(action, store);
-                            var next = action;
-                            next.internal.chain.endpoint = step(k + 1);
-                            try Caller(middlewares[k]).call(argsFor(middlewares[k], where ++ " middleware", false, params, store, next, action.internal.io));
+                            var next = next_mod.stateOf(action).*;
+                            next.chain.endpoint = step(k + 1);
+                            try Caller(middlewares[k]).call(argsFor(middlewares[k], where ++ " middleware", false, params, store, next_mod.of(&next), next.io));
                         }
                     }.run;
                 }
 
                 fn finish(action: Next, store: *const S) anyerror!void {
-                    const offloaded = action.internal.chain.config.offload;
-                    const io = if (offloaded) libuv_io.threadedIo(action.internal.io) else action.internal.io;
+                    const offloaded = next_mod.stateOf(action).chain.config.offload;
+                    const io = if (offloaded) libuv_io.threadedIo(next_mod.stateOf(action).io) else next_mod.stateOf(action).io;
                     const args = argsFor(f, where, true, params, store, action, io);
                     const result = if (offloaded)
-                        try libuv_io.offload(action.internal.io, Caller(f).call, .{args})
+                        try libuv_io.offload(next_mod.stateOf(action).io, Caller(f).call, .{args})
                     else
                         try Caller(f).call(args);
-                    try respond(Payload(f), result, action.internal.response, action.internal.request.method, action.internal.request.path);
+                    try respond(Payload(f), result, next_mod.stateOf(action).response, next_mod.stateOf(action).request.method, next_mod.stateOf(action).request.path);
                 }
             }.run;
         }
@@ -638,7 +638,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 fn run(next: Next) anyerror!void {
                     var store: Store(params) = undefined;
                     if (!try extractAll(params, where, &store, next)) return;
-                    try Caller(f).call(argsFor(f, where, false, params, &store, next, next.internal.io));
+                    try Caller(f).call(argsFor(f, where, false, params, &store, next, next_mod.stateOf(next).io));
                 }
             }.run;
         }
@@ -662,24 +662,33 @@ const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 5 }) }, .{});
 
 const Harness = struct {
     arena: std.heap.ArenaAllocator,
-    request: TestRequest,
-    response: Response,
+    request_slot: http_request.Slot,
+    response_slot: http_response.Slot,
+    request: *TestRequest,
+    response: *Response,
     context: TestContext,
 
-    fn run(self: *Harness, endpoint: TestAction.Fn, raw: []const u8, id: ?[]const u8, body: ?[]const u8) !void {
+    fn setup(self: *Harness, raw: []const u8) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
-        self.response = http_response.init(allocator);
-        self.request = http_request.init(allocator);
+        self.response_slot = http_response.init(allocator);
+        self.request_slot = http_request.init(allocator);
+        self.response = &self.response_slot.response;
+        self.request = &self.request_slot.request;
         self.context = .{};
-        try http_request.parseRequest(&self.request, try allocator.dupe(u8, raw), test_allowed_methods);
+        try http_request.parseRequest(self.request, try allocator.dupe(u8, raw), test_allowed_methods);
+    }
+
+    fn run(self: *Harness, endpoint: TestAction.Fn, raw: []const u8, id: ?[]const u8, body: ?[]const u8) !void {
+        try self.setup(raw);
         if (id) |v| {
-            self.request.path_params.fields[0] = .{ .name = "id", .value = v };
-            self.request.path_params.len = 1;
+            self.request_slot.path_params.fields[0] = .{ .name = "id", .value = v };
+            self.request_slot.path_params.len = 1;
+            http_request.syncFields(self.request);
         }
         self.request.body = body;
-        const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &self.request, .response = &self.response, .chain = .{ .request_context = &self.context, .middleware_list = &.{}, .endpoint = endpoint } } };
-        try action.run();
+        const state: next_mod.State = .{ .io = testing.io, .request = self.request, .response = self.response, .chain = .{ .request_context = &self.context, .middleware_list = &.{}, .endpoint = endpoint } };
+        try next_mod.of(&state).run();
     }
 
     fn deinit(self: *Harness) void {
@@ -746,7 +755,7 @@ test "every invalid part is reported in one 400, before the route's middlewares 
     try testing.expect(Rename.seen == null);
     try testing.expect(!Rename.seen_by_middleware);
     try testing.expectEqual(400, @backingInt(h.response.status));
-    try testing.expectEqualStrings("application/json", h.response.content_type.?);
+    try testing.expectEqualStrings("application/json", h.response.headers.get("Content-Type").?);
     try testing.expectEqualStrings(
         \\{"errors":[{"location":"query_params","path":"q","message":"is required"},{"location":"query_params","path":"page","message":"must be a number"},{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at most 5 characters"}]}
     , h.response.body.?);
@@ -849,17 +858,16 @@ test "router middlewares extract their own parameters" {
     };
     var h: Harness = undefined;
     defer h.deinit();
-    h.arena = .init(testing.allocator);
-    h.response = http_response.init(h.arena.allocator());
-    h.request = http_request.init(h.arena.allocator());
-    try http_request.parseRequest(&h.request, try h.arena.allocator().dupe(u8, "GET /u/0 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
-    h.request.path_params.fields[0] = .{ .name = "id", .value = "0" };
-    h.request.path_params.len = 1;
-    const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &h.request, .response = &h.response, .chain = .{ .middleware_list = &.{TestInjector.middleware(S.mw)}, .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id") } } };
+    try h.setup("GET /u/0 HTTP/1.1\r\nHost: x\r\n\r\n");
+    h.request_slot.path_params.fields[0] = .{ .name = "id", .value = "0" };
+    h.request_slot.path_params.len = 1;
+    http_request.syncFields(h.request);
+    const state: next_mod.State = .{ .io = testing.io, .request = h.request, .response = h.response, .chain = .{ .middleware_list = &.{TestInjector.middleware(S.mw)}, .endpoint = TestInjector.endpoint(S.handler, .{}, "GET /u/:id") } };
+    const action = next_mod.of(&state);
     try action.run();
     try testing.expectEqual(400, @backingInt(h.response.status));
 
-    h.request.path_params.fields[0].value = "6";
+    h.request_slot.path_params.fields[0].value = "6";
     h.response.status = .ok;
     try action.run();
     try testing.expectEqual(@as(u32, 6), S.id);
@@ -874,12 +882,10 @@ test "a router middleware's Body answers a 415 with the types it accepts" {
     };
     var h: Harness = undefined;
     defer h.deinit();
-    h.arena = .init(testing.allocator);
-    h.response = http_response.init(h.arena.allocator());
-    h.request = http_request.init(h.arena.allocator());
-    try http_request.parseRequest(&h.request, try h.arena.allocator().dupe(u8, "POST /u HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\n"), test_allowed_methods);
+    try h.setup("POST /u HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\n");
     h.request.body = "x";
-    const action: TestAction = .{ .internal = .{ .io = testing.io, .request = &h.request, .response = &h.response, .chain = .{ .middleware_list = &.{TestInjector.middleware(S.mw)}, .endpoint = TestInjector.endpoint(S.handler, .{}, "POST /u") } } };
+    const state: next_mod.State = .{ .io = testing.io, .request = h.request, .response = h.response, .chain = .{ .middleware_list = &.{TestInjector.middleware(S.mw)}, .endpoint = TestInjector.endpoint(S.handler, .{}, "POST /u") } };
+    const action = next_mod.of(&state);
     try testing.expectError(HttpError.UnsupportedMediaType, action.run());
     try testing.expectEqualStrings("application/json", h.response.headers.get("Accept-Post").?);
 }
@@ -908,14 +914,16 @@ test "handlers, middlewares and extractors get injected values" {
     const injected: struct { *Counter, Step } = .{ &counter, .{ .by = 10 } };
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var response = http_response.init(arena.allocator());
-    var request = http_request.init(arena.allocator());
-    try http_request.parseRequest(&request, try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
-    request.path_params.fields[0] = .{ .name = "id", .value = "4" };
-    request.path_params.len = 1;
+    var response_slot = http_response.init(arena.allocator());
+    var request_slot = http_request.init(arena.allocator());
+    const request = &request_slot.request;
+    try http_request.parseRequest(request, try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    request_slot.path_params.fields[0] = .{ .name = "id", .value = "4" };
+    request_slot.path_params.len = 1;
+    http_request.syncFields(request);
     const endpoint = Injector(@TypeOf(injected), void).endpoint(S.handler, .{S.mw}, "GET /u/:id");
-    const action: Next = .{ .internal = .{ .io = testing.io, .request = &request, .response = &response, .chain = .{ .injected = &injected, .middleware_list = &.{}, .endpoint = endpoint } } };
-    try action.run();
+    const state: next_mod.State = .{ .io = testing.io, .request = request, .response = &response_slot.response, .chain = .{ .injected = &injected, .middleware_list = &.{}, .endpoint = endpoint } };
+    try next_mod.of(&state).run();
     try testing.expectEqual(@as(u32, 4 + 40 + 20), counter.hits);
 }
 
@@ -943,7 +951,7 @@ test "a returned Json is sent as JSON, with the response's status and headers" {
     try runGet(S.handler, &h);
     try testing.expectEqual(201, @backingInt(h.response.status));
     try testing.expectEqualStrings("/u/7", h.response.headers.get("Location").?);
-    try testing.expectEqualStrings("application/json", h.response.content_type.?);
+    try testing.expectEqualStrings("application/json", h.response.headers.get("Content-Type").?);
     try testing.expectEqualStrings(
         \\{"id":7,"name":"Ana","nickname":null,"tags":["a","b"]}
     , h.response.body.?);
@@ -968,7 +976,7 @@ test "a returned null sends no body, and a returned slice is the body" {
     try runGet(S.text, &h);
     defer h.deinit();
     try testing.expectEqualStrings("hello", h.response.body.?);
-    try testing.expectEqualStrings("text/plain", h.response.content_type.?);
+    try testing.expectEqualStrings("text/plain", h.response.headers.get("Content-Type").?);
 }
 
 test "a Header name is matched in any case and reported in canonical form" {

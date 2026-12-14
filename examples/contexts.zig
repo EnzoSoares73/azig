@@ -18,11 +18,14 @@ const RequestContext = struct {
 pub fn main(init: std.process.Init) !void {
     var visits: Visits = .{};
 
-    try azig.run(init.gpa, .{
+    try Server.run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
         .handlers = &.{.get("/", greet)},
-    }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } }, .RequestContext = RequestContext });
+    }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } } });
 }
+
+/// What handlers can take besides the built-in parameters.
+const Server = azig.Server(.{ .Injected = struct { *Visits, Greeting }, .RequestContext = RequestContext });
 
 /// Without the header, `Header` answers 400 before this runs.
 fn authenticate(user: azig.Header("X-User"), context: *RequestContext, next: azig.Next) !void {

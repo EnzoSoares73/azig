@@ -405,11 +405,11 @@ test "every request starts with a fresh request context" {
 }
 
 fn negotiatedDoc(_: std.Io, _: *Request, response: *Response) !void {
-    response.body = if (mem.eql(u8, response.content_type.?, "text/html")) "<p>doc</p>" else "{\"doc\":1}";
+    response.body = if (mem.eql(u8, response.headers.get("Content-Type").?, "text/html")) "<p>doc</p>" else "{\"doc\":1}";
 }
 
 fn negotiatedOwnHeader(_: std.Io, _: *Request, response: *Response) !void {
-    try response.addHeader("Content-Type", "application/json; charset=utf-8");
+    try response.setHeader("Content-Type", "application/json; charset=utf-8");
     response.body = "{}";
 }
 

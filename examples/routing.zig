@@ -27,7 +27,7 @@ const router: azig.Router = .{
 };
 
 pub fn main(init: std.process.Init) !void {
-    try azig.run(init.gpa, router, .{});
+    try azig.Server(.{}).run(init.gpa, router, .{});
 }
 
 /// Runs for every request, including the ones that match no route.
@@ -68,7 +68,7 @@ fn getPost(path: azig.Path(PostId), response: *azig.Response) !void {
     try response.print("post {d} of user {d}", .{ path.post, path.id });
 }
 
-/// `response.content_type` holds the type the client's Accept header picked.
+/// The response's `Content-Type` holds the type the client's Accept header picked.
 fn report(response: *azig.Response) void {
-    response.body = if (std.mem.eql(u8, response.content_type.?, "text/csv")) "month,total\njan,3\n" else "[{\"month\":\"jan\",\"total\":3}]";
+    response.body = if (std.mem.eql(u8, response.headers.get("Content-Type").?, "text/csv")) "month,total\njan,3\n" else "[{\"month\":\"jan\",\"total\":3}]";
 }

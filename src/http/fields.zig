@@ -8,11 +8,14 @@ pub const Field = struct {
     value: []const u8,
 };
 
+/// How a stored name is compared with the one looked up.
+pub const Eql = *const fn (stored: []const u8, name: []const u8) bool;
+
 /// Iterates over every value of one name in a list of fields.
 pub const ValueIterator = struct {
     items: []const Field,
     name: []const u8,
-    eql: *const fn (stored: []const u8, name: []const u8) bool = exact,
+    eql: Eql = exact,
     index: usize = 0,
 
     pub fn next(it: *ValueIterator) ?[]const u8 {
@@ -25,21 +28,54 @@ pub const ValueIterator = struct {
     }
 };
 
-fn exact(stored: []const u8, name: []const u8) bool {
+pub fn exact(stored: []const u8, name: []const u8) bool {
     return mem.eql(u8, stored, name);
 }
 
-/// Ordered name/value pairs (headers, query parameters). Repeated names are kept. Names are
-/// matched exactly; `Request.getHeader` normalizes its argument instead.
+/// A read-only list of name/value pairs, in order. Repeated names are kept.
+pub const View = struct {
+    list: []const Field = &.{},
+    eql: Eql = exact,
+
+    /// The first value of `name`.
+    pub fn get(self: View, name: []const u8) ?[]const u8 {
+        var values = self.getAll(name);
+        return values.next();
+    }
+
+    /// Every value of `name`, in order.
+    pub fn getAll(self: View, name: []const u8) ValueIterator {
+        return .{ .items = self.list, .name = name, .eql = self.eql };
+    }
+
+    pub fn count(self: View) usize {
+        return self.list.len;
+    }
+
+    pub fn items(self: View) []const Field {
+        return self.list;
+    }
+};
+
+/// Ordered name/value pairs (headers, query parameters). Repeated names are kept.
 /// Only the list is owned; names and values are borrowed.
 pub const Fields = struct {
     allocator: Allocator,
     list: std.ArrayList(Field) = .empty,
+    eql: Eql = exact,
 
     const max_retained = 64;
 
     pub fn init(allocator: Allocator) Fields {
         return .{ .allocator = allocator };
+    }
+
+    pub fn initWith(allocator: Allocator, eql: Eql) Fields {
+        return .{ .allocator = allocator, .eql = eql };
+    }
+
+    pub fn view(self: *const Fields) View {
+        return .{ .list = self.list.items, .eql = self.eql };
     }
 
     pub fn deinit(self: *Fields) void {
@@ -48,14 +84,11 @@ pub const Fields = struct {
     }
 
     pub fn get(self: *const Fields, name: []const u8) ?[]const u8 {
-        for (self.list.items) |field| {
-            if (mem.eql(u8, field.name, name)) return field.value;
-        }
-        return null;
+        return self.view().get(name);
     }
 
     pub fn getAll(self: *const Fields, name: []const u8) ValueIterator {
-        return .{ .items = self.list.items, .name = name };
+        return self.view().getAll(name);
     }
 
     pub fn append(self: *Fields, name: []const u8, value: []const u8) Allocator.Error!void {
@@ -66,7 +99,7 @@ pub const Fields = struct {
         var found = false;
         var i: usize = 0;
         while (i < self.list.items.len) {
-            if (mem.eql(u8, self.list.items[i].name, name)) {
+            if (self.eql(self.list.items[i].name, name)) {
                 if (found) {
                     _ = self.list.orderedRemove(i);
                     continue;
@@ -77,6 +110,16 @@ pub const Fields = struct {
             i += 1;
         }
         if (!found) try self.append(name, value);
+    }
+
+    /// Removes every value of `name`.
+    pub fn remove(self: *Fields, name: []const u8) void {
+        var i: usize = 0;
+        while (i < self.list.items.len) {
+            if (self.eql(self.list.items[i].name, name)) {
+                _ = self.list.orderedRemove(i);
+            } else i += 1;
+        }
     }
 
     pub fn count(self: *const Fields) usize {

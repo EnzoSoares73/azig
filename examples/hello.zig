@@ -4,7 +4,7 @@ const std = @import("std");
 const azig = @import("azig");
 
 pub fn main(init: std.process.Init) !void {
-    try azig.run(init.gpa, .{ .handlers = &.{.get("/", onResponse)} }, .{});
+    try azig.Server(.{}).run(init.gpa, .{ .handlers = &.{.get("/", onResponse)} }, .{});
 }
 
 fn onResponse() []const u8 {
