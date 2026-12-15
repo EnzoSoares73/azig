@@ -111,6 +111,7 @@ pub fn Worker(comptime internals: anytype) type {
                 .client_allocator = undefined,
                 .write_req_allocator = undefined,
                 .state_allocator = undefined,
+                .pool_size = config.workers.pool_size,
                 .injected = &server.injected,
                 .routes = server.routes,
                 .lio = undefined,

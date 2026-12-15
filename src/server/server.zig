@@ -12,7 +12,8 @@ const Response = http_response.Response;
 const next_mod = @import("../routing/next.zig");
 const suggested_buffer_size = @import("../constants.zig").suggested_buffer_size;
 const read_chunk_size = @import("../constants.zig").read_chunk_size;
-const ReusePool = @import("../pools/reuse_pool.zig").ReusePool;
+const reuse_pool = @import("../pools/reuse_pool.zig");
+const ReusePool = reuse_pool.ReusePool;
 const Fields = @import("../http/fields.zig").Fields;
 const failure = @import("../http/failure.zig");
 const HttpError = @import("../http/http_error.zig").HttpError;
@@ -31,8 +32,8 @@ const supervisor = @import("supervisor.zig");
 const sockets = @import("sockets.zig");
 const logger = std.log.scoped(.server);
 
-const ClientPool = std.heap.MemoryPool(uv.uv_tcp_t);
-const WriteReqPool = std.heap.MemoryPool(uv.uv_write_t);
+const ClientPool = ReusePool(uv.uv_tcp_t, reuse_pool.Plain(uv.uv_tcp_t));
+const WriteReqPool = ReusePool(uv.uv_write_t, reuse_pool.Plain(uv.uv_write_t));
 
 /// Largest accepted request head (request line + headers). Larger heads get a 431.
 const max_head_size: usize = suggested_buffer_size;
@@ -133,7 +134,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             deadline_node: std.DoublyLinkedList.Node,
         };
 
-        const StatePool = std.heap.MemoryPool(State);
+        const StatePool = ReusePool(State, reuse_pool.Plain(State));
 
         /// One per worker.
         const Context = struct {
@@ -143,6 +144,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             client_allocator: *ClientPool,
             write_req_allocator: *WriteReqPool,
             state_allocator: *StatePool,
+            /// The fewest objects `prunePools` leaves in each pool.
+            pool_size: u16,
             injected: *const Injected,
             routes: routing.Table,
             lio: *Libuv,
@@ -183,6 +186,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             .Context = Context,
             .Error = WorkerError,
             .initPools = initPools,
+            .prunePools = prunePools,
             .watchStopSignals = watchStopSignals,
             .publishStopSignal = publishStopSignal,
             .unpublishStopSignal = unpublishStopSignal,
@@ -459,14 +463,14 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const state_pool = ctx.state_allocator;
             const over_limit = ctx.connections >= ctx.max_connections;
 
-            const client = client_pool.create(ctx.allocator) catch {
+            const client = client_pool.acquire() catch {
                 logger.err("Failed to allocate client", .{});
                 return false;
             };
 
-            const state = state_pool.create(ctx.allocator) catch {
+            const state = state_pool.acquire() catch {
                 logger.err("Failed to allocate state", .{});
-                client_pool.destroy(client);
+                client_pool.release(client);
                 return false;
             };
 
@@ -498,8 +502,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
             if (uv.uv_tcp_init(source.*.loop, client) != 0) {
                 logger.err("Failed to initialize client handle", .{});
-                state_pool.destroy(state);
-                client_pool.destroy(client);
+                state_pool.release(state);
+                client_pool.release(client);
                 return false;
             }
             client.data = state;
@@ -552,7 +556,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 };
             };
 
-            const write_req = write_req_pool.create(allocator) catch {
+            const write_req = write_req_pool.acquire() catch {
                 logger.err("Failed to allocate write_req", .{});
                 closeConnection(state);
                 return;
@@ -563,7 +567,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const result = uv.uv_write(write_req, state.stream, &buf_resp, 1, onWriteComplete);
             if (result != 0) {
                 logger.err("Write error: {s}", .{uv.uv_strerror(result)});
-                write_req_pool.destroy(write_req);
+                write_req_pool.release(write_req);
                 closeConnection(state);
                 return;
             }
@@ -938,7 +942,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const state: *State = @ptrCast(@alignCast(req.*.handle.*.data));
             const ctx = state.context;
 
-            ctx.write_req_allocator.destroy(req);
+            ctx.write_req_allocator.release(req);
 
             state.write_in_flight = false;
             resetWriteBuf(state);
@@ -1218,8 +1222,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             state.write_buf.deinit(allocator);
 
             logger.debug("Connection closed", .{});
-            ctx.client_allocator.destroy(@ptrCast(@alignCast(state.stream)));
-            ctx.state_allocator.destroy(state);
+            ctx.client_allocator.release(@ptrCast(@alignCast(state.stream)));
+            ctx.state_allocator.release(state);
             ctx.connections -= 1;
         }
 
@@ -1246,6 +1250,17 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             buf.* = uv.uv_buf_init(spare.ptr, len);
         }
 
+        /// Frees the pooled objects the loop's busiest moment since the last call didn't need.
+        fn prunePools(ctx: *Context) void {
+            const floor = ctx.pool_size;
+            const freed = ctx.request_allocator.prune(floor) +
+                ctx.response_allocator.prune(floor) +
+                ctx.client_allocator.prune(floor) +
+                ctx.write_req_allocator.prune(floor) +
+                ctx.state_allocator.prune(floor);
+            if (freed > 0) logger.debug("Pruned {d} pooled objects", .{freed});
+        }
+
         fn initPools(allocator: mem.Allocator, ctx: *Context, pool_size: u16) !*const fn (allocator: mem.Allocator, ctx: *Context) void {
             ctx.request_allocator = try allocator.create(RequestPool);
             ctx.request_allocator.* = try RequestPool.initPreheated(allocator, pool_size);
@@ -1254,13 +1269,13 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             ctx.response_allocator.* = try ResponsePool.initPreheated(allocator, pool_size);
 
             ctx.client_allocator = try allocator.create(ClientPool);
-            ctx.client_allocator.* = try ClientPool.initCapacity(allocator, pool_size);
+            ctx.client_allocator.* = try ClientPool.initPreheated(allocator, pool_size);
 
             ctx.write_req_allocator = try allocator.create(WriteReqPool);
-            ctx.write_req_allocator.* = try WriteReqPool.initCapacity(allocator, pool_size);
+            ctx.write_req_allocator.* = try WriteReqPool.initPreheated(allocator, pool_size);
 
             ctx.state_allocator = try allocator.create(StatePool);
-            ctx.state_allocator.* = try StatePool.initCapacity(allocator, pool_size);
+            ctx.state_allocator.* = try StatePool.initPreheated(allocator, pool_size);
 
             return struct {
                 fn clean(allocator_inner: mem.Allocator, ctx_inner: *Context) void {
@@ -1270,13 +1285,13 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                     ctx_inner.response_allocator.deinit();
                     allocator_inner.destroy(ctx_inner.response_allocator);
 
-                    ctx_inner.client_allocator.deinit(allocator_inner);
+                    ctx_inner.client_allocator.deinit();
                     allocator_inner.destroy(ctx_inner.client_allocator);
 
-                    ctx_inner.write_req_allocator.deinit(allocator_inner);
+                    ctx_inner.write_req_allocator.deinit();
                     allocator_inner.destroy(ctx_inner.write_req_allocator);
 
-                    ctx_inner.state_allocator.deinit(allocator_inner);
+                    ctx_inner.state_allocator.deinit();
                     allocator_inner.destroy(ctx_inner.state_allocator);
                 }
             }.clean;
@@ -1333,4 +1348,23 @@ test "workers.processes and workers.threads select the mode" {
     try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = cpus }, TestServer.planFor(.{ .workers = .{ .processes = 0, .threads = null } }));
     try testing.expectEqual(Plan{ .mode = .processes, .processes = 4, .threads = 2 }, TestServer.planFor(.{ .workers = .{ .processes = 4, .threads = 2 } }));
     try testing.expectEqual(Plan{ .mode = .processes, .processes = cpus, .threads = 1 }, TestServer.planFor(.{}));
+}
+
+test "prunePools trims every pool down to the window's peak, never below pool_size" {
+    const TestServer = Server(@Tuple(&.{}), void);
+    var ctx: TestServer.Context = undefined;
+    ctx.pool_size = 2;
+    const cleanup = try TestServer.initPools(testing.allocator, &ctx, ctx.pool_size);
+    defer cleanup(testing.allocator, &ctx);
+
+    var clients: [5]*uv.uv_tcp_t = undefined;
+    for (&clients) |*client| client.* = try ctx.client_allocator.acquire();
+    for (clients) |client| ctx.client_allocator.release(client);
+
+    TestServer.prunePools(&ctx);
+    try testing.expectEqual(@as(usize, 5), ctx.client_allocator.all.len());
+    TestServer.prunePools(&ctx);
+    try testing.expectEqual(@as(usize, 2), ctx.client_allocator.all.len());
+    try testing.expectEqual(@as(usize, 2), ctx.state_allocator.all.len());
+    try testing.expectEqual(@as(usize, 2), ctx.request_allocator.all.len());
 }
