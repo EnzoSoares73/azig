@@ -8,6 +8,7 @@ test {
     _ = @import("constants.zig");
     _ = @import("util.zig");
 
+    _ = @import("http/cookie.zig");
     _ = @import("http/fields.zig");
     _ = @import("http/form.zig");
     _ = @import("http/header.zig");

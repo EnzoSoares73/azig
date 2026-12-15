@@ -6,6 +6,7 @@ const HttpError = @import("http_error.zig").HttpError;
 const Issue = @import("failure.zig").Issue;
 const testing = std.testing;
 const http_header = @import("header.zig");
+const cookie = @import("cookie.zig");
 
 pub const Response = struct {
     status: std.http.Status = .ok,
@@ -33,6 +34,29 @@ pub const Response = struct {
         const slot = slotOf(self);
         defer self.headers = slot.headers.view();
         try slot.headers.put(name, value);
+    }
+
+    pub const CookieError = cookie.Error || Error;
+
+    /// Returns error.InvalidCookie if the name is not a token, the value has bytes RFC 6265
+    /// doesn't allow, or an attribute the options need (or the `__Secure-`/`__Host-` name
+    /// prefixes need) is missing, and error.CookieTooLarge if browsers would drop it.
+    pub fn setCookie(self: *Response, name: []const u8, value: []const u8, opts: cookie.Options) CookieError!void {
+        try self.addHeader("Set-Cookie", try cookie.format(arenaAllocator(self), name, value, opts));
+    }
+
+    /// Like `setCookie`, but `value` may hold any bytes and is signed with `signer`; `io` gives
+    /// the time its `max_age` is counted from.
+    pub fn setSignedCookie(self: *Response, io: std.Io, signer: cookie.Signer, name: []const u8, value: []const u8, opts: cookie.Options) CookieError!void {
+        const now = std.Io.Clock.real.now(io).toSeconds();
+        try self.addHeader("Set-Cookie", try cookie.formatSigned(arenaAllocator(self), signer, now, name, value, opts));
+    }
+
+    /// `opts` must have the `path` and `domain` the cookie was set with.
+    pub fn clearCookie(self: *Response, name: []const u8, opts: cookie.Options) CookieError!void {
+        var expired = opts;
+        expired.max_age = 0;
+        try self.setCookie(name, "", expired);
     }
 
     pub fn print(self: *Response, comptime format: []const u8, args: anytype) !void {
@@ -430,6 +454,23 @@ test "Response sends every value of a repeated header" {
     defer testing.allocator.free(out);
 
     try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n", out);
+}
+
+test "Response cookies are sent as Set-Cookie headers" {
+    var slot = init(testing.allocator);
+    const response = &slot.response;
+    defer deinit(&slot);
+
+    try response.setCookie("theme", "dark", .{});
+    try response.clearCookie("session", .{ .path = "/app", .secure = true });
+    try testing.expectError(Response.CookieError.InvalidCookie, response.setCookie("theme", "a;b", .{}));
+
+    const out = try toString(response, testing.allocator, true);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\n" ++
+        "Set-Cookie: theme=dark; Path=/; SameSite=Lax\r\n" ++
+        "Set-Cookie: session=; Path=/app; Max-Age=0; Secure; SameSite=Lax\r\n" ++
+        "Content-Length: 0\r\n\r\n", out);
 }
 
 test "Response fail records its message for the error, without touching the response" {

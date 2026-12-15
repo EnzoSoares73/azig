@@ -24,6 +24,9 @@ pub fn Server(comptime contexts: Contexts) type {
 pub const Request = @import("http/request.zig").Request;
 pub const Response = @import("http/response.zig").Response;
 pub const Config = @import("config.zig").Config;
+pub const CookieOptions = @import("http/cookie.zig").Options;
+pub const SameSite = @import("http/cookie.zig").SameSite;
+pub const CookieSigner = @import("http/cookie.zig").Signer;
 pub const Next = @import("routing/next.zig").Next;
 pub const Router = @import("routing/router.zig").Router;
 pub const FormData = @import("http/form.zig").FormData;

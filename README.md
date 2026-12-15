@@ -207,6 +207,40 @@ On the request side, `request.method` (a `std.http.Method`), `request.path`, `re
 `Content-Type`. For validated access, use
 [extractors](#validation) instead.
 
+### Cookies
+
+`response.setCookie(name, value, options)` adds a `Set-Cookie` header, and
+`response.clearCookie(name, options)` expires a cookie. Pass it the `path` and `domain` the cookie
+was set with. `azig.CookieOptions` holds the attributes:
+
+| Option        | Default | Sent as                                                  |
+|---------------|---------|----------------------------------------------------------|
+| `path`        | `"/"`   | `Path`                                                   |
+| `domain`      | none    | `Domain`                                                 |
+| `max_age`     | none    | `Max-Age`, in seconds; without it, a session cookie      |
+| `http_only`   | `false` | `HttpOnly`                                               |
+| `secure`      | `false` | `Secure`                                                 |
+| `same_site`   | `.lax`  | `SameSite` (`.strict`, `.lax` or `.none`)                |
+| `partitioned` | `false` | `Partitioned`                                            |
+
+A cookie the browser would drop returns `error.InvalidCookie` instead: a name that isn't a token,
+a value with bytes RFC 6265 doesn't allow, `SameSite=None` or `Partitioned` without `secure`, or a
+`__Secure-` or `__Host-` name without the attributes the prefix needs. A name and value longer
+than 4096 bytes returns `error.CookieTooLarge`.
+
+`response.setSignedCookie(io, signer, name, value, options)` signs the cookie with HMAC-SHA256, so
+the client can't change it. Signing doesn't encrypt anything: the client can still read the value.
+The value can hold any bytes. The signature covers the cookie's name and, when `max_age` is set,
+its expiry. Inject the `azig.CookieSigner`, built from a key of at least 32 bytes:
+
+```zig
+const Server = azig.Server(.{ .Injected = struct { azig.CookieSigner } });
+
+fn login(io: std.Io, signer: azig.CookieSigner, response: *azig.Response) !void {
+    try response.setSignedCookie(io, signer, "session", "user:42", .{ .http_only = true, .max_age = 3600 });
+}
+```
+
 ## Routing
 
 Routes are declared as a tree of comptime `azig.Router` values. A router has a `path`,
@@ -674,3 +708,4 @@ fn hello(response: *azig.Response) void {
 | [`validation`](examples/validation.zig)      | Extractors, route middlewares and a typed response         |
 | [`forms`](examples/forms.zig)                | Form uploads with `Body(Form)`, and `request.parseForm`    |
 | [`offload`](examples/offload.zig)            | `yield`, `offload` and offloaded handlers                  |
+| [`cookies`](examples/cookies.zig)            | Plain, signed and cleared cookies                          |
