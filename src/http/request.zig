@@ -10,6 +10,7 @@ const http_header = @import("header.zig");
 const Params = @import("../routing/router.zig").Params;
 const percent = @import("percent.zig");
 const form = @import("form.zig");
+const cookie = @import("cookie.zig");
 
 pub const Request = struct {
     method: std.http.Method,
@@ -33,6 +34,30 @@ pub const Request = struct {
     /// Every value of a header, in order.
     pub fn getHeaders(self: *const Request, name: []const u8) ValueIterator {
         return self.headers.getAll(name);
+    }
+
+    /// The first value of a cookie. Names are case-sensitive.
+    pub fn getCookie(self: *const Request, name: []const u8) ?[]const u8 {
+        var it = self.getCookies(name);
+        return it.next();
+    }
+
+    /// Every value of a cookie, in order: browsers send one per path and domain it was set for,
+    /// the most specific path first.
+    pub fn getCookies(self: *const Request, name: []const u8) cookie.Iterator {
+        return .{ .headers = self.getHeaders("Cookie"), .name = name };
+    }
+
+    /// The first value of a cookie that `signer` signed and that hasn't expired, decoded into
+    /// `arena`. Every value is tried, so a cookie planted with the same name (by a subdomain, for
+    /// instance) can't hide the real one.
+    pub fn getSignedCookie(self: *const Request, io: std.Io, arena: mem.Allocator, signer: cookie.Signer, name: []const u8) mem.Allocator.Error!?[]const u8 {
+        const now = std.Io.Clock.real.now(io).toSeconds();
+        var it = self.getCookies(name);
+        while (it.next()) |signed| {
+            if (try cookie.verify(arena, signer, now, name, signed)) |value| return value;
+        }
+        return null;
     }
 
     pub fn parseForm(self: *const Request, arena: mem.Allocator, options: form.Options) (HttpError || mem.Allocator.Error)!form.FormData {

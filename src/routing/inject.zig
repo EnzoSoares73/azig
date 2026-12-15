@@ -12,6 +12,7 @@ const Request = http_request.Request;
 const HttpError = @import("../http/http_error.zig").HttpError;
 const negotiation = @import("../http/negotiation.zig");
 const http_header = @import("../http/header.zig");
+const CookieSigner = @import("../http/cookie.zig").Signer;
 const next_mod = @import("next.zig");
 const Next = next_mod.Next;
 const RouteConfig = @import("router.zig").RouteConfig;
@@ -216,6 +217,32 @@ pub fn Header(comptime name: []const u8) type {
         pub const order = 2;
         pub fn extract(ctx: ExtractContext, _: *Issues) !Extraction([]const u8) {
             return if (ctx.request.getHeader(canonical)) |v| .{ .ok = v } else .missing;
+        }
+    });
+}
+
+pub fn Cookie(comptime name: []const u8) type {
+    if (!http_header.isValidName(name)) @compileError("Cookie(\"" ++ name ++ "\"): not a valid cookie name");
+    return Extractor([]const u8, struct {
+        pub const location = "cookies";
+        pub const path = name;
+        pub const order = 2;
+        pub fn extract(ctx: ExtractContext, _: *Issues) !Extraction([]const u8) {
+            return if (ctx.request.getCookie(name)) |v| .{ .ok = v } else .missing;
+        }
+    });
+}
+
+/// A cookie set with `Response.setSignedCookie`, verified with the injected `CookieSigner`. One
+/// that fails verification or has expired counts as missing.
+pub fn SignedCookie(comptime name: []const u8) type {
+    if (!http_header.isValidName(name)) @compileError("SignedCookie(\"" ++ name ++ "\"): not a valid cookie name");
+    return Extractor([]const u8, struct {
+        pub const location = "cookies";
+        pub const path = name;
+        pub const order = 2;
+        pub fn extract(ctx: ExtractContext, _: *Issues, signer: CookieSigner) !Extraction([]const u8) {
+            return if (try ctx.request.getSignedCookie(ctx.io, ctx.arena, signer, name)) |v| .{ .ok = v } else .missing;
         }
     });
 }
@@ -485,7 +512,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 const name = where ++ ": " ++ @typeName(Impl) ++ ".extract";
                 const T = maybe_t orelse @compileError(name ++ ": parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " is anytype or generic");
                 const k = comptime injectedIndex(Injected, T) orelse
-                    @compileError(name ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T) ++ "; only injected values can follow *Issues");
+                    @compileError(name ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T) ++ "; only injected values can follow *Issues: add one to the server's .Injected");
                 args[i] = injected(action)[k];
             }
             return args;
@@ -930,6 +957,50 @@ test "handlers, middlewares and extractors get injected values" {
     const state: next_mod.State = .{ .io = testing.io, .request = request, .response = &response_slot.response, .chain = .{ .injected = &injected, .middleware_list = &.{}, .endpoint = endpoint } };
     try next_mod.of(&state).run();
     try testing.expectEqual(@as(u32, 4 + 40 + 20), counter.hits);
+}
+
+test "cookie extractors" {
+    const signer: CookieSigner = try .init("a test key of at least 32 bytes!");
+    const S = struct {
+        var theme: ?[]const u8 = null;
+        var session: ?[]const u8 = null;
+        fn handler(t: ?Cookie("theme"), s: ?SignedCookie("session")) void {
+            theme = if (t) |v| v.value else null;
+            session = if (s) |v| v.value else null;
+        }
+        fn required(_: SignedCookie("session")) void {}
+
+        fn run(h: *Harness, endpoint: TestAction.Fn, raw: []const u8, injected: *const struct { CookieSigner }) !void {
+            try h.setup(raw);
+            const state: next_mod.State = .{ .io = testing.io, .request = h.request, .response = h.response, .chain = .{ .injected = injected, .middleware_list = &.{}, .endpoint = endpoint } };
+            h.finish(next_mod.of(&state));
+        }
+    };
+    const injected: struct { CookieSigner } = .{signer};
+    const I = Injector(@TypeOf(injected), void);
+
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const set_cookie = try @import("../http/cookie.zig").formatSigned(scratch.allocator(), signer, std.Io.Clock.real.now(testing.io).toSeconds(), "session", "user:42", .{ .max_age = 60, .path = null, .same_site = null });
+    const signed = set_cookie["session=".len..std.mem.indexOfScalar(u8, set_cookie, ';').?];
+
+    const raw = try std.fmt.allocPrint(scratch.allocator(), "GET / HTTP/1.1\r\nHost: x\r\nCookie: session=forged.AAAA; theme=dark; session={s}\r\n\r\n", .{signed});
+    var h: Harness = undefined;
+    try S.run(&h, I.endpoint(S.handler, .{}, "GET /"), raw, &injected);
+    try testing.expectEqualStrings("dark", S.theme.?);
+    try testing.expectEqualStrings("user:42", S.session.?);
+    h.deinit();
+
+    try S.run(&h, I.endpoint(S.handler, .{}, "GET /"), "GET / HTTP/1.1\r\nHost: x\r\nCookie: session=forged.AAAA\r\n\r\n", &injected);
+    try testing.expectEqual(null, S.theme);
+    try testing.expectEqual(null, S.session);
+    h.deinit();
+
+    try S.run(&h, I.endpoint(S.required, .{}, "GET /"), "GET / HTTP/1.1\r\nHost: x\r\nCookie: session=forged.AAAA\r\n\r\n", &injected);
+    defer h.deinit();
+    try testing.expectEqualStrings(
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"cookies","path":"session","message":"is required"}]}
+    , h.response.body.?);
 }
 
 const UserOut = sv.Schema(.{

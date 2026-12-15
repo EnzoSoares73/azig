@@ -241,6 +241,23 @@ fn login(io: std.Io, signer: azig.CookieSigner, response: *azig.Response) !void 
 }
 ```
 
+On the request side, `request.getCookie(name)` gives a cookie's first value and
+`request.getCookies(name)` every value. Browsers send one per path and domain the cookie was set
+for. Cookie names are case-sensitive. `request.getSignedCookie(io, arena, signer, name)` gives the
+decoded value of the first one that verifies and hasn't expired, or `null`.
+
+The `azig.Cookie(name)` and `azig.SignedCookie(name)` [extractors](#validation) do the same.
+`SignedCookie` takes the injected `CookieSigner`. A forged or expired signed cookie counts as
+missing, so `?azig.SignedCookie(name)` is `null` and a required one is a `400`. For a session,
+take it as an optional and return `error.Unauthorized` yourself:
+
+```zig
+fn me(session: ?azig.SignedCookie("session"), response: *azig.Response) !void {
+    const user = session orelse return error.Unauthorized;
+    try response.print("hello, {s}", .{user.value});
+}
+```
+
 ## Routing
 
 Routes are declared as a tree of comptime `azig.Router` values. A router has a `path`,
@@ -422,6 +439,8 @@ handler typed. azig re-exports the library, so there is nothing else to install:
 | `azig.Query(S)`     | Query params           | The schema's: `query.page`                     |
 | `azig.Body(S)`      | A JSON or form body    | The schema's: `body.name` (`.value` when the schema is not an object) |
 | `azig.Header(name)` | A header, in any case  | `.value`                                       |
+| `azig.Cookie(name)` | A cookie               | `.value`                                       |
+| `azig.SignedCookie(name)` | A [signed cookie](#cookies) that verifies | `.value`                 |
 
 ```zig
 const std = @import("std");
@@ -708,4 +727,4 @@ fn hello(response: *azig.Response) void {
 | [`validation`](examples/validation.zig)      | Extractors, route middlewares and a typed response         |
 | [`forms`](examples/forms.zig)                | Form uploads with `Body(Form)`, and `request.parseForm`    |
 | [`offload`](examples/offload.zig)            | `yield`, `offload` and offloaded handlers                  |
-| [`cookies`](examples/cookies.zig)            | Plain, signed and cleared cookies                          |
+| [`cookies`](examples/cookies.zig)            | Setting, reading, signing and clearing cookies             |

@@ -52,6 +52,8 @@ pub const Path = inject.Path;
 pub const Query = inject.Query;
 pub const Body = inject.Body;
 pub const Header = inject.Header;
+pub const Cookie = inject.Cookie;
+pub const SignedCookie = inject.SignedCookie;
 pub const Json = inject.Json;
 /// For custom extractors: `extract(ExtractContext, *Issues, injected...)` returns an `Extraction(T)`.
 pub const ExtractContext = inject.ExtractContext;
