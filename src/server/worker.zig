@@ -3,6 +3,7 @@ const uv = @import("uv");
 const util = @import("../util.zig");
 const sockets = @import("sockets.zig");
 const Libuv = @import("../io/libuv.zig").Libuv;
+const Scheduler = @import("../jobs/scheduler.zig").Scheduler;
 const logger = std.log.scoped(.server);
 
 /// One event loop with its own Io, pools and handles, accepting on one listening socket. The
@@ -27,6 +28,7 @@ pub fn Worker(comptime internals: anytype) type {
         /// Guarded by `server.mutex`. Non-null while the worker runs.
         stop_signal: ?*uv.uv_async_t = null,
         listener: ?*uv.uv_tcp_t = null,
+        scheduler: ?*Scheduler = null,
         channel: ?*uv.uv_pipe_t = null,
         interrupt_signal: ?*uv.uv_signal_t = null,
         terminate_signal: ?*uv.uv_signal_t = null,
@@ -82,6 +84,13 @@ pub fn Worker(comptime internals: anytype) type {
             };
             defer lio.deinit();
             ctx.lio = &lio;
+
+            // Lives on this stack like the loop's other handles; stopped before the Io's deinit.
+            var jobs = internals.loopJobs(ctx);
+            var scheduler: Scheduler = undefined;
+            scheduler.start(&loop, &lio, &jobs) catch return error.LoopInitFailed;
+            defer scheduler.stop();
+            worker.scheduler = &scheduler;
 
             var handles: Handles = undefined;
             try worker.openSource(&loop, &handles, ctx, source, &owned_socket);
@@ -167,6 +176,7 @@ pub fn Worker(comptime internals: anytype) type {
         fn retire(worker: *Self) void {
             internals.unpublishStopSignal(worker.server, &worker.stop_signal);
             worker.listener = null;
+            worker.scheduler = null;
             worker.channel = null;
             worker.interrupt_signal = null;
             worker.terminate_signal = null;
@@ -192,6 +202,7 @@ pub fn Worker(comptime internals: anytype) type {
             internals.unpublishStopSignal(self, &worker.stop_signal);
             uv.uv_close(@ptrCast(handle), null);
 
+            if (worker.scheduler) |scheduler| scheduler.stop();
             if (worker.listener) |listener| uv.uv_close(@ptrCast(listener), null);
             if (worker.pending_listener) |pending| uv.uv_close(@ptrCast(pending), null);
             if (worker.channel) |channel| util.closeIfOpen(@ptrCast(channel), null);

@@ -28,6 +28,8 @@ test {
     _ = @import("io/sync.zig");
     _ = @import("io/tcp.zig");
 
+    _ = @import("jobs/scheduler.zig");
+
     _ = @import("middlewares/cors.zig");
 
     _ = @import("pools/reuse_pool.zig");

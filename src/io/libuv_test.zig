@@ -55,7 +55,7 @@ fn runOnLoopWith(test_options: TestOptions, comptime func: fn (Io) anyerror!void
         }
     };
     var root: Root = .{ .lio = &lio };
-    _ = try lio.spawnDetached(Root.start, Root.finish, &root);
+    _ = try lio.spawnDetached(Root.start, Root.finish, &root, &root);
     _ = uv.uv_run(&loop, uv.UV_RUN_DEFAULT);
 
     lio.deinit();

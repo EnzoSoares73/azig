@@ -28,6 +28,7 @@ const Libuv = @import("../io/libuv.zig").Libuv;
 const OffloadPool = @import("../io/offload_pool.zig").OffloadPool;
 const Task = @import("../io/libuv.zig").Task;
 const GenericWorker = @import("worker.zig").Worker;
+const Job = @import("../jobs/scheduler.zig").Job;
 const supervisor = @import("supervisor.zig");
 const sockets = @import("sockets.zig");
 const logger = std.log.scoped(.server);
@@ -62,6 +63,12 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         read_next,
         close,
         linger,
+    };
+
+    // What a task's stall is reported as (see onStall).
+    const TaskOwner = union(enum) {
+        connection: *anyopaque,
+        job: []const u8,
     };
 
     const DeadlineKind = enum {
@@ -132,6 +139,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             /// Loop time (uv_now) of expiry; valid unless `deadline_kind` is `.none`.
             deadline: u64,
             deadline_node: std.DoublyLinkedList.Node,
+            task_owner: TaskOwner,
         };
 
         const StatePool = ReusePool(State, reuse_pool.Plain(State));
@@ -186,6 +194,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             .Context = Context,
             .Error = WorkerError,
             .initPools = initPools,
+            .loopJobs = loopJobs,
             .prunePools = prunePools,
             .watchStopSignals = watchStopSignals,
             .publishStopSignal = publishStopSignal,
@@ -498,6 +507,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 .deadline_kind = .none,
                 .deadline = 0,
                 .deadline_node = .{},
+                .task_owner = .{ .connection = state },
             };
 
             if (uv.uv_tcp_init(source.*.loop, client) != 0) {
@@ -634,13 +644,19 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         fn onStall(owner: ?*anyopaque, duration_ns: u64) void {
             const ms = duration_ns / std.time.ns_per_ms;
-            if (owner) |arg| {
-                const state: *State = @ptrCast(@alignCast(arg));
-                if (state.request) |request| {
-                    logger.warn("{t} {s} blocked the event loop for {d}ms without waiting through its Io (every other request of this worker waited); consider azig.yield, azig.offload or `.offload = true`", .{ request.method, request.path, ms });
+            if (owner) |arg| switch (@as(*const TaskOwner, @ptrCast(@alignCast(arg))).*) {
+                .connection => |opaque_state| {
+                    const state: *State = @ptrCast(@alignCast(opaque_state));
+                    if (state.request) |request| {
+                        logger.warn("{t} {s} blocked the event loop for {d}ms without waiting through its Io (every other request of this worker waited); consider azig.yield, azig.offload or `.offload = true`", .{ request.method, request.path, ms });
+                        return;
+                    }
+                },
+                .job => |name| {
+                    logger.warn("Job '{s}' blocked the event loop for {d}ms without waiting through its Io; consider azig.yield or azig.offload", .{ name, ms });
                     return;
-                }
-            }
+                },
+            };
             logger.warn("A task blocked the event loop for {d}ms without waiting through its Io", .{ms});
         }
 
@@ -923,7 +939,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             // (see onTimeout).
             stopReading(state);
 
-            state.task = ctx.lio.spawnDetached(process, afterProcess, state) catch {
+            state.task = ctx.lio.spawnDetached(process, afterProcess, state, &state.task_owner) catch {
                 logger.err("Failed to start a handler task", .{});
                 discardRequest(state);
                 setResponseAndSend(state, HttpError.ServiceUnavailable, .close);
@@ -1248,6 +1264,12 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const spare = state.read_buf.unusedCapacitySlice();
             const len: c_uint = @intCast(@min(spare.len, std.math.maxInt(c_uint)));
             buf.* = uv.uv_buf_init(spare.ptr, len);
+        }
+
+        /// The jobs every event loop runs. Each job's `owner` must point to a `TaskOwner`.
+        fn loopJobs(ctx: *Context) [0]Job {
+            _ = ctx;
+            return .{};
         }
 
         /// Frees the pooled objects the loop's busiest moment since the last call didn't need.

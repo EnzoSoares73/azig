@@ -297,19 +297,20 @@ pub const Libuv = struct {
     /// Starts `start(arg)` as a task. Once it returns, `finish(arg)` runs on the loop's own
     /// context (not on the task's stack). Must be called on the loop thread.
     ///
-    /// `arg` is the task's owner, and the owner of every task it starts (`io.async`, groups,
-    /// ...), as `on_stall` reports it.
+    /// `owner` is what `on_stall` reports for this task and every task it starts (`io.async`,
+    /// groups, ...).
     pub fn spawnDetached(
         lio: *Libuv,
         start: *const fn (arg: *anyopaque) void,
         finish: *const fn (arg: *anyopaque) void,
         arg: *anyopaque,
+        owner: ?*anyopaque,
     ) error{OutOfMemory}!Task {
         const fiber = try lio.spawn(.detached, &.{}, .@"1", 0, .@"1");
         fiber.detached_start = start;
         fiber.detached_finish = finish;
         fiber.detached_arg = arg;
-        fiber.owner = arg;
+        fiber.owner = owner;
         lio.schedule(fiber);
         return fiber;
     }
