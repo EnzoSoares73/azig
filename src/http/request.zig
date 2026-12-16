@@ -254,13 +254,9 @@ fn parseChunkSize(line: []const u8) !usize {
 }
 
 /// Returns the length of the request head (request line + headers + the empty line),
-/// or null if the head is not complete yet.
-pub fn headLength(data: []const u8) ?usize {
-    return headLengthFrom(data, 0);
-}
-
-/// Like `headLength`, when the first `searched` bytes are known not to hold a complete head.
-pub fn headLengthFrom(data: []const u8, searched: usize) ?usize {
+/// or null if the head is not complete yet. The first `searched` bytes are known not to hold a
+/// complete head.
+pub fn headLength(data: []const u8, searched: usize) ?usize {
     var pos: usize = @max(3, searched);
     while (mem.indexOfScalarPos(u8, data, pos, '\n')) |lf| {
         if (data[lf - 1] == '\r' and data[lf - 2] == '\n' and data[lf - 3] == '\r') {
@@ -377,55 +373,33 @@ fn isSingletonHeader(name: []const u8) bool {
         std.mem.eql(u8, name, "Transfer-Encoding");
 }
 
+/// `name[:port]` or `[ipv6][:port]`.
 fn isValidHost(host: []const u8) bool {
-    if (std.Io.net.IpAddress.parseLiteral(host)) |_| {
-        return true;
-    } else |_| {
-        var iterator = std.mem.splitScalar(u8, host, ':');
-        if (iterator.next()) |hostname| {
-            if (!isValidDomain(hostname)) return false;
-            if (iterator.next()) |port| {
-                return isValidPort(port);
-            }
-            return true;
-        }
-        return false;
+    const is_ipv6 = mem.startsWith(u8, host, "[");
+    const name_len = if (is_ipv6)
+        (mem.indexOfScalar(u8, host, ']') orelse return false) + 1
+    else
+        mem.indexOfScalar(u8, host, ':') orelse host.len;
+    const name = host[0..name_len];
+    const suffix = host[name_len..];
+    if (suffix.len > 0 and (suffix[0] != ':' or !isValidPort(suffix[1..]))) return false;
+
+    if (is_ipv6) {
+        _ = std.Io.net.IpAddress.parseLiteral(name) catch return false;
+    } else {
+        // Covers IPv4 addresses too.
+        std.Io.net.HostName.validate(name) catch return false;
     }
+    return true;
 }
 
 fn isValidPort(port: []const u8) bool {
-    if (port.len == 0) return false;
+    // std.fmt.parseInt also accepts signs and underscores, which are not valid here.
+    for (port) |c| {
+        if (!ascii.isDigit(c)) return false;
+    }
     const p = std.fmt.parseInt(u16, port, 10) catch return false;
     return p > 0;
-}
-
-fn isValidDomain(domain: []const u8) bool {
-    if (domain.len == 0 or domain.len > 253) {
-        return false;
-    }
-
-    var labels = std.mem.splitScalar(u8, domain, '.');
-    var label_count: usize = 0;
-
-    while (labels.next()) |label| {
-        label_count += 1;
-
-        if (label.len == 0 or label.len > 63) {
-            return false;
-        }
-
-        if (label[0] == '-' or label[label.len - 1] == '-') {
-            return false;
-        }
-
-        for (label) |c| {
-            if (!ascii.isAlphanumeric(c) and c != '-') {
-                return false;
-            }
-        }
-    }
-
-    return label_count > 0;
 }
 
 pub fn isKeepAlive(self: *Request) bool {

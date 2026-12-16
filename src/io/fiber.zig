@@ -84,12 +84,12 @@ pub const Fiber = struct {
 
     pub const State = enum { idle, ready, running, waiting, finished };
     pub const Kind = enum { future, group, detached };
-    pub const CancelStatus = enum { none, requested, acknowledged };
+    const CancelStatus = enum { none, requested, acknowledged };
     pub const Wait = enum { none, futex, sleep, await, group_await, offload, offload_pool, yield, socket, dns };
     /// `closed`: the socket the fiber was waiting on was closed.
     pub const Woke = enum { normal, timeout, canceled, closed };
 
-    pub const Platform = if (is_windows) *anyopaque else struct {
+    const Platform = if (is_windows) *anyopaque else struct {
         context: Io.fiber.Context,
         stack: []align(std.heap.page_size_min) u8,
     };
@@ -132,12 +132,12 @@ pub const Fiber = struct {
         uv.uv_close(@ptrCast(&fiber.timer), onTimerClosed);
     }
 
-    pub fn onTimerClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
+    fn onTimerClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
         const fiber: *Fiber = @ptrCast(@alignCast(handle.*.data));
         fiber.allocator.destroy(fiber);
     }
 
-    pub fn freeStack(fiber: *Fiber) void {
+    fn freeStack(fiber: *Fiber) void {
         if (is_windows) {
             win.DeleteFiber(fiber.platform);
         } else {
@@ -160,7 +160,7 @@ pub const Fiber = struct {
         fiber.result_offset = result_offset;
     }
 
-    pub fn contextPointer(fiber: *Fiber) *const anyopaque {
+    fn contextPointer(fiber: *Fiber) *const anyopaque {
         return fiber.buffer.ptr;
     }
 
@@ -178,7 +178,7 @@ pub const Fiber = struct {
 
     /// Body of every fiber. A fiber is reused for one task after another: after a task, it
     /// switches back to the loop, and resumes here once it is given a new task.
-    pub fn main(fiber: *Fiber) noreturn {
+    fn main(fiber: *Fiber) noreturn {
         while (true) {
             switch (fiber.kind) {
                 .future => fiber.start_future.?(fiber.contextPointer(), fiber.buffer[fiber.result_offset..].ptr),
@@ -190,13 +190,13 @@ pub const Fiber = struct {
         }
     }
 
-    pub fn windowsEntry(param: ?*anyopaque) callconv(.winapi) void {
+    fn windowsEntry(param: ?*anyopaque) callconv(.winapi) void {
         main(@ptrCast(@alignCast(param.?)));
     }
 
     /// The first switch to a new fiber jumps to `posixEntry` with the stack pointer just
     /// below a slot holding the fiber's address (the same layout std's evented Io uses).
-    pub fn initialContext(stack: []align(std.heap.page_size_min) u8, fiber: *Fiber) Io.fiber.Context {
+    fn initialContext(stack: []align(std.heap.page_size_min) u8, fiber: *Fiber) Io.fiber.Context {
         const top = @intFromPtr(stack.ptr) + stack.len;
         const slot = std.mem.alignBackward(usize, top - 2 * @sizeOf(usize), 16);
         @as(**Fiber, @ptrFromInt(slot)).* = fiber;
@@ -211,7 +211,7 @@ pub const Fiber = struct {
         };
     }
 
-    pub fn posixEntry() callconv(.naked) void {
+    fn posixEntry() callconv(.naked) void {
         switch (builtin.cpu.arch) {
             .aarch64 => asm volatile (
                 \\ mov x0, sp
@@ -235,17 +235,17 @@ pub const Fiber = struct {
         }
     }
 
-    pub fn posixCall(slot: *const *Fiber) callconv(.withStackAlign(.c, 16)) noreturn {
+    fn posixCall(slot: *const *Fiber) callconv(.withStackAlign(.c, 16)) noreturn {
         main(slot.*);
     }
 
-    pub fn protectGuardPage(stack: []align(std.heap.page_size_min) u8) void {
+    fn protectGuardPage(stack: []align(std.heap.page_size_min) u8) void {
         // The stack grows down: an overflow hits the lowest page and faults instead of
         // corrupting whatever memory comes before the stack.
         setGuardPage(stack, .{});
     }
 
-    pub fn setGuardPage(stack: []align(std.heap.page_size_min) u8, prot: std.posix.PROT) void {
+    fn setGuardPage(stack: []align(std.heap.page_size_min) u8, prot: std.posix.PROT) void {
         if (builtin.link_libc) {
             _ = std.c.mprotect(@ptrCast(stack.ptr), std.heap.pageSize(), prot);
         } else if (builtin.os.tag == .linux) {
@@ -256,7 +256,7 @@ pub const Fiber = struct {
 
 pub const win = struct {
     pub const FIBER_FLAG_FLOAT_SWITCH: u32 = 0x1;
-    pub const StartRoutine = *const fn (?*anyopaque) callconv(.winapi) void;
+    const StartRoutine = *const fn (?*anyopaque) callconv(.winapi) void;
 
     pub extern "kernel32" fn CreateFiberEx(commit_size: usize, reserve_size: usize, flags: u32, start: StartRoutine, parameter: ?*anyopaque) callconv(.winapi) ?*anyopaque;
     pub extern "kernel32" fn DeleteFiber(fiber: *anyopaque) callconv(.winapi) void;

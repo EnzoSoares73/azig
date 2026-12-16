@@ -62,12 +62,6 @@ pub const OffloadPool = struct {
         return true;
     }
 
-    pub fn threadCount(pool: *OffloadPool) usize {
-        pool.lock();
-        defer pool.unlock();
-        return pool.threads.items.len;
-    }
-
     fn spawnThread(pool: *OffloadPool) SubmitError!void {
         pool.threads.ensureUnusedCapacity(pool.allocator, 1) catch return error.ThreadSpawnFailed;
         const thread = std.Thread.spawn(.{}, threadMain, .{pool}) catch return error.ThreadSpawnFailed;
@@ -125,7 +119,7 @@ test "every submitted job runs, on at most max_threads threads" {
         job.* = .{ .counter = &counter };
         try pool.submit(&job.job);
     }
-    try testing.expect(pool.threadCount() <= 2);
+    try testing.expect(pool.threads.items.len <= 2);
     pool.deinit(); // Runs whatever is still queued first.
     try testing.expectEqual(@as(usize, jobs.len), counter.load(.monotonic));
 }

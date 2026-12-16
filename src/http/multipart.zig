@@ -35,17 +35,7 @@ pub const Part = struct {
     name: []const u8,
     filename: ?[]const u8,
     content_type: []const u8,
-    raw_headers: []const u8,
     data: []const u8,
-
-    pub fn getHeader(self: Part, name: []const u8) ?[]const u8 {
-        var lines = mem.splitSequence(u8, self.raw_headers, "\r\n");
-        while (lines.next()) |line| {
-            const colon = mem.indexOfScalar(u8, line, ':') orelse continue;
-            if (ascii.eqlIgnoreCase(line[0..colon], name)) return mem.trim(u8, line[colon + 1 ..], " \t");
-        }
-        return null;
-    }
 };
 
 pub const PartIterator = struct {
@@ -166,7 +156,6 @@ fn parseHeaders(arena: mem.Allocator, raw_headers: []const u8) Error!Part {
         .name = undefined,
         .filename = null,
         .content_type = "text/plain",
-        .raw_headers = raw_headers,
         .data = undefined,
     };
 
@@ -245,7 +234,6 @@ test "parses text fields and files" {
     try testing.expectEqualStrings("me.png", parts[1].filename.?);
     try testing.expectEqualStrings("image/png", parts[1].content_type);
     try testing.expectEqualStrings("\x89PNG\r\n\x00\xff", parts[1].data);
-    try testing.expectEqualStrings("image/png", parts[1].getHeader("content-type").?);
 
     try testing.expect(@intFromPtr(parts[0].data.ptr) > @intFromPtr(body.ptr));
     try testing.expect(@intFromPtr(parts[0].data.ptr) < @intFromPtr(body.ptr) + body.len);

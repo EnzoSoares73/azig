@@ -10,7 +10,6 @@ const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
 const negotiation = @import("../http/negotiation.zig");
 const Field = @import("../http/fields.zig").Field;
-const ValueIterator = @import("../http/fields.zig").ValueIterator;
 
 /// Maximum number of `:param` segments a single route may capture.
 pub const max_params = 8;
@@ -19,21 +18,6 @@ pub const max_params = 8;
 pub const Params = struct {
     fields: [max_params]Field = undefined,
     len: usize = 0,
-
-    pub fn get(self: *const Params, name: []const u8) ?[]const u8 {
-        for (self.items()) |field| {
-            if (std.mem.eql(u8, field.name, name)) return field.value;
-        }
-        return null;
-    }
-
-    pub fn getAll(self: *const Params, name: []const u8) ValueIterator {
-        return .{ .items = self.items(), .name = name };
-    }
-
-    pub fn count(self: *const Params) usize {
-        return self.len;
-    }
 
     pub fn items(self: *const Params) []const Field {
         return self.fields[0..self.len];
@@ -768,15 +752,11 @@ test "router: params are captured" {
     var params: Params = .{};
     const entry = try TestCompiled.match(.GET, "/api/v1/users/42/posts/7", &params);
     try testing.expectEqual(@as(u8, 5), try tagOf(entry));
-    try testing.expectEqual(@as(usize, 2), params.count());
-    try testing.expectEqualStrings("42", params.get("id").?);
-    try testing.expectEqualStrings("7", params.get("post").?);
-    try testing.expectEqual(@as(?[]const u8, null), params.get("missing"));
+    try testing.expectEqual(@as(usize, 2), params.items().len);
     try testing.expectEqualStrings("id", params.items()[0].name);
+    try testing.expectEqualStrings("42", params.items()[0].value);
     try testing.expectEqualStrings("post", params.items()[1].name);
-    var ids = params.getAll("id");
-    try testing.expectEqualStrings("42", ids.next().?);
-    try testing.expectEqual(@as(?[]const u8, null), ids.next());
+    try testing.expectEqualStrings("7", params.items()[1].value);
 
     _ = try expectHandler("/api/v1/users/42", 4);
 }
@@ -818,9 +798,9 @@ test "router: a miss runs the middlewares of the deepest router the path is unde
 test "router: params are cleared when nothing is found" {
     var params: Params = .{};
     try testing.expectError(error.NotFound, TestCompiled.match(.GET, "/api/v1/users/42/nope", &params));
-    try testing.expectEqual(@as(usize, 0), params.count());
+    try testing.expectEqual(@as(usize, 0), params.items().len);
     try testing.expectError(error.MethodNotAllowed, TestCompiled.match(.POST, "/api/v1/users/42", &params));
-    try testing.expectEqualStrings("42", params.get("id").?);
+    try testing.expectEqualStrings("42", params.items()[0].value);
 }
 
 test "router: failWith ends the chain with the lookup error" {

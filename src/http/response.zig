@@ -152,15 +152,6 @@ fn validateHeader(name: []const u8, value: []const u8) Response.Error!void {
     }
 }
 
-/// Serializes into a new caller-owned buffer. It does not reference the response, so it
-/// outlives it (and its arena), e.g. during an async write.
-pub fn toString(self: *Response, allocator: std.mem.Allocator, send_body: bool) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try serializeInto(self, allocator, &out, send_body);
-    return out.toOwnedSlice(allocator);
-}
-
 /// Serializes the response into `out`, replacing its contents. `out`'s existing
 /// capacity is reused, so a buffer kept across responses only allocates when it grows.
 /// On error `out` is left empty (its capacity is kept).
@@ -245,6 +236,13 @@ pub fn setResponseError(self: *Response, code: u16) void {
     self.headers = slot.headers.view();
     self.body = null;
     self.status = @fromBackingInt(@as(u10, @intCast(code)));
+}
+
+fn toString(self: *Response, allocator: mem.Allocator, send_body: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try serializeInto(self, allocator, &out, send_body);
+    return out.toOwnedSlice(allocator);
 }
 
 test "Response initialization and cleanup" {

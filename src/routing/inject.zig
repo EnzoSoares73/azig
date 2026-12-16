@@ -320,21 +320,21 @@ fn JsonWith(comptime S: type) type {
             return .{ .value = value };
         }
 
-        fn write(self: Self, response: *Response, method: std.http.Method, path: []const u8) !void {
+        fn write(self: Self, request: *const Request, response: *Response) !void {
             const arena = http_response.arenaAllocator(response);
-            if (comptime builtin.mode == .debug) try checkConstraints(arena, self.value, method, path);
+            if (comptime builtin.mode == .debug) try checkConstraints(arena, self.value, request);
             var out: std.Io.Writer.Allocating = .init(arena);
             try sv.stringify(S, self.value, .{}, &out.writer);
             response.body = out.written();
             try response.setHeader("Content-Type", json_media_type);
         }
 
-        fn checkConstraints(arena: std.mem.Allocator, value: S.Type, method: std.http.Method, path: []const u8) !void {
+        fn checkConstraints(arena: std.mem.Allocator, value: S.Type, request: *const Request) !void {
             const result = try sv.validateLeaky(S, arena, value);
             if (result == .ok) return;
             for (result.issues()) |issue| {
                 logger.warn("{t} {s}: the response body does not match its schema: {f}", .{
-                    method, path, issue.formatWith(sv.English{}),
+                    request.method, request.path, issue.formatWith(sv.English{}),
                 });
             }
             return HttpError.InternalServerError;
@@ -405,14 +405,14 @@ fn checkReturn(comptime f: anytype, comptime where: []const u8, comptime is_hand
 }
 
 /// Sends what a handler returned: a slice as is, a `Json` as JSON, null as no body.
-fn respond(comptime P: type, result: P, response: *Response, method: std.http.Method, path: []const u8) !void {
+fn respond(comptime P: type, result: P, request: *const Request, response: *Response) !void {
     if (P == void) return;
     if (P == []const u8 or P == []u8) {
         response.body = result;
     } else if (comptime isJson(P)) {
-        try result.write(response, method, path);
+        try result.write(request, response);
     } else if (result) |value| {
-        try respond(@TypeOf(value), value, response, method, path);
+        try respond(@TypeOf(value), value, request, response);
     } else {
         response.body = null;
     }
@@ -746,7 +746,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                         try libuv_io.offload(next_mod.stateOf(action).io, Caller(f).call, .{args})
                     else
                         try Caller(f).call(args);
-                    try respond(Payload(f), result, next_mod.stateOf(action).response, next_mod.stateOf(action).request.method, next_mod.stateOf(action).request.path);
+                    try respond(Payload(f), result, next_mod.stateOf(action).request, next_mod.stateOf(action).response);
                     try http_response.setDefaultContentType(next_mod.stateOf(action).response);
                 }
             }.run;

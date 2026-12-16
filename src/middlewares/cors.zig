@@ -2,9 +2,7 @@ const std = @import("std");
 const util = @import("../util.zig");
 const comptimeJoin = util.comptimeJoin;
 const http_response = @import("../http/response.zig");
-const Response = http_response.Response;
 const http_request = @import("../http/request.zig");
-const Request = http_request.Request;
 const next_mod = @import("../routing/next.zig");
 const Next = next_mod.Next;
 
@@ -90,7 +88,6 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
 }
 
 const testing = std.testing;
-const TestRequest = Request;
 const TestAction = Next;
 
 const Harness = struct {

@@ -167,7 +167,7 @@ pub fn offload(io: Io, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(
     return job.result;
 }
 
-pub const InitError = error{ IoInitFailed, OutOfMemory };
+pub const InitError = error{IoInitFailed};
 
 /// A task started with `spawnDetached`. Only valid until its finish callback has run.
 pub const Task = *Fiber;
@@ -673,20 +673,13 @@ pub const Libuv = struct {
         return lio.sockets.get(socketKey(handle));
     }
 
-    /// Returns null (with the libuv error in `status`) if the socket cannot be created.
     /// `family` is `AF_UNSPEC` for a socket that will be filled in by `uv_accept`.
-    fn tcpCreate(lio: *Libuv, family: c_int, status: *c_int) ?*TcpSocket {
-        const s = lio.allocator.create(TcpSocket) catch {
-            status.* = uv.UV_ENOMEM;
-            return null;
-        };
+    fn tcpCreate(lio: *Libuv, comptime E: type, family: c_int) E!*TcpSocket {
+        const s = lio.allocator.create(TcpSocket) catch return uvError(E, uv.UV_ENOMEM);
+        errdefer lio.allocator.destroy(s);
         s.* = .{ .lio = lio, .allocator = lio.allocator };
         const r = uv.uv_tcp_init_ex(lio.loop, &s.tcp, @intCast(family));
-        if (r != 0) {
-            lio.allocator.destroy(s);
-            status.* = r;
-            return null;
-        }
+        if (r != 0) return uvError(E, r);
         s.tcp.data = s;
         return s;
     }
@@ -1098,9 +1091,7 @@ pub const Libuv = struct {
             lio.assertLoopThread();
             if (lio.current) |fiber| try fiber.checkCancel();
 
-            var status: c_int = 0;
-            const s = lio.tcpCreate(addressFamily(address), &status) orelse
-                return uvError(net.IpAddress.ListenError, status);
+            const s = try lio.tcpCreate(net.IpAddress.ListenError, addressFamily(address));
             var storage: Io.Threaded.PosixAddress = undefined;
             // libuv always sets SO_REUSEADDR on POSIX systems; SO_REUSEPORT needs a flag.
             const flags: c_uint = if (options.reuse_address and builtin.os.tag == .linux) uv.UV_TCP_REUSEPORT else 0;
@@ -1126,9 +1117,7 @@ pub const Libuv = struct {
 
             while (true) {
                 if (s.pending > 0) {
-                    var status: c_int = 0;
-                    const client = lio.tcpCreate(uv.AF_UNSPEC, &status) orelse
-                        return uvError(net.Server.AcceptError, status);
+                    const client = try lio.tcpCreate(net.Server.AcceptError, uv.AF_UNSPEC);
                     const r = uv.uv_accept(s.stream(), client.stream());
                     if (r == uv.UV_EAGAIN) {
                         // The reported connection is gone (or was already taken).
@@ -1171,9 +1160,7 @@ pub const Libuv = struct {
             const fiber = lio.currentFiber();
             try fiber.checkCancel();
 
-            var status: c_int = 0;
-            const s = lio.tcpCreate(addressFamily(address), &status) orelse
-                return uvError(net.IpAddress.ConnectError, status);
+            const s = try lio.tcpCreate(net.IpAddress.ConnectError, addressFamily(address));
             var storage: Io.Threaded.PosixAddress = undefined;
             var op: TcpSocket.ConnectOp = .{ .fiber = fiber };
             op.req.data = &op;

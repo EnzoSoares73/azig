@@ -8,7 +8,6 @@ const libuv = @import("libuv.zig");
 const Libuv = libuv.Libuv;
 const yield = libuv.yield;
 const offload = libuv.offload;
-const threadedIo = libuv.threadedIo;
 const OffloadPool = @import("offload_pool.zig").OffloadPool;
 
 const testing = std.testing;

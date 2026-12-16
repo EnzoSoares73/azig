@@ -630,31 +630,31 @@ test "bodyLength without Content-Length or Transfer-Encoding is zero, even with 
 }
 
 test "headLength waits for the empty line" {
-    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\nHost: exa"));
-    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\nHost: example.com\r\n"));
-    try testing.expectEqual(@as(?usize, next_request.len), http_request.headLength(next_request ++ "GET"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\nHost: exa", 0));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\nHost: example.com\r\n", 0));
+    try testing.expectEqual(@as(?usize, next_request.len), http_request.headLength(next_request ++ "GET", 0));
 }
 
 test "headLength edge cases" {
-    try testing.expectEqual(@as(?usize, null), http_request.headLength(""));
-    try testing.expectEqual(@as(?usize, null), http_request.headLength("\n"));
-    try testing.expectEqual(@as(?usize, null), http_request.headLength("\r\n\r"));
-    try testing.expectEqual(@as(?usize, 4), http_request.headLength("\r\n\r\n"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("", 0));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("\n", 0));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("\r\n\r", 0));
+    try testing.expectEqual(@as(?usize, 4), http_request.headLength("\r\n\r\n", 0));
     // Bare LFs and lone CRs do not terminate the head.
-    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\n\n"));
-    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\n\n\r\n"));
-    try testing.expectEqual(@as(?usize, 18), http_request.headLength("GET / HTTP/1.1\r\n\r\n"));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\n\n", 0));
+    try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\n\n\r\n", 0));
+    try testing.expectEqual(@as(?usize, 18), http_request.headLength("GET / HTTP/1.1\r\n\r\n", 0));
     // Long enough to hit the vectorized path.
     const long_head = comptime blk: {
         var head: []const u8 = "GET / HTTP/1.1\r\n";
         for (0..20) |_| head = head ++ "X-Header: some value here\r\n";
         break :blk head ++ "\r\n";
     };
-    try testing.expectEqual(@as(?usize, long_head.len), http_request.headLength(long_head ++ "GET / HTTP/1.1"));
+    try testing.expectEqual(@as(?usize, long_head.len), http_request.headLength(long_head ++ "GET / HTTP/1.1", 0));
     for (0..long_head.len + 1) |n| {
         const expected = if (mem.indexOf(u8, long_head[0..n], "\r\n\r\n")) |e| e + 4 else null;
-        try testing.expectEqual(expected, http_request.headLength(long_head[0..n]));
-        if (n > 0) try testing.expectEqual(expected, http_request.headLengthFrom(long_head[0..n], n - 1));
+        try testing.expectEqual(expected, http_request.headLength(long_head[0..n], 0));
+        if (n > 0) try testing.expectEqual(expected, http_request.headLength(long_head[0..n], n - 1));
     }
 }
 
@@ -835,6 +835,39 @@ test "host validation with valid IP address and port" {
     const mutable_request = try allocator.dupe(u8, request_raw);
     defer allocator.free(mutable_request);
     try http_request.parseRequest(request, mutable_request);
+}
+
+test "host validation: ports and malformed hosts" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "example.com:80", true },
+        .{ "example.com.", true },
+        .{ "[::1]", true },
+        .{ "[::1]:8080", true },
+        .{ "", false },
+        .{ ":80", false },
+        .{ "::1", false },
+        .{ "[::1", false },
+        .{ "[::1]junk", false },
+        .{ "[example.com]", false },
+        .{ "example.com:", false },
+        .{ "example.com:0", false },
+        .{ "example.com:65536", false },
+        .{ "example.com:80:junk", false },
+        .{ "example.com:+80", false },
+        .{ "example.com:8_0", false },
+        .{ "192.168.1.1:+80", false },
+        .{ "[::1]:8_0", false },
+    };
+    for (cases) |case| {
+        const host, const valid = case;
+        var slot = http_request.init(testing.allocator);
+        defer http_request.deinit(&slot);
+        const raw = try std.fmt.allocPrint(testing.allocator, "GET / HTTP/1.1\r\nHost: {s}\r\n\r\n", .{host});
+        defer testing.allocator.free(raw);
+        const result = http_request.parseRequest(&slot.request, raw);
+        errdefer std.debug.print("host: {s}\n", .{host});
+        if (valid) try result else try testing.expectError(HttpError.BadRequest, result);
+    }
 }
 
 test "host validation with valid domain name" {

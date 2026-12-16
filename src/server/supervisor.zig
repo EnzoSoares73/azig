@@ -83,7 +83,7 @@ pub fn Supervisor(comptime internals: anytype) type {
 
             const reuse_port = sockets.usesReusePort(config);
             const listeners = try arena.alloc(sockets.Socket, if (reuse_port) sup.processes * sup.threads else 1);
-            const port = try sockets.listen(allocator, config, listeners, reuse_port);
+            const port = try sockets.listen(allocator, config, listeners);
             var opened: usize = 0;
             defer for (listeners[opened..]) |socket| sockets.close(socket);
 

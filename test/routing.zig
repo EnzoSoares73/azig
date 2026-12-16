@@ -1,10 +1,8 @@
 //! End-to-end tests of routing: routers, middlewares, injected parameters, and content negotiation.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const mem = std.mem;
 const testing = std.testing;
-const uv = @import("uv");
 const azig_lib = @import("azig");
 const azig = azig_lib;
 const Config = azig.Config;
@@ -12,14 +10,10 @@ const Request = azig.Request;
 const Response = azig.Response;
 const Next = azig.Next;
 const Router = azig.Router;
-const HttpError = azig.HttpError;
 const support = @import("support.zig");
 const startServer = support.startServer;
 const localUri = support.localUri;
 const raw_client = support.raw_client;
-const echoPathAndBody = support.echoPathAndBody;
-const sleepMs = support.sleepMs;
-const msSince = support.msSince;
 
 test "should call middlewares in order" {
     const RequestContext = struct {

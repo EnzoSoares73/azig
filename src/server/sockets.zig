@@ -18,7 +18,8 @@ pub fn usesReusePort(config: Config) bool {
 
 /// Fills `sockets` with loop-independent listening sockets; returns the bound port (resolves
 /// port 0). With `reuse_port` each is bound separately, otherwise they duplicate one socket.
-pub fn listen(allocator: std.mem.Allocator, config: Config, sockets: []Socket, reuse_port: bool) ListenError!u16 {
+pub fn listen(allocator: std.mem.Allocator, config: Config, sockets: []Socket) ListenError!u16 {
+    const reuse_port = usesReusePort(config);
     const handles = try allocator.alloc(uv.uv_tcp_t, if (reuse_port) sockets.len else 1);
     defer allocator.free(handles);
     var loop: uv.uv_loop_t = undefined;
@@ -29,7 +30,7 @@ pub fn listen(allocator: std.mem.Allocator, config: Config, sockets: []Socket, r
     for (handles) |*tcp| {
         try util.uvCheck(uv.uv_tcp_init(&loop, tcp), "initialize the server handle", error.ServerInitFailed);
         // Bound through libuv only: uv_listen would also watch it on this loop.
-        port = try bind(allocator, config, tcp, port, reuse_port);
+        port = try bind(allocator, config, tcp, port);
         try listenRaw(tcp, config.listen.backlog);
     }
 
@@ -47,13 +48,13 @@ pub fn listen(allocator: std.mem.Allocator, config: Config, sockets: []Socket, r
 }
 
 /// Binds `tcp` without listening; returns the bound port (resolves port 0).
-fn bind(allocator: std.mem.Allocator, config: Config, tcp: *uv.uv_tcp_t, port: u16, reuse_port: bool) ListenError!u16 {
+fn bind(allocator: std.mem.Allocator, config: Config, tcp: *uv.uv_tcp_t, port: u16) ListenError!u16 {
     const listen_address = try allocator.dupeSentinel(u8, config.listen.address, 0);
     defer allocator.free(listen_address);
 
     var addr: uv.struct_sockaddr_in = undefined;
     try util.uvCheck(uv.uv_ip4_addr(listen_address.ptr, @intCast(port), &addr), "parse the listen address", error.InvalidListenAddress);
-    const flags: c_uint = if (reuse_port) uv.UV_TCP_REUSEPORT else 0;
+    const flags: c_uint = if (usesReusePort(config)) uv.UV_TCP_REUSEPORT else 0;
     try util.uvCheck(uv.uv_tcp_bind(tcp, @ptrCast(&addr), flags), "bind the server", error.BindFailed);
     // libuv reports EADDRINUSE only from uv_listen; the socket then has no port yet.
     const bound = boundPort(tcp) orelse 0;

@@ -60,8 +60,8 @@ pub fn Worker(comptime internals: anytype) type {
             defer allocator.destroy(ctx);
             initContext(ctx, self);
 
-            const cleanup = try internals.initPools(allocator, ctx, config.workers.pool_size);
-            defer cleanup(allocator, ctx);
+            try internals.initPools(ctx);
+            defer internals.deinitPools(ctx);
             logger.debug("Pools allocated", .{});
 
             var loop: uv.uv_loop_t = undefined;
@@ -89,12 +89,12 @@ pub fn Worker(comptime internals: anytype) type {
             ctx.lio = &lio;
 
             // Lives on this stack like the loop's other handles; stopped before the Io's deinit.
-            const jobs = try internals.serverJobs(allocator, ctx, self.job_runs);
+            const jobs = try internals.serverJobs(ctx, self.job_runs);
             defer allocator.free(jobs);
             var scheduler: Scheduler = undefined;
             // Worker 0 exists in every mode and is restarted with its process, in the same slot.
             const role: Role = if (worker.index != 0) .loop else if (worker.slot != 0) .process_first else .server_first;
-            scheduler.start(&loop, &lio, jobs, role) catch return error.LoopInitFailed;
+            scheduler.start(&lio, jobs, role) catch return error.LoopInitFailed;
             defer scheduler.stop();
             worker.scheduler = &scheduler;
 
