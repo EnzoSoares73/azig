@@ -1,5 +1,5 @@
-//! Extractors: path params, query params and a JSON body checked against schemas, and a typed
-//! JSON response. Run it with `zig build run-validation`, then:
+//! Extractors: path params, query params and a JSON body, checked against plain structs or
+//! schemas with constraints, and a typed JSON response. Run it with `zig build run-validation`, then:
 //!   curl -X PUT "localhost:2500/users/7?notify=true" -H "Content-Type: application/json" -d "{\"name\":\"Ana\"}"
 //!   curl -X PUT localhost:2500/users/0 -H "Content-Type: application/json" -d "{\"name\":\"\"}"   # 400
 //!   curl localhost:2500/users/7
@@ -9,13 +9,9 @@ const azig = @import("azig");
 const sv = azig.sv;
 
 const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
-const Notify = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{});
+const Notify = struct { notify: bool = false };
 const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 50 }) }, .{});
-const User = sv.Schema(.{
-    .id = sv.Number(u32, .{}),
-    .name = sv.String(.{}),
-    .nickname = sv.String(.{ .required = false }),
-}, .{});
+const User = struct { id: u32, name: []const u8, nickname: ?[]const u8 = null };
 
 const router: azig.Router = .{
     .routes = &.{
@@ -35,8 +31,7 @@ fn notReserved(path: azig.Path(UserId), next: azig.Next) !void {
 }
 
 fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Body(NewName), response: *azig.Response) !void {
-    const notify = query.notify orelse false;
-    try response.print("user {d} is now {s} (notify: {})", .{ path.id, body.name, notify });
+    try response.print("user {d} is now {s} (notify: {})", .{ path.id, body.name, query.notify });
 }
 
 fn getUser(path: azig.Path(UserId)) azig.Json(User) {

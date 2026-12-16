@@ -113,8 +113,47 @@ fn wrap(comptime T: type, value: anytype) T {
     return out;
 }
 
+/// What `unwrap` returns: the value an extractor type was made from.
+fn Unwrapped(comptime T: type) type {
+    if (@typeInfo(T) != .@"struct" or !@hasField(T, marker))
+        @compileError("unwrap takes a Path, Query, Body, Header, Cookie or SignedCookie, got " ++ @typeName(T));
+    return @FieldType(Payload(@FieldType(T, marker).extract), "ok");
+}
+
+/// The plain value behind an extractor: the `NewUser` of an `azig.Body(NewUser)`, to pass on or
+/// store.
+pub fn unwrap(part: anytype) Unwrapped(@TypeOf(part)) {
+    const Value = Unwrapped(@TypeOf(part));
+    if (comptime @typeInfo(Value) != .@"struct" or @typeInfo(Value).@"struct".is_tuple) return part.value;
+    var out: Value = undefined;
+    inline for (@typeInfo(Value).@"struct".field_names) |name| @field(out, name) = @field(part, name);
+    return out;
+}
+
 fn isForm(comptime B: type) bool {
     return @hasDecl(B, "form_schema");
+}
+
+/// The schema of `T`: `T` itself when it is a schema-validator validator or an `azig.Form`, or one
+/// derived from a plain type.
+fn SchemaOf(comptime T: type, comptime what: []const u8) type {
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            if (isForm(T) or (@hasDecl(T, "Type") and @hasDecl(T, "fromValue"))) return T;
+            if (!s.is_tuple) return sv.Derive(T, .{});
+        },
+        // Derive only takes structs, so borrow the validator it gives a field.
+        .pointer => return sv.Derive(struct { value: T }, .{}).schema_fields.value,
+        else => {},
+    }
+    @compileError(what ++ " takes a struct or a schema-validator validator, got " ++ @typeName(T));
+}
+
+/// Path and query params are named, so only objects can hold them.
+fn FieldsSchemaOf(comptime T: type, comptime what: []const u8) type {
+    const S = SchemaOf(T, what);
+    if (!@hasDecl(S, "parseFieldsLeaky")) @compileError(what ++ " takes a struct or a schema-validator Schema, got " ++ @typeName(T));
+    return S;
 }
 
 /// On a 415, `extractAll` sends the accepted types in `Accept-Post` or `Accept-Patch`.
@@ -127,8 +166,9 @@ fn bodyType(request: *const Request, comptime accepted: []const []const u8) ![]c
     return value;
 }
 
-pub fn Path(comptime S: type) type {
-    if (!@hasDecl(S, "parseFieldsLeaky")) @compileError("Path takes a schema-validator Schema, got " ++ @typeName(S));
+/// `T` is a plain struct or a schema-validator Schema.
+pub fn Path(comptime T: type) type {
+    const S = FieldsSchemaOf(T, "Path");
     return Extractor(S.Type, struct {
         pub const location = "path_params";
         pub const order = 1;
@@ -146,8 +186,9 @@ pub fn Path(comptime S: type) type {
     });
 }
 
-pub fn Query(comptime S: type) type {
-    if (!@hasDecl(S, "parseFieldsLeaky")) @compileError("Query takes a schema-validator Schema, got " ++ @typeName(S));
+/// `T` is a plain struct or a schema-validator Schema.
+pub fn Query(comptime T: type) type {
+    const S = FieldsSchemaOf(T, "Query");
     return Extractor(S.Type, struct {
         pub const location = "query_params";
         pub const order = 0;
@@ -164,10 +205,10 @@ pub fn Query(comptime S: type) type {
     });
 }
 
-/// A JSON body, or a form body (`azig.Form`), which sets the route's `consumes`.
-pub fn Body(comptime B: type) type {
-    if (!isForm(B) and !@hasDecl(B, "parseJsonLeaky"))
-        @compileError("Body takes a schema-validator validator or an azig.Form, got " ++ @typeName(B));
+/// A JSON body, or a form body (`azig.Form`), which sets the route's `consumes`. `T` is a plain
+/// struct or slice, a schema-validator validator or an `azig.Form`.
+pub fn Body(comptime T: type) type {
+    const B = SchemaOf(T, "Body");
     return Extractor(B.Type, struct {
         pub const location = "body";
         pub const order = 3;
@@ -191,7 +232,7 @@ pub fn Body(comptime B: type) type {
                 return .invalid;
             }
             _ = try bodyType(ctx.request, &.{json_media_type});
-            switch (try B.parseJsonLeaky(arena, body)) {
+            switch (try sv.parseJsonLeaky(B, arena, body)) {
                 .ok => |v| return .{ .ok = v },
                 .invalid => |found| {
                     if (found[0].code == .invalid_json) issues.setMalformed();
@@ -248,11 +289,15 @@ pub fn SignedCookie(comptime name: []const u8) type {
     });
 }
 
-/// A handler's return value, sent as JSON. Build it with `.from(value)`.
-pub fn Json(comptime S: type) type {
-    if (!@hasDecl(S, "Type") or !@hasDecl(S, "stringify"))
-        @compileError("Json takes a schema-validator validator, got " ++ @typeName(S));
+/// A handler's return value, sent as JSON. Build it with `.from(value)`. `T` is a plain struct or
+/// slice, or a schema-validator validator.
+pub fn Json(comptime T: type) type {
+    const S = SchemaOf(T, "Json");
+    if (isForm(S)) @compileError("Json cannot send an azig.Form");
+    return JsonWith(S);
+}
 
+fn JsonWith(comptime S: type) type {
     return struct {
         const Self = @This();
 
@@ -268,13 +313,13 @@ pub fn Json(comptime S: type) type {
             const arena = http_response.arenaAllocator(response);
             if (comptime builtin.mode == .debug) try checkConstraints(arena, self.value, method, path);
             var out: std.Io.Writer.Allocating = .init(arena);
-            try S.stringify(self.value, .{}, &out.writer);
+            try sv.stringify(S, self.value, .{}, &out.writer);
             response.body = out.written();
             try response.setHeader("Content-Type", json_media_type);
         }
 
         fn checkConstraints(arena: std.mem.Allocator, value: S.Type, method: std.http.Method, path: []const u8) !void {
-            const result = try S.validateLeaky(arena, value);
+            const result = try sv.validateLeaky(S, arena, value);
             if (result == .ok) return;
             for (result.issues()) |issue| {
                 logger.warn("{t} {s}: the response body does not match its schema: {f}", .{
@@ -316,7 +361,7 @@ fn extractorOf(comptime P: type) ?type {
 }
 
 fn isJson(comptime T: type) bool {
-    return comptime @typeInfo(T) == .@"struct" and @hasDecl(T, "schema") and Json(T.schema) == T;
+    return comptime @typeInfo(T) == .@"struct" and @hasDecl(T, "schema") and JsonWith(T.schema) == T;
 }
 
 /// The return type of `f` without its error set.
@@ -445,8 +490,9 @@ pub fn missingPathParam(comptime f: anytype, comptime path: []const u8) ?[]const
         if (!@hasDecl(Impl, "path_schema")) continue;
         const info = @typeInfo(Impl.path_schema.Type).@"struct";
         for (info.field_names, info.field_attrs) |name, attrs| {
-            // Fields that are not required default to null.
-            if (attrs.default_value_ptr == null and !hasParam(path, name)) return name;
+            const V = @field(Impl.path_schema.schema_fields, name);
+            const required = (!@hasDecl(V, "required") or V.required) and attrs.default_value_ptr == null;
+            if (required and !hasParam(path, name)) return name;
         }
     }
     return null;
@@ -889,6 +935,91 @@ test "optional extractors are null when their part is missing" {
     try testing.expectEqual(@as(?NewName.Type, null), S.body);
     try testing.expectEqual(@as(?[]const u8, null), S.nick);
     try testing.expectEqualStrings("3", S.page.?);
+}
+
+const PlainUser = struct { id: u32, name: []const u8, role: enum { admin, member } = .member, nickname: ?[]const u8 };
+
+test "extractors and Json take plain structs" {
+    const Id = struct { id: u32 };
+    const Page = struct { page: u32 = 1, size: ?u8 };
+    const NewUser = struct { name: []const u8, role: @FieldType(PlainUser, "role") = .member };
+    const S = struct {
+        fn middleware(path: Path(Id), action: TestAction) !void {
+            try testing.expectEqual(7, path.id);
+            try action.run();
+        }
+        fn handler(path: Path(Id), query: Query(Page), body: Body(NewUser)) !Json(PlainUser) {
+            try testing.expectEqualDeep(Page{ .page = 1, .size = 5 }, unwrap(query));
+            const new: NewUser = unwrap(body);
+            const user: PlainUser = .{ .id = path.id, .name = new.name, .role = new.role, .nickname = null };
+            return .from(user);
+        }
+    };
+    try testing.expect(Path(Id) == Path(Id));
+    try testing.expect(Json(PlainUser) == Json(sv.Derive(PlainUser, .{})));
+
+    const endpoint = TestInjector.endpoint(S.handler, .{S.middleware}, "PUT /users/:id");
+    const raw = "PUT /users/7?size=5 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n";
+    {
+        var h: Harness = undefined;
+        defer h.deinit();
+        try h.run(endpoint, raw, "7", "{\"name\": \"Ana\", \"role\": \"admin\"}");
+        try testing.expectEqual(null, h.failed);
+        try testing.expectEqualStrings("{\"id\":7,\"name\":\"Ana\",\"role\":\"admin\",\"nickname\":null}", h.response.body.?);
+    }
+    {
+        var h: Harness = undefined;
+        defer h.deinit();
+        try h.run(endpoint, raw, "x", "{\"role\": \"root\"}");
+        try testing.expectEqual(error.BadRequest, h.failed.?);
+        try testing.expectEqualStrings("{\"title\":\"Bad Request\",\"status\":400,\"errors\":[" ++
+            "{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be a number\"}," ++
+            "{\"location\":\"body\",\"path\":\"name\",\"message\":\"is required\"}," ++
+            "{\"location\":\"body\",\"path\":\"role\",\"message\":\"must be one of \\\"admin\\\", \\\"member\\\"\"}]}", h.response.body.?);
+    }
+}
+
+test "bodies and Json can be lists, of plain types or validators" {
+    const S = struct {
+        fn plain(arena: std.mem.Allocator, body: Body([]const u32)) !Json([]const PlainUser) {
+            const ids: []const u32 = unwrap(body);
+            try testing.expectEqualSlices(u32, body.value, ids);
+            return .from(try arena.dupe(PlainUser, &.{.{ .id = ids[1], .name = "Ana", .nickname = "an" }}));
+        }
+        fn validated(body: Body(sv.Array(sv.Number(u32, .{ .max = 5 }), .{}))) Json(sv.Array(sv.Number(u32, .{}), .{})) {
+            return .from(body.value);
+        }
+    };
+    const raw = "POST /x HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n";
+    {
+        var h: Harness = undefined;
+        defer h.deinit();
+        try h.run(TestInjector.endpoint(S.plain, .{}, "POST /x"), raw, null, "[1, 2]");
+        try testing.expectEqualStrings("[{\"id\":2,\"name\":\"Ana\",\"role\":\"member\",\"nickname\":\"an\"}]", h.response.body.?);
+    }
+    const validated = TestInjector.endpoint(S.validated, .{}, "POST /x");
+    {
+        var h: Harness = undefined;
+        defer h.deinit();
+        try h.run(validated, raw, null, "[1, 2]");
+        try testing.expectEqualStrings("[1,2]", h.response.body.?);
+    }
+    {
+        var h: Harness = undefined;
+        defer h.deinit();
+        try h.run(validated, raw, null, "[1, 9]");
+        try testing.expectEqual(error.BadRequest, h.failed.?);
+    }
+}
+
+test "unwrap returns the value of every extractor" {
+    const Named = struct { value: u32 };
+    const named: Body(Named) = wrap(Body(Named), Named{ .value = 3 });
+    try testing.expectEqual(Named{ .value = 3 }, unwrap(named));
+    const header: Header("X-User") = wrap(Header("X-User"), @as([]const u8, "ana"));
+    try testing.expectEqualStrings("ana", unwrap(header));
+    const schema: Path(UserPath) = wrap(Path(UserPath), UserPath.Type{ .id = 4 });
+    try testing.expectEqual(UserPath.Type{ .id = 4 }, unwrap(schema));
 }
 
 test "a route middleware that does not call next ends the chain" {

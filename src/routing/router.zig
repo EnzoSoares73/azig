@@ -1140,8 +1140,9 @@ test "router: the params a Path requires are looked up in the route's path" {
         fn required(_: inject.Path(Ids)) void {}
         fn optional(_: ?inject.Path(Ids)) void {}
         fn none(_: inject.Query(Ids)) void {}
+        fn plain(_: inject.Path(struct { id: u32, post: ?u32, page: u32 = 1 })) void {}
     };
-    inline for (.{ S.required, S.optional }) |f| {
+    inline for (.{ S.required, S.optional, S.plain }) |f| {
         try testing.expectEqual(null, comptime inject.missingPathParam(f, "/users/:id"));
         try testing.expectEqualStrings("id", comptime inject.missingPathParam(f, "/users/:user_id/id").?);
     }

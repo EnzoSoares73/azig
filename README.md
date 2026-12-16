@@ -431,15 +431,16 @@ const router: azig.Router = .{
 
 ## Validation
 
-Extractors take a part of the request, check it against a
-[schema-validator](https://github.com/EnzoSoares73/schema-validator) schema and hand it to the
-handler typed. azig re-exports the library, so there is nothing else to install:
+Extractors take a part of the request, check it and hand it to the handler typed. What to expect is
+described by a plain struct, or by a
+[schema-validator](https://github.com/EnzoSoares73/schema-validator) schema to add constraints like
+`min` or `pattern`. azig re-exports the library as `azig.sv`, so there is nothing else to install:
 
 | Extractor           | Reads                  | Fields                                         |
 |---------------------|------------------------|------------------------------------------------|
-| `azig.Path(S)`      | Path params            | The schema's: `path.id`                        |
-| `azig.Query(S)`     | Query params           | The schema's: `query.page`                     |
-| `azig.Body(S)`      | A JSON or form body    | The schema's: `body.name` (`.value` when the schema is not an object) |
+| `azig.Path(S)`      | Path params            | The struct's or schema's: `path.id`            |
+| `azig.Query(S)`     | Query params           | The struct's or schema's: `query.page`         |
+| `azig.Body(S)`      | A JSON or form body    | The struct's or schema's: `body.name` (`.value` for a list, like `azig.Body([]const u32)`) |
 | `azig.Header(name)` | A header, in any case  | `.value`                                       |
 | `azig.Cookie(name)` | A cookie               | `.value`                                       |
 | `azig.SignedCookie(name)` | A [signed cookie](#cookies) that verifies | `.value`                 |
@@ -449,15 +450,32 @@ const std = @import("std");
 const azig = @import("azig");
 const sv = azig.sv;
 
-const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
-const Notify = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{});
+const UserId = struct { id: u32 };
+const Notify = struct { notify: bool = false };
 const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 50 }) }, .{});
 
 const router: azig.Router = .{ .routes = &.{.on(.PUT, "/users/:id", renameUser, .{})} };
 
 fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Body(NewName), response: *azig.Response) !void {
-    const notify = query.notify orelse false;
-    try response.print("user {d} is now {s} (notify: {})", .{ path.id, body.name, notify });
+    try response.print("user {d} is now {s} (notify: {})", .{ path.id, body.name, query.notify });
+}
+```
+
+In a plain struct:
+
+* Fields can be numbers, `bool`, `[]const u8`, enums (read from their tag names), `[]const` slices of
+  those, and optionals. Bodies can also nest structs.
+* A missing field gets its default value. Without one it is an error, except for an optional field,
+  which is `null`.
+
+An extractor has the fields of its struct but is a type of its own. `azig.unwrap` gives the struct
+itself, to pass on or store:
+
+```zig
+const NewUser = struct { name: []const u8, role: enum { admin, member } = .member };
+
+fn createUser(body: azig.Body(NewUser), db: *Db) !void {
+    try db.insert(azig.unwrap(body)); // takes a NewUser
 }
 ```
 
@@ -466,7 +484,7 @@ middlewares run. When any fails, the request fails with a `400` listing every is
 [Error responses](#error-responses)), and neither the middlewares nor the handler run:
 
 ```json
-{"title":"Bad Request","status":400,"errors":[{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
+{"title":"Bad Request","status":400,"errors":[{"location":"path_params","path":"id","message":"must be a number"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
 ```
 
 * Every field an `azig.Path` requires must be a param of the route, or the build fails. This
@@ -477,6 +495,9 @@ middlewares run. When any fails, the request fails with a `400` listing every is
   extractor as an optional to allow it: `?azig.Body(S)` and `?azig.Header(name)` are `null` then.
 * A [router's middlewares](#middlewares) run before validation; when they take extractors, they
   check them themselves, and a failure answers before the route is reached.
+
+* Name a struct used by both a handler and its middlewares: two `struct { id: u32 }` written in place
+  are different types, so each is parsed on its own, and a route takes only one type of `Body`.
 
 See [schema-validator](https://github.com/EnzoSoares73/schema-validator) for every validator and its options.
 
@@ -512,30 +533,35 @@ fn getMe(user: CurrentUser, response: *azig.Response) !void { ... }
 
 ### Typed responses
 
-A handler that returns an `azig.Json(S)` has the value sent as JSON. Build it with `.from`, from
-a literal or a value of the schema's type; status and headers are still set on the response:
+A handler that returns an `azig.Json(S)` has the value sent as JSON. `S` is a plain struct, a slice
+like `[]const User`, or a schema. Build it with `.from`, from a literal or a value of that type;
+status and headers are still set on the response:
 
 ```zig
-const User = sv.Schema(.{
-    .id = sv.Number(u32, .{}),
-    .name = sv.String(.{}),
-    .nickname = sv.String(.{ .required = false }),
-}, .{});
+const User = struct { id: u32, name: []const u8, nickname: ?[]const u8 = null };
 
 fn getUser(path: azig.Path(UserId)) azig.Json(User) {
     return .from(.{ .id = path.id, .name = "Ana" });
 }
 
 fn createUser(body: azig.Body(NewUser), response: *azig.Response) !azig.Json(User) {
-    const user: User.Type = try db.insert(body);
+    const user: User = try db.insert(azig.unwrap(body));
     response.status = .created;
     return .from(user);
 }
 ```
 
+* Lists and strings in the value must outlive the handler, as it is written once the handler has
+  returned. Allocate them from the request's arena, not in local variables:
+
+  ```zig
+  fn listUsers(arena: std.mem.Allocator, db: *Db) !azig.Json([]const User) {
+      return .from(try db.allUsers(arena));
+  }
+  ```
 * Return `?azig.Json(S)` to be able to send no body: `null` leaves it empty (e.g. with a `204`).
 * The route's `produces` defaults to `application/json`.
-* Debug builds also check the body against the schema's constraints (`min`, `max`, `regex`, ...).
+* With a schema, debug builds also check the body against its constraints (`min`, `max`, `pattern`, ...).
 
 ### Forms
 

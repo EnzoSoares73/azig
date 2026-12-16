@@ -286,7 +286,7 @@ test "404 and 405 run router middlewares that take a header" {
 const sv = azig_lib.sv;
 const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
 const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1 }) }, .{});
-const UserOut = sv.Schema(.{ .id = sv.Number(u32, .{}), .name = sv.String(.{}) }, .{});
+const UserOut = struct { id: u32, name: []const u8 };
 
 var not_thirteen_runs = std.atomic.Value(u32).init(0);
 

@@ -58,6 +58,9 @@ pub const Header = inject.Header;
 pub const Cookie = inject.Cookie;
 pub const SignedCookie = inject.SignedCookie;
 pub const Json = inject.Json;
+/// The plain value behind a `Path`, `Query`, `Body`, ...: `azig.unwrap(body)` is the `NewUser` of an
+/// `azig.Body(NewUser)`.
+pub const unwrap = inject.unwrap;
 /// For custom extractors: `extract(ExtractContext, *Issues, injected...)` returns an `Extraction(T)`.
 pub const ExtractContext = inject.ExtractContext;
 pub const Issues = inject.Issues;

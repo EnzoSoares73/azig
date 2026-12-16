@@ -5,10 +5,9 @@
 
 const std = @import("std");
 const azig = @import("azig");
-const sv = azig.sv;
 
-const UserId = sv.Schema(.{ .id = sv.Number(u32, .{}) }, .{});
-const PostId = sv.Schema(.{ .id = sv.Number(u32, .{}), .post = sv.Number(u32, .{}) }, .{});
+const UserId = struct { id: u32 };
+const PostId = struct { id: u32, post: u32 };
 
 const router: azig.Router = .{
     .middlewares = .of(.{logRequest}),
