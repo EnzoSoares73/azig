@@ -7,8 +7,9 @@ const negotiation = @import("../http/negotiation.zig");
 pub const File = form.File;
 pub const Issue = sv.Issue;
 
-const multipart_type = "multipart/form-data";
-const urlencoded_type = "application/x-www-form-urlencoded";
+const multipart_type = form.multipart_type;
+const urlencoded_type = form.urlencoded_type;
+const default_limits: form.Options = .{};
 
 pub const FileConfig = struct {
     required: bool = true,
@@ -73,8 +74,8 @@ fn isFile(comptime V: type) bool {
 
 pub const FormConfig = struct {
     required: bool = true,
-    max_parts: u16 = 128,
-    max_part_header_size: u32 = 8 * 1024,
+    max_parts: u16 = default_limits.max_parts,
+    max_part_header_size: u32 = default_limits.max_part_header_size,
 };
 
 fn nullDefault(comptime T: type) *const anyopaque {

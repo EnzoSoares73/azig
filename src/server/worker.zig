@@ -234,7 +234,7 @@ pub fn Worker(comptime internals: anytype) type {
                 return worker.fail(error.WorkerChannelFailed);
             }
             util.uvCheck(uv.uv_listen(@ptrCast(listener), worker.server.config.listen.backlog, internals.onConnection), "listen", error.ListenFailed) catch |err| return worker.fail(err);
-            internals.setBoundPort(worker.server, listener);
+            if (sockets.boundPort(listener)) |port| internals.setBoundPort(worker.server, port);
         }
 
         fn allocChannelBuffer(handle: [*c]uv.uv_handle_t, _: usize, buf: [*c]uv.uv_buf_t) callconv(.c) void {

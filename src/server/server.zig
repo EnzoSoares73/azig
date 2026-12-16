@@ -234,8 +234,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             .onConnection = onConnection,
             .onStall = onStall,
             .isStopping = isStopping,
-            .lock = lock,
-            .unlock = unlock,
         };
         const Worker = GenericWorker(internals);
         const Supervisor = supervisor.Supervisor(internals);
@@ -366,9 +364,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                     listeners = &.{};
                     return err;
                 };
-                self.lock();
-                self.bound_port = port;
-                self.unlock();
+                setBoundPort(self, port);
             }
             const Sources = struct {
                 sockets: []sockets.Socket,
@@ -423,9 +419,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             };
         }
 
-        /// For a worker process, once it has received its listener.
-        fn setBoundPort(self: *Self, server: *uv.uv_tcp_t) void {
-            const port = sockets.boundPort(server) orelse return;
+        fn setBoundPort(self: *Self, port: u16) void {
             self.lock();
             defer self.unlock();
             self.bound_port = port;

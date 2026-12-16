@@ -6,13 +6,10 @@ const negotiation = @import("negotiation.zig");
 const percent = @import("percent.zig");
 
 pub const media_types = [_][]const u8{ multipart_type, urlencoded_type };
-const multipart_type = "multipart/form-data";
-const urlencoded_type = "application/x-www-form-urlencoded";
+pub const multipart_type = "multipart/form-data";
+pub const urlencoded_type = "application/x-www-form-urlencoded";
 
-pub const Options = struct {
-    max_parts: u16 = 128,
-    max_part_header_size: u32 = 8 * 1024,
-};
+pub const Options = multipart.Limits;
 
 /// `filename` and `content_type` come from the client: never use `filename` as a path as is.
 pub const File = struct {
@@ -80,10 +77,7 @@ fn parseMultipart(arena: mem.Allocator, content_type: []const u8, body: []const 
         error.OutOfMemory => error.OutOfMemory,
     }) orelse return error.InvalidContentType;
 
-    var parts = multipart.PartIterator.init(arena, body, boundary, .{
-        .max_parts = options.max_parts,
-        .max_part_header_size = options.max_part_header_size,
-    }) catch return error.InvalidContentType;
+    var parts = multipart.PartIterator.init(arena, body, boundary, options) catch return error.InvalidContentType;
 
     var form: FormData = .empty(arena);
     var file_list: std.ArrayList(File) = .empty;

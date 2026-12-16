@@ -10,6 +10,11 @@ pub fn comptimeJoin(comptime list: anytype, comptime separator: []const u8) []co
     };
 }
 
+/// The index of the first field of type `T` in the tuple `Tuple`.
+pub fn fieldIndexOfType(comptime Tuple: type, comptime T: type) ?usize {
+    return std.mem.indexOfScalar(type, @typeInfo(Tuple).@"struct".field_types, T);
+}
+
 pub fn shrinkOrClear(list: anytype, allocator: std.mem.Allocator, max_capacity: usize) void {
     if (list.capacity > max_capacity) {
         list.clearAndFree(allocator);

@@ -17,6 +17,7 @@ const next_mod = @import("next.zig");
 const Next = next_mod.Next;
 const RouteConfig = @import("router.zig").RouteConfig;
 const comptimeJoin = @import("../util.zig").comptimeJoin;
+const fieldIndexOfType = @import("../util.zig").fieldIndexOfType;
 const libuv_io = @import("../io/libuv.zig");
 
 const logger = std.log.scoped(.route);
@@ -177,6 +178,17 @@ fn bodyType(request: *const Request, comptime accepted: []const []const u8) ![]c
     return value;
 }
 
+/// `result` is what a schema's parse function returned.
+fn extractionOf(comptime T: type, result: anytype, issues: *Issues) !Extraction(T) {
+    switch (result) {
+        .ok => |v| return .{ .ok = v },
+        .invalid => |found| {
+            try issues.addAll(found);
+            return .invalid;
+        },
+    }
+}
+
 /// `T` is a plain struct or a schema-validator Schema.
 pub fn Path(comptime T: type) type {
     const S = FieldsSchemaOf(T, "Path");
@@ -185,14 +197,7 @@ pub fn Path(comptime T: type) type {
         pub const order = 1;
         pub const path_schema = S;
         pub fn extract(ctx: ExtractContext, issues: *Issues) !Extraction(S.Type) {
-            const arena = ctx.arena;
-            switch (try S.parseFieldsLeaky(arena, ctx.request.path_params.items())) {
-                .ok => |v| return .{ .ok = v },
-                .invalid => |found| {
-                    try issues.addAll(found);
-                    return .invalid;
-                },
-            }
+            return extractionOf(S.Type, try S.parseFieldsLeaky(ctx.arena, ctx.request.path_params.items()), issues);
         }
     });
 }
@@ -204,14 +209,7 @@ pub fn Query(comptime T: type) type {
         pub const location = "query_params";
         pub const order = 0;
         pub fn extract(ctx: ExtractContext, issues: *Issues) !Extraction(S.Type) {
-            const arena = ctx.arena;
-            switch (try S.parseFieldsLeaky(arena, ctx.request.query_params.items())) {
-                .ok => |v| return .{ .ok = v },
-                .invalid => |found| {
-                    try issues.addAll(found);
-                    return .invalid;
-                },
-            }
+            return extractionOf(S.Type, try S.parseFieldsLeaky(ctx.arena, ctx.request.query_params.items()), issues);
         }
     });
 }
@@ -243,14 +241,9 @@ pub fn Body(comptime T: type) type {
                 return .invalid;
             }
             _ = try bodyType(ctx.request, &.{json_media_type});
-            switch (try sv.parseJsonLeaky(B, arena, body)) {
-                .ok => |v| return .{ .ok = v },
-                .invalid => |found| {
-                    if (found[0].code == .invalid_json) issues.setMalformed();
-                    try issues.addAll(found);
-                    return .invalid;
-                },
-            }
+            const result = try sv.parseJsonLeaky(B, arena, body);
+            if (result == .invalid and result.invalid[0].code == .invalid_json) issues.setMalformed();
+            return extractionOf(B.Type, result, issues);
         }
     });
 }
@@ -418,14 +411,6 @@ fn respond(comptime P: type, result: P, request: *const Request, response: *Resp
     }
 }
 
-fn addAcceptHeader(request: *const Request, response: *Response, header: []const u8) !void {
-    switch (request.method) {
-        .POST => try response.addHeader("Accept-Post", header),
-        .PATCH => try response.addHeader("Accept-Patch", header),
-        else => {},
-    }
-}
-
 fn checkConcrete(comptime f: anytype, comptime where: []const u8) void {
     inline for (comptime paramTypes(f), 0..) |maybe_t, i| {
         if (maybe_t == null) @compileError(where ++ ": parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " is anytype or generic; handler parameters need concrete types");
@@ -586,10 +571,6 @@ fn checkInjected(comptime Injected: type, comptime RequestContext: type) void {
     }
 }
 
-fn injectedIndex(comptime Injected: type, comptime T: type) ?usize {
-    return std.mem.indexOfScalar(type, @typeInfo(Injected).@"struct".field_types, T);
-}
-
 pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
     comptime checkInjected(Injected, RequestContext);
     return struct {
@@ -605,7 +586,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             inline for (comptime paramTypes(Impl.extract)[2..], 2..) |maybe_t, i| {
                 const name = where ++ ": " ++ @typeName(Impl) ++ ".extract";
                 const T = maybe_t orelse @compileError(name ++ ": parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " is anytype or generic");
-                const k = comptime injectedIndex(Injected, T) orelse
+                const k = comptime fieldIndexOfType(Injected, T) orelse
                     @compileError(name ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T) ++ "; only injected values can follow *Issues: add one to the server's .Injected");
                 args[i] = injected(action)[k];
             }
@@ -615,11 +596,12 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
         /// Extracts what `f` takes and `store` doesn't hold yet. Fails with a 400 or 422 listing
         /// every issue when any of those extractors rejects the request.
         fn extractFor(comptime f: anytype, comptime where: []const u8, comptime types: []const type, store: *Store(types), action: Next) !void {
-            const response = next_mod.stateOf(action).response;
+            const state = next_mod.stateOf(action);
+            const response = state.response;
             const ctx: ExtractContext = .{
-                .request = next_mod.stateOf(action).request,
+                .request = state.request,
                 .arena = http_response.arenaAllocator(response),
-                .io = next_mod.stateOf(action).io,
+                .io = state.io,
             };
             var all: IssueList = .{ .arena = ctx.arena };
             var rejected = false;
@@ -635,7 +617,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 if (store[i] == .pending) {
                     const extraction = @call(.auto, Impl.extract, extractArgs(Impl, where, ctx, &issues, action)) catch |err| {
                         if (comptime @hasDecl(Impl, "accepted_header")) {
-                            if (err == error.UnsupportedMediaType) try addAcceptHeader(ctx.request, response, Impl.accepted_header);
+                            if (err == error.UnsupportedMediaType) try next_mod.addAcceptHeader(ctx.request, response, Impl.accepted_header);
                         }
                         return err;
                     };
@@ -662,6 +644,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             action: Next,
             io: std.Io,
         ) std.meta.ArgsTuple(FnType(f)) {
+            const state = next_mod.stateOf(action);
             var args: std.meta.ArgsTuple(FnType(f)) = undefined;
             inline for (comptime paramTypes(f), 0..) |maybe_t, i| {
                 const T = maybe_t.?;
@@ -675,15 +658,15 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 } else if (comptime T == std.Io) {
                     args[i] = io;
                 } else if (comptime T == *Request or T == *const Request) {
-                    args[i] = next_mod.stateOf(action).request;
+                    args[i] = state.request;
                 } else if (comptime T == *Response) {
-                    args[i] = next_mod.stateOf(action).response;
+                    args[i] = state.response;
                 } else if (comptime T == std.mem.Allocator) {
-                    args[i] = http_response.arenaAllocator(next_mod.stateOf(action).response);
-                } else if (comptime injectedIndex(Injected, T)) |k| {
+                    args[i] = http_response.arenaAllocator(state.response);
+                } else if (comptime fieldIndexOfType(Injected, T)) |k| {
                     args[i] = injected(action)[k];
                 } else if (comptime RequestContext != void and T == *RequestContext) {
-                    args[i] = @ptrCast(@alignCast(next_mod.stateOf(action).chain.request_context));
+                    args[i] = @ptrCast(@alignCast(state.chain.request_context));
                 } else if (comptime T == Next) {
                     if (is_handler) @compileError(where ++ ": only middlewares can take an Next, to call next");
                     args[i] = action;
@@ -726,11 +709,12 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 fn step(comptime k: usize) Next.Fn {
                     return struct {
                         fn run(action: Next) anyerror!void {
-                            const store: *S = @ptrCast(@alignCast(next_mod.stateOf(action).chain.extracted.?));
+                            const state = next_mod.stateOf(action);
+                            const store: *S = @ptrCast(@alignCast(state.chain.extracted.?));
                             if (k == middlewares.len) return finish(action, store);
                             const name = where ++ " middleware";
                             try extractFor(middlewares[k], name, types, store, action);
-                            var next = next_mod.stateOf(action).*;
+                            var next = state.*;
                             next.chain.endpoint = step(k + 1);
                             try Caller(middlewares[k]).call(argsFor(middlewares[k], name, false, types, store, next_mod.of(&next), next.io));
                         }
@@ -739,15 +723,16 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
 
                 fn finish(action: Next, store: *S) anyerror!void {
                     try extractFor(f, where, types, store, action);
-                    const offloaded = next_mod.stateOf(action).chain.config.offload;
-                    const io = if (offloaded) libuv_io.threadedIo(next_mod.stateOf(action).io) else next_mod.stateOf(action).io;
+                    const state = next_mod.stateOf(action);
+                    const offloaded = state.chain.config.offload;
+                    const io = if (offloaded) libuv_io.threadedIo(state.io) else state.io;
                     const args = argsFor(f, where, true, types, store, action, io);
                     const result = if (offloaded)
-                        try libuv_io.offload(next_mod.stateOf(action).io, Caller(f).call, .{args})
+                        try libuv_io.offload(state.io, Caller(f).call, .{args})
                     else
                         try Caller(f).call(args);
-                    try respond(Payload(f), result, next_mod.stateOf(action).request, next_mod.stateOf(action).response);
-                    try http_response.setDefaultContentType(next_mod.stateOf(action).response);
+                    try respond(Payload(f), result, state.request, state.response);
+                    try http_response.setDefaultContentType(state.response);
                 }
             }.run;
         }

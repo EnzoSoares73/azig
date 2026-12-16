@@ -40,16 +40,17 @@ pub const TcpSocket = struct {
     }
 
     pub fn localAddress(s: *TcpSocket) net.IpAddress {
-        var storage: uv.struct_sockaddr_storage = undefined;
-        var len: c_int = @sizeOf(uv.struct_sockaddr_storage);
-        if (uv.uv_tcp_getsockname(&s.tcp, @ptrCast(&storage), &len) != 0) return .{ .ip4 = .loopback(0) };
-        return Io.Threaded.addressFromPosix(@ptrCast(@alignCast(&storage)));
+        return s.addressFrom(uv.uv_tcp_getsockname);
     }
 
     pub fn peerAddress(s: *TcpSocket) net.IpAddress {
+        return s.addressFrom(uv.uv_tcp_getpeername);
+    }
+
+    fn addressFrom(s: *TcpSocket, comptime getName: anytype) net.IpAddress {
         var storage: uv.struct_sockaddr_storage = undefined;
         var len: c_int = @sizeOf(uv.struct_sockaddr_storage);
-        if (uv.uv_tcp_getpeername(&s.tcp, @ptrCast(&storage), &len) != 0) return .{ .ip4 = .loopback(0) };
+        if (getName(&s.tcp, @ptrCast(&storage), &len) != 0) return .{ .ip4 = .loopback(0) };
         return Io.Threaded.addressFromPosix(@ptrCast(@alignCast(&storage)));
     }
 
@@ -68,8 +69,7 @@ pub const TcpSocket = struct {
     pub fn onConnect(req: [*c]uv.uv_connect_t, status: c_int) callconv(.c) void {
         const op: *ConnectOp = @ptrCast(@alignCast(req.*.data));
         op.status = status;
-        op.fiber.lio.wake(op.fiber, .normal);
-        op.fiber.lio.drain();
+        resumeNow(op.fiber);
     }
 
     pub fn onAlloc(handle: [*c]uv.uv_handle_t, _: usize, buf: [*c]uv.uv_buf_t) callconv(.c) void {
@@ -88,17 +88,21 @@ pub const TcpSocket = struct {
         s.read_op = null;
         _ = uv.uv_read_stop(handle);
         op.result = nread;
-        s.lio.wake(op.fiber, .normal);
-        s.lio.drain();
+        resumeNow(op.fiber);
     }
 
     pub fn onWrite(req: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
         const op: *WriteOp = @ptrCast(@alignCast(req.*.data));
         op.status = status;
-        op.fiber.lio.wake(op.fiber, .normal);
-        op.fiber.lio.drain();
+        resumeNow(op.fiber);
     }
 };
+
+/// Runs `fiber` before the calling libuv callback returns.
+fn resumeNow(fiber: *Fiber) void {
+    fiber.lio.wake(fiber, .normal);
+    fiber.lio.drain();
+}
 
 pub const LookupOp = struct {
     req: uv.uv_getaddrinfo_t = undefined,
@@ -110,8 +114,7 @@ pub const LookupOp = struct {
         const op: *LookupOp = @ptrCast(@alignCast(req.*.data));
         op.status = status;
         op.res = res;
-        op.fiber.lio.wake(op.fiber, .normal);
-        op.fiber.lio.drain();
+        resumeNow(op.fiber);
     }
 };
 

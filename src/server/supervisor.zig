@@ -119,9 +119,7 @@ pub fn Supervisor(comptime internals: anytype) type {
             stop_signal.data = sup;
             _ = try internals.watchStopSignals(self, loop, &sup.interrupt_signal, &sup.terminate_signal, internals.onInterrupt);
 
-            internals.lock(self);
-            self.bound_port = port;
-            internals.unlock(self);
+            internals.setBoundPort(self, port);
             internals.publishStopSignal(self, &sup.stop_signal, &stop_signal);
             defer internals.unpublishStopSignal(self, &sup.stop_signal);
 

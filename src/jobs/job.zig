@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 pub const Scope = @import("scheduler.zig").Scope;
+const fieldIndexOfType = @import("../util.zig").fieldIndexOfType;
 
 /// A job of a server whose injected values are `Injected`; make one with `every`.
 pub fn Job(comptime Injected: type) type {
@@ -49,7 +50,7 @@ pub fn Job(comptime Injected: type) type {
                             io
                         else if (T == Allocator)
                             arena
-                        else if (comptime injectedIndex(T)) |k|
+                        else if (comptime fieldIndexOfType(Injected, T)) |k|
                             injected[k]
                         else
                             @compileError(where ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T) ++ "; jobs take std.Io, std.mem.Allocator and the server's injected values");
@@ -57,10 +58,6 @@ pub fn Job(comptime Injected: type) type {
                     return @call(.auto, f, args);
                 }
             };
-        }
-
-        fn injectedIndex(comptime T: type) ?usize {
-            return std.mem.indexOfScalar(type, @typeInfo(Injected).@"struct".field_types, T);
         }
     };
 }

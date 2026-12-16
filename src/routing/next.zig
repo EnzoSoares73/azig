@@ -56,35 +56,42 @@ pub const Chain = struct {
 /// `consumes` and `produces` are checked after the router's middlewares, before the route's own
 /// middlewares and handler.
 pub fn checkRoute(action: Next) !void {
-    if (stateOf(action).chain.config.consumes.len > 0) try checkContentType(action);
-    if (stateOf(action).chain.config.produces.len > 0) try negotiate(action);
+    const state = stateOf(action);
+    if (state.chain.config.consumes.len > 0) try checkContentType(state);
+    if (state.chain.config.produces.len > 0) try negotiate(state);
 }
 
-fn negotiate(action: Next) !void {
-    const produces = stateOf(action).chain.config.produces;
+fn negotiate(state: *const State) !void {
+    const produces = state.chain.config.produces;
     // Caches must not reuse a response for requests with another Accept.
-    if (produces.len > 1) try stateOf(action).response.addHeader("Vary", "Accept");
-    const i = negotiation.select(produces, stateOf(action).request.headers.getAll("Accept")) orelse
+    if (produces.len > 1) try state.response.addHeader("Vary", "Accept");
+    const i = negotiation.select(produces, state.request.headers.getAll("Accept")) orelse
         return HttpError.NotAcceptable;
-    try stateOf(action).response.setHeader("Content-Type", produces[i]);
+    try state.response.setHeader("Content-Type", produces[i]);
 }
 
-fn checkContentType(action: Next) !void {
-    const config = stateOf(action).chain.config;
-    const body = stateOf(action).request.body orelse return;
+fn checkContentType(state: *const State) !void {
+    const request = state.request;
+    const config = state.chain.config;
+    const body = request.body orelse return;
     if (body.len == 0) return;
-    const value = try http_request.bodyContentType(stateOf(action).request);
-    stateOf(action).request.content_type = negotiation.matchContentType(config.consumes, value) catch |err| switch (err) {
+    const value = try http_request.bodyContentType(request);
+    request.content_type = negotiation.matchContentType(config.consumes, value) catch |err| switch (err) {
         error.Malformed => return HttpError.BadRequest,
         error.Unsupported => {
-            switch (stateOf(action).request.method) {
-                .POST => try stateOf(action).response.addHeader("Accept-Post", config.consumes_header),
-                .PATCH => try stateOf(action).response.addHeader("Accept-Patch", config.consumes_header),
-                else => {},
-            }
+            try addAcceptHeader(request, state.response, config.consumes_header);
             return HttpError.UnsupportedMediaType;
         },
     };
+}
+
+/// Lists the media types a 415 would have accepted.
+pub fn addAcceptHeader(request: *const Request, response: *Response, accepted: []const u8) !void {
+    switch (request.method) {
+        .POST => try response.addHeader("Accept-Post", accepted),
+        .PATCH => try response.addHeader("Accept-Patch", accepted),
+        else => {},
+    }
 }
 
 const testing = std.testing;

@@ -34,6 +34,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const uv = @import("uv");
+const util = @import("../util.zig");
 const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
@@ -83,8 +84,7 @@ pub const Options = struct {
 
 /// Lets the loop handle pending I/O and run other tasks before the calling task continues.
 pub fn yield(io: Io) Io.Cancelable!void {
-    if (io.vtable != &Libuv.vtable) return io.checkCancel();
-    const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
+    const lio = Libuv.fromIo(io) orelse return io.checkCancel();
     const fiber = lio.current orelse return;
     try fiber.checkCancel();
 
@@ -103,8 +103,7 @@ pub fn yield(io: Io) Io.Cancelable!void {
 /// An `Io` that works from any thread, for code `offload` runs: the instance's own
 /// `std.Io.Threaded` when `io` is this module's, `io` itself otherwise.
 pub fn threadedIo(io: Io) Io {
-    if (io.vtable != &Libuv.vtable) return io;
-    const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
+    const lio = Libuv.fromIo(io) orelse return io;
     return lio.fallback.io();
 }
 
@@ -126,8 +125,7 @@ pub fn Offloaded(comptime Func: type) type {
 ///
 /// When `io` is not this module's `Io` or no pool is configured, `func` runs in place.
 pub fn offload(io: Io, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) Offloaded(@TypeOf(func)) {
-    if (io.vtable != &Libuv.vtable) return @call(.auto, func, args);
-    const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
+    const lio = Libuv.fromIo(io) orelse return @call(.auto, func, args);
     const pool = lio.options.offload_pool orelse return @call(.auto, func, args);
     const fiber = lio.current orelse return @call(.auto, func, args);
     try fiber.checkCancel();
@@ -295,6 +293,15 @@ pub const Libuv = struct {
 
     pub fn io(lio: *Libuv) Io {
         return .{ .userdata = lio, .vtable = &vtable };
+    }
+
+    /// The instance behind `io_`, or null when it is another `Io`.
+    fn fromIo(io_: Io) ?*Libuv {
+        return if (io_.vtable == &vtable) fromUserdata(io_.userdata) else null;
+    }
+
+    fn fromUserdata(userdata: ?*anyopaque) *Libuv {
+        return @ptrCast(@alignCast(userdata));
     }
 
     /// Starts `start(arg)` as a task. Once it returns, `finish(arg)` runs on the loop's own
@@ -515,12 +522,7 @@ pub const Libuv = struct {
     }
 
     fn startTimer(fiber: *Fiber, duration: Io.Duration) void {
-        const ns = duration.toNanoseconds();
-        const ms: u64 = if (ns <= 0) 0 else @intCast(@min(
-            @divFloor(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms),
-            std.math.maxInt(u64),
-        ));
-        _ = uv.uv_timer_start(&fiber.timer, onTimer, ms, 0);
+        _ = uv.uv_timer_start(&fiber.timer, onTimer, util.milliseconds(duration), 0);
         fiber.timer_active = true;
     }
 
@@ -749,34 +751,38 @@ pub const Libuv = struct {
         return @as(Result, uvError(Io.Operation.NetRead.Error, @intCast(n)));
     }
 
+    const WriteBuffers = struct {
+        items: [max_write_buffers]uv.uv_buf_t = undefined,
+        count: c_uint = 0,
+        total: usize = 0,
+
+        /// Ignores `bytes` once `items` is full.
+        fn add(b: *WriteBuffers, bytes: []const u8) void {
+            if (bytes.len == 0 or b.count == b.items.len) return;
+            const len: c_uint = @intCast(@min(bytes.len, std.math.maxInt(c_uint)));
+            b.items[b.count] = uv.uv_buf_init(@constCast(bytes.ptr), len);
+            b.count += 1;
+            b.total += len;
+        }
+    };
+
     fn tcpWrite(lio: *Libuv, s: *TcpSocket, o: Io.Operation.NetWrite) Io.Cancelable!Io.Operation.NetWrite.Result {
         const Result = Io.Operation.NetWrite.Result;
-        var bufs: [max_write_buffers]uv.uv_buf_t = undefined;
-        var count: usize = 0;
-        var total: usize = 0;
-        const Add = struct {
-            fn add(b: *[max_write_buffers]uv.uv_buf_t, c: *usize, t: *usize, bytes: []const u8) void {
-                if (bytes.len == 0 or c.* == b.len) return;
-                const len: c_uint = @intCast(@min(bytes.len, std.math.maxInt(c_uint)));
-                b[c.*] = uv.uv_buf_init(@constCast(bytes.ptr), len);
-                c.* += 1;
-                t.* += len;
-            }
-        };
-        Add.add(&bufs, &count, &total, o.header);
+        var bufs: WriteBuffers = .{};
+        bufs.add(o.header);
         if (o.data.len > 0) {
-            for (o.data[0 .. o.data.len - 1]) |bytes| Add.add(&bufs, &count, &total, bytes);
+            for (o.data[0 .. o.data.len - 1]) |bytes| bufs.add(bytes);
             const last = o.data[o.data.len - 1];
             // Writing fewer bytes than asked is allowed: the caller writes the rest later.
             if (last.len > 0) for (0..o.splat) |_| {
-                if (count == bufs.len) break;
-                Add.add(&bufs, &count, &total, last);
+                if (bufs.count == bufs.items.len) break;
+                bufs.add(last);
             };
         }
-        if (total == 0) return 0;
+        if (bufs.total == 0) return 0;
 
         // Most writes complete right away, without suspending.
-        const tried = uv.uv_try_write(s.stream(), &bufs, @intCast(count));
+        const tried = uv.uv_try_write(s.stream(), &bufs.items, bufs.count);
         if (tried > 0) return @as(usize, @intCast(tried));
         if (tried < 0 and tried != uv.UV_EAGAIN and tried != uv.UV_ENOSYS) {
             return @as(Result, uvError(Io.Operation.NetWrite.Error, tried));
@@ -785,13 +791,13 @@ pub const Libuv = struct {
         const fiber = lio.currentFiber();
         var op: TcpSocket.WriteOp = .{ .fiber = fiber };
         op.req.data = &op;
-        const r = uv.uv_write(&op.req, s.stream(), &bufs, @intCast(count), TcpSocket.onWrite);
+        const r = uv.uv_write(&op.req, s.stream(), &bufs.items, bufs.count, TcpSocket.onWrite);
         if (r != 0) return @as(Result, uvError(Io.Operation.NetWrite.Error, r));
         // A write cannot be aborted (libuv uses the buffers until it completes), so this wait is
         // not a cancelation point. Closing the socket completes it with an error.
         while (op.status == null) _ = lio.suspendCurrent(.socket, false);
         if (op.status.? != 0) return @as(Result, uvError(Io.Operation.NetWrite.Error, op.status.?));
-        return total;
+        return bufs.total;
     }
 
     fn lookup(
@@ -878,14 +884,10 @@ pub const Libuv = struct {
             context_alignment: Alignment,
             start: *const fn (context: *const anyopaque, result: *anyopaque) void,
         ) ?*Io.AnyFuture {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
-            const fiber = lio.spawn(.future, context, context_alignment, result.len, result_alignment) catch {
+            return concurrent(userdata, result.len, result_alignment, context, context_alignment, start) catch {
                 start(context.ptr, result.ptr);
                 return null;
             };
-            fiber.start_future = start;
-            lio.schedule(fiber);
-            return @ptrCast(fiber);
         }
 
         pub fn concurrent(
@@ -896,7 +898,7 @@ pub const Libuv = struct {
             context_alignment: Alignment,
             start: *const fn (context: *const anyopaque, result: *anyopaque) void,
         ) Io.ConcurrentError!*Io.AnyFuture {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const fiber = lio.spawn(.future, context, context_alignment, result_len, result_alignment) catch
                 return error.ConcurrencyUnavailable;
             fiber.start_future = start;
@@ -906,7 +908,7 @@ pub const Libuv = struct {
 
         pub fn await(userdata: ?*anyopaque, any_future: *Io.AnyFuture, result: []u8, result_alignment: Alignment) void {
             _ = result_alignment;
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const target: *Fiber = @ptrCast(@alignCast(any_future));
 
             if (target.state != .finished) {
@@ -930,7 +932,7 @@ pub const Libuv = struct {
 
         pub fn cancel(userdata: ?*anyopaque, any_future: *Io.AnyFuture, result: []u8, result_alignment: Alignment) void {
             _ = result_alignment;
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const target: *Fiber = @ptrCast(@alignCast(any_future));
 
             if (target.state != .finished) {
@@ -950,11 +952,7 @@ pub const Libuv = struct {
             context_alignment: Alignment,
             start: *const fn (context: *const anyopaque) void,
         ) void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
-            const fiber = lio.spawn(.group, context, context_alignment, 0, .@"1") catch return start(context.ptr);
-            fiber.start_group = start;
-            lio.groupAdd(group, fiber);
-            lio.schedule(fiber);
+            groupConcurrent(userdata, group, context, context_alignment, start) catch start(context.ptr);
         }
 
         pub fn groupConcurrent(
@@ -964,7 +962,7 @@ pub const Libuv = struct {
             context_alignment: Alignment,
             start: *const fn (context: *const anyopaque) void,
         ) Io.ConcurrentError!void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const fiber = lio.spawn(.group, context, context_alignment, 0, .@"1") catch
                 return error.ConcurrencyUnavailable;
             fiber.start_group = start;
@@ -974,7 +972,7 @@ pub const Libuv = struct {
 
         pub fn groupAwait(userdata: ?*anyopaque, group: *Io.Group, token: *anyopaque) Io.Cancelable!void {
             _ = token;
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             if (groupHead(group) == null) {
                 group.token.store(null, .monotonic);
                 return;
@@ -993,7 +991,7 @@ pub const Libuv = struct {
 
         pub fn groupCancel(userdata: ?*anyopaque, group: *Io.Group, token: *anyopaque) void {
             _ = token;
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             if (groupHead(group) == null) {
                 group.token.store(null, .monotonic);
                 return;
@@ -1004,14 +1002,14 @@ pub const Libuv = struct {
         }
 
         pub fn recancel(userdata: ?*anyopaque) void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const fiber = lio.currentFiber();
             assert(fiber.cancel == .acknowledged); // called `recancel` but was not canceled
             fiber.cancel = .requested;
         }
 
         pub fn swapCancelProtection(userdata: ?*anyopaque, new: Io.CancelProtection) Io.CancelProtection {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const fiber = lio.current orelse return .unblocked;
             const old = fiber.protection;
             fiber.protection = new;
@@ -1019,23 +1017,23 @@ pub const Libuv = struct {
         }
 
         pub fn checkCancel(userdata: ?*anyopaque) Io.Cancelable!void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const fiber = lio.current orelse return;
             return fiber.checkCancel();
         }
 
         pub fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             return lio.futexWaitInner(ptr, expected, timeout, true);
         }
 
         pub fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             lio.futexWaitInner(ptr, expected, .none, false) catch unreachable;
         }
 
         pub fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             lio.assertLoopThread();
             const address = @intFromPtr(ptr);
             var woken: u32 = 0;
@@ -1052,7 +1050,7 @@ pub const Libuv = struct {
         }
 
         pub fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const fiber = lio.current orelse {
                 // Not in a task (e.g. setup code on the loop thread): block the thread.
                 return lio.fallback.io().vtable.sleep(lio.fallback.io().userdata, timeout);
@@ -1070,7 +1068,7 @@ pub const Libuv = struct {
         }
 
         pub fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             switch (operation) {
                 .net_read => |o| if (lio.findSocket(o.socket_handle)) |s| return .{ .net_read = try lio.tcpRead(s, o) },
                 .net_write => |o| if (lio.findSocket(o.socket_handle)) |s| return .{ .net_write = try lio.tcpWrite(s, o) },
@@ -1084,7 +1082,7 @@ pub const Libuv = struct {
             address: *const net.IpAddress,
             options: net.IpAddress.ListenOptions,
         ) net.IpAddress.ListenError!net.Socket {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             if (options.mode != .stream or options.protocol != .tcp) {
                 return Forward("netListenIp").call(userdata, .{ address, options });
             }
@@ -1110,7 +1108,7 @@ pub const Libuv = struct {
             server: net.Socket.Handle,
             options: net.Server.AcceptOptions,
         ) net.Server.AcceptError!net.Socket {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const s = lio.findSocket(server) orelse return Forward("netAccept").call(userdata, .{ server, options });
             const fiber = lio.currentFiber();
             try fiber.checkCancel();
@@ -1153,7 +1151,7 @@ pub const Libuv = struct {
             address: *const net.IpAddress,
             options: net.IpAddress.ConnectOptions,
         ) net.IpAddress.ConnectError!net.Socket {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             if (options.mode != .stream or (options.protocol orelse .tcp) != .tcp) {
                 return Forward("netConnectIp").call(userdata, .{ address, options });
             }
@@ -1204,7 +1202,7 @@ pub const Libuv = struct {
         }
 
         pub fn netClose(userdata: ?*anyopaque, sockets: []const net.Socket) void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             for (sockets) |*socket| {
                 if (lio.findSocket(socket.handle)) |s| {
                     lio.tcpClose(s);
@@ -1221,7 +1219,7 @@ pub const Libuv = struct {
             file_reader: *Io.File.Reader,
             limit: Io.Limit,
         ) net.Stream.Writer.WriteFileError!usize {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             // No zero-copy path for libuv sockets: the writer falls back to read + write.
             if (lio.findSocket(handle) != null) return error.Unimplemented;
             return Forward("netWriteFile").call(userdata, .{ handle, header, file_reader, limit });
@@ -1233,7 +1231,7 @@ pub const Libuv = struct {
             resolved: *Io.Queue(net.HostName.LookupResult),
             options: net.HostName.LookupOptions,
         ) net.HostName.LookupError!void {
-            const lio: *Libuv = @ptrCast(@alignCast(userdata));
+            const lio = fromUserdata(userdata);
             const fiber = lio.current orelse return Forward("netLookup").call(userdata, .{ host_name, resolved, options });
             defer resolved.close(lio.io());
             lio.lookup(fiber, host_name, resolved, options) catch |err| switch (err) {
@@ -1304,7 +1302,7 @@ pub const Libuv = struct {
 
         return struct {
             fn call(userdata: ?*anyopaque, args: anytype) R {
-                const lio: *Libuv = @ptrCast(@alignCast(userdata));
+                const lio = fromUserdata(userdata);
                 const fallback = lio.fallback.io();
                 const target = @field(fallback.vtable, name);
                 if (backend == .run_inline) return @call(.auto, target, .{fallback.userdata} ++ args);

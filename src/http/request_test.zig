@@ -7,38 +7,42 @@ const http_request = @import("request.zig");
 const Request = http_request.Request;
 const HttpError = @import("http_error.zig").HttpError;
 
+/// A parsed request and the bytes it points into.
+const Parsed = struct {
+    slot: http_request.Slot,
+    raw: []u8,
+
+    fn init(self: *Parsed, raw: []const u8) !void {
+        self.raw = try testing.allocator.dupe(u8, raw);
+        errdefer testing.allocator.free(self.raw);
+        self.slot = http_request.init(testing.allocator);
+        errdefer http_request.deinit(&self.slot);
+        try http_request.parseRequest(&self.slot.request, self.raw);
+    }
+
+    fn deinit(self: *Parsed) void {
+        http_request.deinit(&self.slot);
+        testing.allocator.free(self.raw);
+    }
+};
+
 test "Request initialization and cleanup" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-
-    try testing.expect(request.body == null);
-
-    http_request.deinit(&slot);
+    var slot = http_request.init(testing.allocator);
+    defer http_request.deinit(&slot);
+    try testing.expect(slot.request.body == null);
 }
 
 test "parse simple GET request" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-
     const request_raw: []const u8 =
         "GET /index.html HTTP/1.1\r\n" ++
         "host: example.com\r\n" ++
         "User-Agent: test-agent\r\n" ++
         "\r\n";
 
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
+    var parsed: Parsed = undefined;
+    try parsed.init(request_raw);
+    defer parsed.deinit();
+    const request = &parsed.slot.request;
 
     try testing.expectEqual(.GET, request.method);
     try testing.expectEqualStrings("/index.html", request.path);
@@ -47,19 +51,9 @@ test "parse simple GET request" {
 
     try testing.expectEqualStrings("example.com", request.headers.get("Host").?);
     try testing.expectEqualStrings("test-agent", request.headers.get("User-Agent").?);
-
-    http_request.deinit(&slot);
 }
 
 test "parse POST request with body" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-
     const request_raw =
         "POST /submit HTTP/1.1\r\n" ++
         "host: example.com\r\n" ++
@@ -68,9 +62,10 @@ test "parse POST request with body" {
         "\r\n" ++
         "{\"key\": \"value\"}";
 
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
+    var parsed: Parsed = undefined;
+    try parsed.init(request_raw);
+    defer parsed.deinit();
+    const request = &parsed.slot.request;
 
     try testing.expectEqual(.POST, request.method);
     try testing.expectEqualStrings("/submit", request.path);
@@ -85,19 +80,9 @@ test "parse POST request with body" {
     var lengths = request.headers.getAll("CONTENT-length");
     try testing.expectEqualStrings("18", lengths.next().?);
     try testing.expect(lengths.next() == null);
-
-    http_request.deinit(&slot);
 }
 
 test "header name capitalization" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
         "host: example.com\r\n" ++
@@ -106,44 +91,23 @@ test "header name capitalization" {
         "x-custom-header: value\r\n" ++
         "\r\n";
 
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
+    var parsed: Parsed = undefined;
+    try parsed.init(request_raw);
+    defer parsed.deinit();
+    const request = &parsed.slot.request;
 
     try testing.expect(request.headers.get("Content-Type") != null);
     try testing.expect(request.headers.get("User-Agent") != null);
     try testing.expect(request.headers.get("X-Custom-Header") != null);
-
-    http_request.deinit(&slot);
 }
 
 test "invalid request format" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-
-    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(request, try allocator.dupe(u8, "GET HTTP/1.1\r\n\r\n")));
-
-    try testing.expectError(HttpError.HttpVersionNotSupported, http_request.parseRequest(request, try allocator.dupe(u8, "GET /path HTTP/1\r\n\r\n")));
-
-    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(request, try allocator.dupe(u8, "GET /path HTTP/1.1\r\ninvalidheader\r\n\r\n")));
-
-    http_request.deinit(&slot);
+    try testing.expectError(HttpError.BadRequest, testParse("GET HTTP/1.1\r\n\r\n"));
+    try testing.expectError(HttpError.HttpVersionNotSupported, testParse("GET /path HTTP/1\r\n\r\n"));
+    try testing.expectError(HttpError.BadRequest, testParse("GET /path HTTP/1.1\r\ninvalidheader\r\n\r\n"));
 }
 
 test "request with multiple headers" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
         "Host: example.com\r\n" ++
@@ -152,61 +116,44 @@ test "request with multiple headers" {
         "Connection: keep-alive\r\n" ++
         "\r\n";
 
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
+    var parsed: Parsed = undefined;
+    try parsed.init(request_raw);
+    defer parsed.deinit();
+    const request = &parsed.slot.request;
 
     try testing.expectEqual(@as(usize, 4), request.headers.count());
     try testing.expectEqualStrings("example.com", request.headers.get("Host").?);
     try testing.expectEqualStrings("text/html", request.headers.get("Accept").?);
     try testing.expectEqualStrings("en-US", request.headers.get("Accept-Language").?);
     try testing.expectEqualStrings("keep-alive", request.headers.get("Connection").?);
-
-    http_request.deinit(&slot);
 }
 
 test "request with empty headers" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-
     const request_raw =
         "GET / HTTP/1.1\r\n" ++
         "host: example.com\r\n" ++
         "Empty-Header: \r\n" ++
         "\r\n";
 
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
+    var parsed: Parsed = undefined;
+    try parsed.init(request_raw);
+    defer parsed.deinit();
+    const request = &parsed.slot.request;
 
     try testing.expectEqual(@as(usize, 2), request.headers.count());
     try testing.expectEqualStrings("", request.headers.get("Empty-Header").?);
-
-    http_request.deinit(&slot);
 }
 
 test "request with query parameters" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-
     const request_raw =
         "GET /path?param1=value1&param2=value2&flag HTTP/1.1\r\n" ++
         "Host: example.com\r\n" ++
         "\r\n";
 
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
+    var parsed: Parsed = undefined;
+    try parsed.init(request_raw);
+    defer parsed.deinit();
+    const request = &parsed.slot.request;
 
     try testing.expectEqualStrings("/path", request.path);
 
@@ -214,8 +161,6 @@ test "request with query parameters" {
     try testing.expectEqualStrings("value1", request.query_params.get("param1").?);
     try testing.expectEqualStrings("value2", request.query_params.get("param2").?);
     try testing.expectEqualStrings("", request.query_params.get("flag").?);
-
-    http_request.deinit(&slot);
 }
 
 fn parseTargetForTest(request: *Request, buf: []u8, comptime target: []const u8) !void {
@@ -266,249 +211,42 @@ test "an encoded slash in the path is rejected, but not in the query" {
     try testing.expectEqualStrings("a/b", ok.query_params.get("p").?);
 }
 
-test "test basic chunked body parsing" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "POST /submit HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "7\r\n" ++
-        "Mozilla\r\n" ++
-        "9\r\n" ++
-        "Developer\r\n" ++
-        "7\r\n" ++
-        "Network\r\n" ++
-        "0\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try http_request.parseChunkedBody(request);
-
-    try testing.expectEqualStrings("MozillaDeveloperNetwork", request.body.?);
-}
-
-test "test with empty chunk in the middle" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "POST /submit HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "5\r\n" ++
-        "Hello\r\n" ++
-        "0\r\n" ++
-        "\r\n" ++
-        "5\r\n" ++
-        "World\r\n" ++
-        "0\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(request));
-}
-
-test "test with decimal chunk size" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "POST /submit HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "A\r\n" ++
-        "0123456789\r\n" ++
-        "0\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try http_request.parseChunkedBody(request);
-
-    try testing.expectEqualStrings("0123456789", request.body.?);
-}
-
-test "test with missing terminating chunk" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "POST /submit HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "5\r\n" ++
-        "Hello\r\n" ++
-        "5\r\n" ++
-        "World\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(request));
-}
-
-test "test with invalid chunk size" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "POST /submit HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "XYZ\r\n" ++
-        "Hello\r\n" ++
-        "0\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expectError(error.InvalidCharacter, http_request.parseChunkedBody(request));
-}
-
-test "test with chunk size too large (would go beyond end of body)" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "POST /submit HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "50\r\n" ++
-        "Hello\r\n" ++
-        "0\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(request));
-}
-
-test "test with missing CRLF after chunk data" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "POST /submit HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "5\r\n" ++
-        "Hello" ++
-        "0\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(request));
-}
-
-test "test with content after final chunk" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "POST /submit HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Transfer-Encoding: chunked\r\n" ++
-        "\r\n" ++
-        "5\r\n" ++
-        "Hello\r\n" ++
-        "0\r\n" ++
-        "\r\n" ++
-        "Extra content that shouldn't be here";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expectError(HttpError.BadRequest, http_request.parseChunkedBody(request));
+test "parseChunkedBody joins the chunks and rejects malformed bodies" {
+    const cases = [_]struct { []const u8, anyerror![]const u8 }{
+        .{ "7\r\nMozilla\r\n9\r\nDeveloper\r\n7\r\nNetwork\r\n0\r\n\r\n", "MozillaDeveloperNetwork" },
+        .{ "A\r\n0123456789\r\n0\r\n\r\n", "0123456789" },
+        // An empty chunk in the middle ends the body.
+        .{ "5\r\nHello\r\n0\r\n\r\n5\r\nWorld\r\n0\r\n\r\n", HttpError.BadRequest },
+        // No last chunk.
+        .{ "5\r\nHello\r\n5\r\nWorld\r\n", HttpError.BadRequest },
+        .{ "XYZ\r\nHello\r\n0\r\n\r\n", error.InvalidCharacter },
+        // The chunk size goes past the end of the body.
+        .{ "50\r\nHello\r\n0\r\n\r\n", HttpError.BadRequest },
+        // No CRLF after the chunk data.
+        .{ "5\r\nHello0\r\n\r\n", HttpError.BadRequest },
+        .{ "5\r\nHello\r\n0\r\n\r\nExtra content that shouldn't be here", HttpError.BadRequest },
+    };
+    for (cases) |case| {
+        const body, const expected = case;
+        errdefer std.debug.print("body: {s}\n", .{body});
+        const raw = try mem.concat(testing.allocator, u8, &.{ chunked_head, body });
+        defer testing.allocator.free(raw);
+        var parsed: Parsed = undefined;
+        try parsed.init(raw);
+        defer parsed.deinit();
+        const result = http_request.parseChunkedBody(&parsed.slot.request);
+        if (expected) |joined| {
+            try result;
+            try testing.expectEqualStrings(joined, parsed.slot.request.body.?);
+        } else |err| try testing.expectError(err, result);
+    }
 }
 
 fn testBodyLength(head: []const u8, data: []const u8) !?usize {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const mutable_head = try allocator.dupe(u8, head);
-    try http_request.parseRequest(request, mutable_head);
-
-    return http_request.bodyLength(request, data);
+    var parsed: Parsed = undefined;
+    try parsed.init(head);
+    defer parsed.deinit();
+    return http_request.bodyLength(&parsed.slot.request, data);
 }
 
 const content_length_head =
@@ -659,16 +397,9 @@ test "headLength edge cases" {
 }
 
 fn testParse(raw: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    try http_request.parseRequest(request, try allocator.dupe(u8, raw));
+    var parsed: Parsed = undefined;
+    try parsed.init(raw);
+    parsed.deinit();
 }
 
 test "parseRequest rejects duplicated framing and routing headers" {
@@ -678,17 +409,11 @@ test "parseRequest rejects duplicated framing and routing headers" {
 }
 
 test "parseRequest keeps every value of other repeated headers, in order" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
     const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nAccept: text/html\r\naccept: application/json\r\n\r\n";
-    try http_request.parseRequest(request, try allocator.dupe(u8, raw));
+    var parsed: Parsed = undefined;
+    try parsed.init(raw);
+    defer parsed.deinit();
+    const request = &parsed.slot.request;
 
     try testing.expectEqual(@as(usize, 3), request.headers.count());
     try testing.expectEqualStrings("text/html", request.headers.get("Accept").?);
@@ -706,144 +431,21 @@ test "parseRequest rejects invalid header names and line endings" {
     try testing.expectError(HttpError.BadRequest, testParse("GET / HTTP/1.1\r\nHost: example.com\rX-Other: 1\r\n\r\n"));
 }
 
-test "isKeepAlive with keep-alive header" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Connection: keep-alive\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expect(http_request.isKeepAlive(request));
-}
-
-test "isKeepAlive with close header" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Connection: close\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expect(!http_request.isKeepAlive(request));
-}
-
-test "isKeepAlive with no Connection header" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expect(http_request.isKeepAlive(request));
-}
-
-test "isKeepAlive with mixed case Connection header" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "Connection: Keep-Alive\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-
-    try testing.expect(http_request.isKeepAlive(request));
-}
-
-test "host validation with valid IP address" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: 192.168.1.1\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-}
-
-test "host validation with valid IP address and port" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: 192.168.1.1:8080\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-}
-
-test "host validation: ports and malformed hosts" {
+test "host validation" {
     const cases = [_]struct { []const u8, bool }{
+        .{ "example.com", true },
+        .{ "sub.example.com", true },
+        .{ "my-example-domain.com", true },
+        .{ "192.168.1.1", true },
+        .{ "192.168.1.1:8080", true },
         .{ "example.com:80", true },
         .{ "example.com.", true },
         .{ "[::1]", true },
         .{ "[::1]:8080", true },
         .{ "", false },
+        .{ "-example.com", false },
+        .{ "example-.com", false },
+        .{ "example!.com", false },
         .{ ":80", false },
         .{ "::1", false },
         .{ "[::1", false },
@@ -860,194 +462,32 @@ test "host validation: ports and malformed hosts" {
     };
     for (cases) |case| {
         const host, const valid = case;
-        var slot = http_request.init(testing.allocator);
-        defer http_request.deinit(&slot);
+        errdefer std.debug.print("host: {s}\n", .{host});
         const raw = try std.fmt.allocPrint(testing.allocator, "GET / HTTP/1.1\r\nHost: {s}\r\n\r\n", .{host});
         defer testing.allocator.free(raw);
-        const result = http_request.parseRequest(&slot.request, raw);
-        errdefer std.debug.print("host: {s}\n", .{host});
+        const result = testParse(raw);
         if (valid) try result else try testing.expectError(HttpError.BadRequest, result);
     }
 }
 
-test "host validation with valid domain name" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
+test "isKeepAlive follows the Connection header, and defaults to true" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "Connection: keep-alive\r\n", true },
+        .{ "Connection: Keep-Alive\r\n", true },
+        .{ "Connection: close\r\n", false },
+        .{ "", true },
+    };
+    inline for (cases) |case| {
+        const header, const expected = case;
+        var parsed: Parsed = undefined;
+        try parsed.init("GET / HTTP/1.1\r\nHost: example.com\r\n" ++ header ++ "\r\n");
+        defer parsed.deinit();
+        try testing.expectEqual(expected, http_request.isKeepAlive(&parsed.slot.request));
+    }
 }
 
-test "host validation with valid domain name and subdomain" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: sub.example.com\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-}
-
-test "host validation with valid domain name and port" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: example.com:8080\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-}
-
-test "host validation with domain containing hyphens" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: my-example-domain.com\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try http_request.parseRequest(request, mutable_request);
-}
-
-test "host validation with invalid domain starting with hyphen" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: -example.com\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(request, mutable_request));
-}
-
-test "host validation with invalid domain ending with hyphen" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: example-.com\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(request, mutable_request));
-}
-
-test "host validation with invalid domain containing invalid character" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: example!.com\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(request, mutable_request));
-}
-
-test "host validation with empty host" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "GET / HTTP/1.1\r\n" ++
-        "Host: \r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.BadRequest, http_request.parseRequest(request, mutable_request));
-}
-
-test "validate method function with invalid method" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var slot = http_request.init(allocator);
-
-    const request = &slot.request;
-    defer http_request.deinit(&slot);
-
-    const request_raw =
-        "INVALID / HTTP/1.1\r\n" ++
-        "Host: example.com\r\n" ++
-        "\r\n";
-
-    const mutable_request = try allocator.dupe(u8, request_raw);
-    defer allocator.free(mutable_request);
-    try testing.expectError(HttpError.MethodNotAllowed, http_request.parseRequest(request, mutable_request));
+test "an unknown method is rejected" {
+    try testing.expectError(HttpError.MethodNotAllowed, testParse("INVALID / HTTP/1.1\r\nHost: example.com\r\n\r\n"));
 }
 
 fn parseFormOf(arena: std.mem.Allocator, head_and_body: []const u8) !@import("form.zig").FormData {
