@@ -388,8 +388,9 @@ Middlewares are listed with `.of(.{ ... })`, on a router or in a handler's `on` 
 
 * **A router's middlewares** run for every route below it, before the route's parameters are
   validated, and for paths that match no route (`404`, `405`) too, except those that take
-  extractors, as such paths have no parameters to extract. Middlewares of nested routers
-  come after their parents' ones.
+  `azig.Path` or `azig.Body`, as there is no route to say what they hold. The same goes for
+  [custom extractors](#custom-extractors) whose `location` is `"path_params"` or `"body"`.
+  Middlewares of nested routers come after their parents' ones.
 * **A handler's own middlewares** run once the route's parameters, theirs and the handler's,
   have been [validated](#validation), so they never see an invalid request. Extractors they share
   with the handler are only parsed once.
@@ -468,6 +469,8 @@ middlewares run. When any fails, the request fails with a `400` listing every is
 {"title":"Bad Request","status":400,"errors":[{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
 ```
 
+* Every field an `azig.Path` requires must be a param of the route, or the build fails. This
+  includes the routes below a router whose middlewares take it.
 * A body that is not valid JSON is a `422`, and one with another `Content-Type` a `415`: a JSON
   `Body` sets the route's `consumes` to `application/json`.
 * A required part that is missing (no body, no header) is reported as `"is required"`. Take the

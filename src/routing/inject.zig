@@ -132,6 +132,7 @@ pub fn Path(comptime S: type) type {
     return Extractor(S.Type, struct {
         pub const location = "path_params";
         pub const order = 1;
+        pub const path_schema = S;
         pub fn extract(ctx: ExtractContext, issues: *Issues) !Extraction(S.Type) {
             const arena = ctx.arena;
             switch (try S.parseFieldsLeaky(arena, ctx.request.path_params.items())) {
@@ -422,11 +423,39 @@ fn slotOf(comptime params: []const type, comptime T: type) usize {
     unreachable;
 }
 
-/// Router middlewares that take extractors are left out of 404 and 405 responses, which
-/// have no route parameters to extract.
-pub fn takesExtractors(comptime f: anytype) bool {
+/// Whether `f` takes an extractor of path params or the body. Such router middlewares are left
+/// out of 404 and 405 responses: without a route there are no params, nor a body it accepts.
+pub fn needsRoute(comptime f: anytype) bool {
     for (paramTypes(f)) |maybe_t| {
-        if (maybe_t) |P| if (extractorOf(P) != null) return true;
+        const T = extractorOf(maybe_t orelse continue) orelse continue;
+        const Impl = ImplOf(T).?;
+        if (!@hasDecl(Impl, "location")) continue;
+        for ([_][]const u8{ "path_params", "body" }) |location| {
+            if (std.mem.eql(u8, Impl.location, location)) return true;
+        }
+    }
+    return false;
+}
+
+/// The first param a `Path` of `f` requires that `path`, a route's full path, does not have.
+pub fn missingPathParam(comptime f: anytype, comptime path: []const u8) ?[]const u8 {
+    for (paramTypes(f)) |maybe_t| {
+        const T = extractorOf(maybe_t orelse continue) orelse continue;
+        const Impl = ImplOf(T).?;
+        if (!@hasDecl(Impl, "path_schema")) continue;
+        const info = @typeInfo(Impl.path_schema.Type).@"struct";
+        for (info.field_names, info.field_attrs) |name, attrs| {
+            // Fields that are not required default to null.
+            if (attrs.default_value_ptr == null and !hasParam(path, name)) return name;
+        }
+    }
+    return null;
+}
+
+fn hasParam(comptime path: []const u8, comptime name: []const u8) bool {
+    var segments = std.mem.tokenizeScalar(u8, path, '/');
+    while (segments.next()) |segment| {
+        if (segment[0] == ':' and std.mem.eql(u8, segment[1..], name)) return true;
     }
     return false;
 }

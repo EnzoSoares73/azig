@@ -213,14 +213,14 @@ fn whereOf(comptime method: ?std.http.Method, comptime path: []const u8) []const
     return (if (method) |m| @tagName(m) else "ANY") ++ " " ++ path;
 }
 
-/// The middlewares of `m`, with their parameters filled; for misses, only those that take no
-/// extractors.
+/// The middlewares of `m`, with their parameters filled; for misses, only those that don't
+/// need a route.
 fn compileMiddlewares(comptime Injector: type, comptime m: Router.Middlewares, comptime for_miss: bool) []const MiddlewareFn {
     comptime {
         const fns = m.tuple();
         var out: []const MiddlewareFn = &.{};
         for (0..fns.len) |i| {
-            if (for_miss and inject.takesExtractors(fns[i])) continue;
+            if (for_miss and inject.needsRoute(fns[i])) continue;
             out = out ++ &[_]MiddlewareFn{Injector.middleware(fns[i])};
         }
         return out;
@@ -480,7 +480,7 @@ fn build(comptime Injector: type, comptime root: Router) []const CNode {
         // The root's middlewares cover every path, even outside a root `path`.
         nodes[0] = .{ .mount = compileMiddlewares(Injector, root.middlewares, true), .on_error = root.on_error orelse failure.problemJson };
         var count: u16 = 1;
-        insert(Injector, &nodes, &count, 0, root, &.{}, &.{}, .{});
+        insert(Injector, &nodes, &count, 0, root, &.{}, &.{}, &.{}, .{});
         checkShadowing(nodes[0..count], 0);
 
         var out: [count]CNode = undefined;
@@ -513,11 +513,13 @@ fn insert(
     comptime router: Router,
     comptime inherited: []const MiddlewareFn,
     comptime inherited_miss: []const MiddlewareFn,
+    comptime inherited_sources: []const Router.Middlewares,
     comptime inherited_config: RouteConfig,
 ) void {
     const at = descend(nodes, count, parent, router.path);
     const mws: []const MiddlewareFn = inherited ++ compileMiddlewares(Injector, router.middlewares, false);
     const miss_mws: []const MiddlewareFn = inherited_miss ++ compileMiddlewares(Injector, router.middlewares, true);
+    const sources = inherited_sources ++ &[_]Router.Middlewares{router.middlewares};
     const cfg = inherited_config.merge(.of(router));
     mount(&nodes[at], miss_mws, cfg.on_error orelse failure.problemJson, inherited_config.on_error orelse failure.problemJson);
 
@@ -529,6 +531,7 @@ fn insert(
             if (e.method == h.method)
                 @compileError("duplicate route: " ++ @tagName(h.method.?) ++ " " ++ n.path);
         }
+        checkPathParams(h, sources, n.path);
         const where = whereOf(h.method, h.path);
         const own = inject.configFor(h.function(), h.middlewares.tuple(), h.config, where);
         n.entries[n.entries_len] = .{
@@ -548,7 +551,21 @@ fn insert(
                 @compileError("routers with the same path under " ++ nodes[at].path ++ ": \"" ++
                     prev.path ++ "\" and \"" ++ r.path ++ "\"; merge them into one");
         }
-        insert(Injector, nodes, count, at, r, mws, miss_mws, cfg);
+        insert(Injector, nodes, count, at, r, mws, miss_mws, sources, cfg);
+    }
+}
+
+/// Every `Path` of a route must find its params in the route's path, or each request would fail.
+fn checkPathParams(comptime h: Router.Handler, comptime sources: []const Router.Middlewares, comptime path: []const u8) void {
+    const where = whereOf(h.method, path);
+    if (inject.missingPathParam(h.function(), path)) |name|
+        @compileError(where ++ ": the handler's Path needs a param :" ++ name ++ ", which the route does not have");
+    for (sources ++ &[_]Router.Middlewares{h.middlewares}) |m| {
+        const fns = m.tuple();
+        for (0..fns.len) |i| {
+            if (inject.missingPathParam(fns[i], path)) |name|
+                @compileError(where ++ ": a middleware's Path needs a param :" ++ name ++ ", which the route does not have");
+        }
     }
 }
 
@@ -1061,15 +1078,43 @@ fn pathMiddleware(_: inject.Path(@import("schema_validator").Schema(.{ .id = @im
     try action.run();
 }
 
-test "router: middlewares that take extractors do not run on 404 and 405" {
+fn headerMiddleware(_: inject.Header("X-User"), action: TestAction) anyerror!void {
+    try action.run();
+}
+
+test "router: on 404 and 405, only middlewares that take the path params or the body do not run" {
+    const sv = @import("schema_validator");
+    const S = struct {
+        fn body(_: ?inject.Body(sv.Schema(.{ .name = sv.String(.{}) }, .{})), action: TestAction) anyerror!void {
+            try action.run();
+        }
+    };
     const Routes = Compiled(@Tuple(&.{}), void, .{
-        .middlewares = .of(.{ testMiddleware, pathMiddleware }),
+        .middlewares = .of(.{ headerMiddleware, pathMiddleware, S.body }),
         .handlers = &.{.on(.GET, "/u/:id", cb(1), .{})},
     });
     var params: Params = .{};
-    try testing.expectEqual(@as(usize, 2), (try Routes.match(.GET, "/u/1", &params)).middlewares.len);
+    try testing.expectEqual(@as(usize, 3), (try Routes.match(.GET, "/u/1", &params)).middlewares.len);
     try testing.expectEqual(@as(usize, 1), Routes.miss("/nope").middlewares.len);
     try testing.expectEqual(@as(usize, 1), Routes.miss("/u/1").middlewares.len);
+}
+
+test "router: the params a Path requires are looked up in the route's path" {
+    const sv = @import("schema_validator");
+    const Ids = sv.Schema(.{
+        .id = sv.Number(u32, .{}),
+        .post = sv.Number(u32, .{ .required = false }),
+    }, .{});
+    const S = struct {
+        fn required(_: inject.Path(Ids)) void {}
+        fn optional(_: ?inject.Path(Ids)) void {}
+        fn none(_: inject.Query(Ids)) void {}
+    };
+    inline for (.{ S.required, S.optional }) |f| {
+        try testing.expectEqual(null, comptime inject.missingPathParam(f, "/users/:id"));
+        try testing.expectEqualStrings("id", comptime inject.missingPathParam(f, "/users/:user_id/id").?);
+    }
+    try testing.expectEqual(null, comptime inject.missingPathParam(S.none, "/users"));
 }
 
 test "router: consumes and produces are checked before the parameters" {

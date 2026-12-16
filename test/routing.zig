@@ -254,6 +254,35 @@ test "404 and 405 run the middlewares of the routers the path is under" {
     try testing.expectEqual(@as(u32, cases.len), guarded_requests.load(.monotonic));
 }
 
+fn requireAna(user: azig.Header("X-User"), next: Next) !void {
+    if (!mem.eql(u8, user.value, "ana")) return error.Unauthorized;
+    try next.run();
+}
+
+test "404 and 405 run router middlewares that take a header" {
+    const allocator = testing.allocator;
+    var server = azig.Server(.{}).init(allocator, .{
+        .middlewares = .of(.{requireAna}),
+        .handlers = &.{.on(.GET, "/users", routedUsers, .{})},
+    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "GET /nope", "", "HTTP/1.1 400 Bad Request\r\n" },
+        .{ "GET /nope", "X-User: eve\r\n", "HTTP/1.1 401 Unauthorized\r\n" },
+        .{ "DELETE /users", "X-User: eve\r\n", "HTTP/1.1 401 Unauthorized\r\n" },
+        .{ "GET /nope", "X-User: ana\r\n", "HTTP/1.1 404 Not Found\r\n" },
+        .{ "DELETE /users", "X-User: ana\r\n", "HTTP/1.1 405 Method Not Allowed\r\n" },
+    };
+    inline for (cases) |case| {
+        const received = try guardedRequest(allocator, running.port, case[0], case[1]);
+        defer allocator.free(received);
+        try testing.expectStringStartsWith(received, case[2]);
+    }
+}
+
 const sv = azig_lib.sv;
 const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
 const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1 }) }, .{});
