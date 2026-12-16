@@ -24,7 +24,8 @@ pub fn main(init: std.process.Init) !void {
     try azig.Server(.{}).run(init.gpa, router, .{});
 }
 
-/// A route's middlewares run once every parameter, theirs and the handler's, has been validated.
+/// Its own parameters are validated before it runs, and the handler's only after: user 1 is a 403
+/// whatever the body.
 fn notReserved(path: azig.Path(UserId), next: azig.Next) !void {
     if (path.id == 1) return error.Forbidden;
     try next.run();

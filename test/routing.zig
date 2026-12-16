@@ -340,7 +340,8 @@ test "injected handlers get the parameters they declare, validated" {
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "PUT /users/7 HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 14\r\n", "{\"name\":\"Ana\"}", "HTTP/1.1 200 OK\r\n" },
         .{ "PUT /users/0 HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 11\r\n", "{\"name\":\"\"}", "HTTP/1.1 400 Bad Request\r\n" },
-        .{ "PUT /users/13 HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 14\r\n", "{\"name\":\"Ana\"}", "HTTP/1.1 403 Forbidden\r\n" },
+        // Rejected by the middleware, before the invalid body is looked at.
+        .{ "PUT /users/13 HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 11\r\n", "{\"name\":\"\"}", "HTTP/1.1 403 Forbidden\r\n" },
         .{ "GET /users/7 HTTP/1.1\r\n", "", "HTTP/1.1 200 OK\r\n" },
         .{ "GET /me HTTP/1.1\r\nX-User: bo\r\n", "", "HTTP/1.1 200 OK\r\n" },
         .{ "GET /me HTTP/1.1\r\n", "", "HTTP/1.1 400 Bad Request\r\n" },
@@ -351,8 +352,8 @@ test "injected handlers get the parameters they declare, validated" {
     };
     const bodies = [_][]const u8{
         "\r\n\r\n7:Ana",
-        // Validated together, before the route's middleware runs.
-        "\r\n\r\n{\"title\":\"Bad Request\",\"status\":400,\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"},{\"location\":\"body\",\"path\":\"name\",\"message\":\"must be at least 1 character\"}]}",
+        // The route's middleware is validated first, on its own.
+        "\r\n\r\n{\"title\":\"Bad Request\",\"status\":400,\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"}]}",
         "\r\n\r\n",
         "\r\n\r\n{\"id\":7,\"name\":\"Ana\"}",
         "\r\n\r\nbo",

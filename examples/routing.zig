@@ -41,7 +41,7 @@ fn authenticate(request: *azig.Request, next: azig.Next) !void {
     try next.run();
 }
 
-/// Runs after the route's parameters are validated, for this route only.
+/// Runs for this route only, before the handler's parameters are validated.
 fn requireAdmin(user: azig.Header("X-User"), next: azig.Next) !void {
     if (!std.mem.eql(u8, user.value, "admin")) return error.Forbidden;
     try next.run();

@@ -334,7 +334,7 @@ what it handles in its [settings](#route-settings):
 | `consumes` | `Content-Type`       | `415`      | `request.content_type`          |
 | `produces` | `Accept`             | `406`      | the response's `Content-Type`   |
 
-Both run once the router's middlewares have, before the route's parameters are validated,
+Both run once the router's middlewares have, before the route's own middlewares and its handler,
 `consumes` first. A failed check stops the request there, so the handler only runs when both
 sides agree. Like every route setting, both are inherited by the
 routes below a router, and `&.{}` turns them off for a subtree.
@@ -386,14 +386,16 @@ fn logRequest(request: *azig.Request, response: *azig.Response, next: azig.Next)
 
 Middlewares are listed with `.of(.{ ... })`, on a router or in a handler's `on` options:
 
-* **A router's middlewares** run for every route below it, before the route's parameters are
-  validated, and for paths that match no route (`404`, `405`) too, except those that take
+* **A router's middlewares** run for every route below it, and for paths that match no route (`404`, `405`) too, except those that take
   `azig.Path` or `azig.Body`, as there is no route to say what they hold. The same goes for
   [custom extractors](#custom-extractors) whose `location` is `"path_params"` or `"body"`.
   Middlewares of nested routers come after their parents' ones.
-* **A handler's own middlewares** run once the route's parameters, theirs and the handler's,
-  have been [validated](#validation), so they never see an invalid request. Extractors they share
-  with the handler are only parsed once.
+* **A handler's own middlewares** run after the routers' ones, for that route only. Extractors they
+  share with each other or with the handler are only parsed once.
+
+The parameters of each middleware are [validated](#validation) just before it runs, and the
+handler's once every middleware has called `next.run()`. A middleware that checks permissions
+therefore answers before the rest of the request is validated.
 
 ```zig
 const router: azig.Router = .{
@@ -479,9 +481,9 @@ fn createUser(body: azig.Body(NewUser), db: *Db) !void {
 }
 ```
 
-Every extractor of a route, its handler's and its own middlewares', is checked before those
-middlewares run. When any fails, the request fails with a `400` listing every issue (see
-[Error responses](#error-responses)), and neither the middlewares nor the handler run:
+The extractors of a handler, or of a middleware, are all checked just before it runs. When any
+fails, it doesn't run, and the request fails with a `400` listing every issue they found (see
+[Error responses](#error-responses)):
 
 ```json
 {"title":"Bad Request","status":400,"errors":[{"location":"path_params","path":"id","message":"must be a number"},{"location":"body","path":"name","message":"must be at least 1 character"}]}
@@ -493,9 +495,8 @@ middlewares run. When any fails, the request fails with a `400` listing every is
   `Body` sets the route's `consumes` to `application/json`.
 * A required part that is missing (no body, no header) is reported as `"is required"`. Take the
   extractor as an optional to allow it: `?azig.Body(S)` and `?azig.Header(name)` are `null` then.
-* A [router's middlewares](#middlewares) run before validation; when they take extractors, they
-  check them themselves, and a failure answers before the route is reached.
-
+* [Middlewares](#middlewares) run before the handler's parameters are validated. Issues in what a
+  middleware takes are answered on their own, without the handler's.
 * Name a struct used by both a handler and its middlewares: two `struct { id: u32 }` written in place
   are different types, so each is parsed on its own, and a route takes only one type of `Body`.
 
@@ -565,8 +566,25 @@ fn createUser(body: azig.Body(NewUser), response: *azig.Response) !azig.Json(Use
 
 ### Forms
 
-`azig.Body` also takes an `azig.Form`. Text fields use schema-validator validators, and files use
-`azig.FormFile` (one file) or `azig.FormFiles` (several):
+`azig.Body` also takes an `azig.Form`, made from a plain struct. Files are `azig.File` (one file) or
+`[]const azig.File` (several) fields, and defaults and optionals work as in any
+[plain struct](#validation):
+
+```zig
+const Photo = struct {
+    title: []const u8,
+    tags: []const []const u8 = &.{},
+    photo: azig.File, // .filename, .content_type, .data
+    extras: []const azig.File = &.{},
+};
+
+fn addPhoto(form: azig.Body(azig.Form(Photo, .{})), response: *azig.Response) !void {
+    for (form.extras) |file| { ... }
+}
+```
+
+To add constraints, describe the fields instead: text fields with schema-validator validators, and
+files with `azig.FormFile` or `azig.FormFiles`:
 
 ```zig
 const Photo = azig.Form(.{

@@ -131,7 +131,8 @@ const EndpointFn = Next.Fn;
 /// context types they take.
 pub const Router = struct {
     path: []const u8 = "",
-    /// Run for every route below this router, before the route's parameters are validated.
+    /// Run for every route below this router, before the route's own middlewares. The parameters
+    /// of each are validated just before it runs.
     middlewares: Middlewares = .{},
     routes: []const Route = &.{},
     /// Nested routers, under this one's path.
@@ -193,7 +194,7 @@ pub const Router = struct {
 
         /// The route settings override the routers' for this route only; see `Router`.
         pub const Options = struct {
-            /// Run after the route's parameters, theirs included, are validated.
+            /// Run after the routers' middlewares, before the handler's parameters are validated.
             middlewares: Middlewares = .{},
             status: ?std.http.Status = null,
             produces: ?[]const []const u8 = null,
@@ -243,7 +244,7 @@ fn compileMiddlewares(comptime Injector: type, comptime m: Router.Middlewares, c
 /// A resolved route: its handler plus every middleware from the root down to it, in order.
 pub const Entry = struct {
     method: ?std.http.Method,
-    /// Runs after `middlewares`: validates the parameters, then runs the handler.
+    /// Runs after `middlewares`: the route's own middlewares, then the handler.
     endpoint: EndpointFn,
     middlewares: []const MiddlewareFn,
     allow: []const u8,

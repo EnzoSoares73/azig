@@ -1,6 +1,6 @@
-//! Fills handler and middleware parameters by type. A route validates the extractors of its
-//! handler and its own middlewares before those middlewares run, reporting every issue in one
-//! 400; router middlewares run earlier and extract their own.
+//! Fills handler and middleware parameters by type. The extractors of each middleware, and of the
+//! handler, are validated just before it runs, reporting all of its issues in one 400. A route's
+//! own middlewares and its handler share what they extract.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -25,7 +25,7 @@ const json_media_type = "application/json";
 const failure = @import("../http/failure.zig");
 const Issue = failure.Issue;
 
-/// Every issue found in a request, by all of its extractors.
+/// Every issue found by the extractors of one middleware or handler.
 const IssueList = struct {
     arena: std.mem.Allocator,
     list: std.ArrayList(Issue) = .empty,
@@ -167,7 +167,7 @@ fn readsText(comptime V: type) bool {
     return @hasDecl(V, "fromText") or @hasDecl(V, "fromTexts");
 }
 
-/// On a 415, `extractAll` sends the accepted types in `Accept-Post` or `Accept-Patch`.
+/// On a 415, `extractFor` sends the accepted types in `Accept-Post` or `Accept-Patch`.
 fn bodyType(request: *const Request, comptime accepted: []const []const u8) ![]const u8 {
     const value = try http_request.bodyContentType(request);
     _ = negotiation.matchContentType(accepted, value) catch |err| return switch (err) {
@@ -437,24 +437,17 @@ fn orderOf(comptime T: type) comptime_int {
     return if (@hasDecl(Impl, "order")) Impl.order else 4;
 }
 
-/// Each extractor once, optional only if every parameter taking it is, so `Path(S)` and
-/// `?Path(S)` share one extraction. Sorted by `order` so issues are listed the same way
-/// whatever the declaration order.
-fn extractorParams(comptime f: anytype, comptime middlewares: anytype) []const type {
+/// Each extractor once, so `Path(S)` and `?Path(S)` share one extraction. Sorted by `order` so
+/// issues are listed the same way whatever the declaration order.
+fn extractorTypes(comptime f: anytype, comptime middlewares: anytype) []const type {
     comptime {
-        var all: []const type = &.{};
+        var distinct: []const type = &.{};
         for (0..middlewares.len + 1) |i| {
             const params = if (i == 0) paramTypes(f) else paramTypes(middlewares[i - 1]);
             for (params) |maybe_t| {
-                if (maybe_t) |P| if (extractorOf(P) != null) {
-                    all = all ++ &[_]type{P};
-                };
+                const T = extractorOf(maybe_t orelse continue) orelse continue;
+                if (std.mem.indexOfScalar(type, distinct, T) == null) distinct = distinct ++ &[_]type{T};
             }
-        }
-        var distinct: []const type = &.{};
-        for (all) |P| {
-            const T = extractorOf(P).?;
-            if (std.mem.indexOfScalar(type, distinct, T) == null) distinct = distinct ++ &[_]type{T};
         }
         var sorted = distinct[0..distinct.len].*;
         for (0..sorted.len) |i| {
@@ -463,20 +456,19 @@ fn extractorParams(comptime f: anytype, comptime middlewares: anytype) []const t
                 std.mem.swap(type, &sorted[j - 1], &sorted[j]);
             }
         }
-        var out: [sorted.len]type = undefined;
-        for (sorted, 0..) |T, i| {
-            out[i] = if (std.mem.indexOfScalar(type, all, T) != null) T else ?T;
-        }
-        const final = out;
+        const final = sorted;
         return &final;
     }
 }
 
-fn slotOf(comptime params: []const type, comptime T: type) usize {
-    for (params, 0..) |P, i| {
-        if (extractorOf(P).? == T) return i;
+/// How `f` takes the extractor `T`: required when any of its parameters is.
+fn useOf(comptime f: anytype, comptime T: type) enum { none, optional, required } {
+    comptime {
+        const params = paramTypes(f);
+        if (std.mem.indexOfScalar(?type, params, T) != null) return .required;
+        if (std.mem.indexOfScalar(?type, params, ?T) != null) return .optional;
+        return .none;
     }
-    unreachable;
 }
 
 /// Whether `f` takes an extractor of path params or the body. Such router middlewares are left
@@ -517,8 +509,24 @@ fn hasParam(comptime path: []const u8, comptime name: []const u8) bool {
     return false;
 }
 
-fn Store(comptime params: []const type) type {
-    return @Tuple(params);
+/// What became of one extractor of a request.
+fn Extracted(comptime T: type) type {
+    return union(enum) { pending, missing, value: T };
+}
+
+/// An `Extracted` per extractor, shared by the functions that take them.
+fn Store(comptime types: []const type) type {
+    comptime {
+        var slots: [types.len]type = undefined;
+        for (types, &slots) |T, *slot| slot.* = Extracted(T);
+        return @Tuple(&slots);
+    }
+}
+
+fn emptyStore(comptime types: []const type) Store(types) {
+    var store: Store(types) = undefined;
+    inline for (0..types.len) |i| store[i] = .pending;
+    return store;
 }
 
 /// A Body sets `consumes` (an explicit one may only narrow it); a Json return sets `produces`.
@@ -526,8 +534,8 @@ pub fn configFor(comptime f: anytype, comptime middlewares: anytype, comptime co
     comptime {
         var out = config;
         var body: ?type = null;
-        for (extractorParams(f, middlewares)) |P| {
-            const Impl = ImplOf(extractorOf(P).?).?;
+        for (extractorTypes(f, middlewares)) |T| {
+            const Impl = ImplOf(T).?;
             if (!@hasDecl(Impl, "body_schema")) continue;
             if (body != null and body.? != Impl.body_schema) @compileError(where ++ ": takes more than one Body");
             body = Impl.body_schema;
@@ -604,8 +612,9 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             return args;
         }
 
-        /// Fails with a 400 or 422 listing every issue when any extractor rejects the request.
-        fn extractAll(comptime params: []const type, comptime where: []const u8, store: *Store(params), action: Next) !void {
+        /// Extracts what `f` takes and `store` doesn't hold yet. Fails with a 400 or 422 listing
+        /// every issue when any of those extractors rejects the request.
+        fn extractFor(comptime f: anytype, comptime where: []const u8, comptime types: []const type, store: *Store(types), action: Next) !void {
             const response = next_mod.stateOf(action).response;
             const ctx: ExtractContext = .{
                 .request = next_mod.stateOf(action).request,
@@ -614,29 +623,31 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             };
             var all: IssueList = .{ .arena = ctx.arena };
             var rejected = false;
-            inline for (params, 0..) |P, i| {
-                const T = comptime extractorOf(P).?;
+            inline for (types, 0..) |T, i| {
+                const use = comptime useOf(f, T);
+                if (use == .none) continue;
                 const Impl = comptime ImplOf(T).?;
                 var issues: Issues = .{
                     .all = &all,
                     .location = if (@hasDecl(Impl, "location")) Impl.location else "request",
                     .path = if (@hasDecl(Impl, "path")) Impl.path else "",
                 };
-                const extraction = @call(.auto, Impl.extract, extractArgs(Impl, where, ctx, &issues, action)) catch |err| {
-                    if (comptime @hasDecl(Impl, "accepted_header")) {
-                        if (err == error.UnsupportedMediaType) try addAcceptHeader(ctx.request, response, Impl.accepted_header);
+                if (store[i] == .pending) {
+                    const extraction = @call(.auto, Impl.extract, extractArgs(Impl, where, ctx, &issues, action)) catch |err| {
+                        if (comptime @hasDecl(Impl, "accepted_header")) {
+                            if (err == error.UnsupportedMediaType) try addAcceptHeader(ctx.request, response, Impl.accepted_header);
+                        }
+                        return err;
+                    };
+                    switch (extraction) {
+                        .ok => |v| store[i] = .{ .value = if (comptime Impl == T) v else wrap(T, v) },
+                        .missing => store[i] = .missing,
+                        .invalid => rejected = true,
                     }
-                    return err;
-                };
-                switch (extraction) {
-                    .ok => |v| store[i] = if (comptime Impl == T) v else wrap(T, v),
-                    .missing => if (comptime @typeInfo(P) == .optional) {
-                        store[i] = null;
-                    } else {
-                        try issues.add("is required");
-                        rejected = true;
-                    },
-                    .invalid => rejected = true,
+                }
+                if (use == .required and store[i] == .missing) {
+                    try issues.add("is required");
+                    rejected = true;
                 }
             }
             if (rejected) return all.reject(response);
@@ -646,8 +657,8 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             comptime f: anytype,
             comptime where: []const u8,
             comptime is_handler: bool,
-            comptime params: []const type,
-            store: *const Store(params),
+            comptime types: []const type,
+            store: *const Store(types),
             action: Next,
             io: std.Io,
         ) std.meta.ArgsTuple(FnType(f)) {
@@ -655,7 +666,12 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             inline for (comptime paramTypes(f), 0..) |maybe_t, i| {
                 const T = maybe_t.?;
                 if (comptime extractorOf(T)) |E| {
-                    args[i] = store[comptime slotOf(params, E)];
+                    const extracted = store[comptime std.mem.indexOfScalar(type, types, E).?];
+                    args[i] = if (comptime T == E) extracted.value else switch (extracted) {
+                        .value => |v| v,
+                        .missing => null,
+                        .pending => unreachable,
+                    };
                 } else if (comptime T == std.Io) {
                     args[i] = io;
                 } else if (comptime T == *Request or T == *const Request) {
@@ -694,13 +710,12 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 comptime checkReturn(middlewares[k], where ++ " middleware", false);
             }
             return struct {
-                const params = extractorParams(f, middlewares);
-                const S = Store(params);
+                const types = extractorTypes(f, middlewares);
+                const S = Store(types);
 
                 fn run(action: Next) anyerror!void {
                     try next_mod.checkRoute(action);
-                    var store: S = undefined;
-                    try extractAll(params, where, &store, action);
+                    var store = emptyStore(types);
                     var inner = next_mod.stateOf(action).*;
                     inner.chain.middleware_list = &.{};
                     inner.chain.index = 0;
@@ -711,19 +726,22 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 fn step(comptime k: usize) Next.Fn {
                     return struct {
                         fn run(action: Next) anyerror!void {
-                            const store: *const S = @ptrCast(@alignCast(next_mod.stateOf(action).chain.extracted.?));
+                            const store: *S = @ptrCast(@alignCast(next_mod.stateOf(action).chain.extracted.?));
                             if (k == middlewares.len) return finish(action, store);
+                            const name = where ++ " middleware";
+                            try extractFor(middlewares[k], name, types, store, action);
                             var next = next_mod.stateOf(action).*;
                             next.chain.endpoint = step(k + 1);
-                            try Caller(middlewares[k]).call(argsFor(middlewares[k], where ++ " middleware", false, params, store, next_mod.of(&next), next.io));
+                            try Caller(middlewares[k]).call(argsFor(middlewares[k], name, false, types, store, next_mod.of(&next), next.io));
                         }
                     }.run;
                 }
 
-                fn finish(action: Next, store: *const S) anyerror!void {
+                fn finish(action: Next, store: *S) anyerror!void {
+                    try extractFor(f, where, types, store, action);
                     const offloaded = next_mod.stateOf(action).chain.config.offload;
                     const io = if (offloaded) libuv_io.threadedIo(next_mod.stateOf(action).io) else next_mod.stateOf(action).io;
-                    const args = argsFor(f, where, true, params, store, action, io);
+                    const args = argsFor(f, where, true, types, store, action, io);
                     const result = if (offloaded)
                         try libuv_io.offload(next_mod.stateOf(action).io, Caller(f).call, .{args})
                     else
@@ -740,12 +758,12 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             comptime checkConcrete(f, where);
             comptime checkReturn(f, where, false);
             return struct {
-                const params = extractorParams(f, .{});
+                const types = extractorTypes(f, .{});
 
                 fn run(next: Next) anyerror!void {
-                    var store: Store(params) = undefined;
-                    try extractAll(params, where, &store, next);
-                    try Caller(f).call(argsFor(f, where, false, params, &store, next, next_mod.stateOf(next).io));
+                    var store = emptyStore(types);
+                    try extractFor(f, where, types, &store, next);
+                    try Caller(f).call(argsFor(f, where, false, types, &store, next, next_mod.stateOf(next).io));
                 }
             }.run;
         }
@@ -866,17 +884,37 @@ test "valid input reaches the route's middlewares, then the handler" {
     try testing.expectEqual(200, @backingInt(h.response.status));
 }
 
-test "every invalid part is reported in one 400, before the route's middlewares run" {
+test "every invalid part a handler takes is reported in one 400" {
     var h: Harness = undefined;
-    try Rename.run(&h, "PUT /users/0?page=x HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "0", "{\"name\": \"too long\"}");
+    try Rename.run(&h, "PUT /users/7?page=x HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "7", "{\"name\": \"too long\"}");
     defer h.deinit();
     try testing.expect(Rename.seen == null);
-    try testing.expect(!Rename.seen_by_middleware);
+    try testing.expect(Rename.seen_by_middleware);
     try testing.expectEqual(400, @backingInt(h.response.status));
     try testing.expectEqualStrings("application/problem+json", h.response.headers.get("Content-Type").?);
     try testing.expectEqualStrings(
-        \\{"title":"Bad Request","status":400,"errors":[{"location":"query_params","path":"q","message":"is required"},{"location":"query_params","path":"page","message":"must be a number"},{"location":"path_params","path":"id","message":"must be at least 1"},{"location":"body","path":"name","message":"must be at most 5 characters"}]}
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"query_params","path":"q","message":"is required"},{"location":"query_params","path":"page","message":"must be a number"},{"location":"body","path":"name","message":"must be at most 5 characters"}]}
     , h.response.body.?);
+}
+
+test "a route middleware's parameters are validated before it runs, and the handler's only after" {
+    var h: Harness = undefined;
+    try Rename.run(&h, json_put, "0", "{\"name\": \"too long\"}");
+    try testing.expect(!Rename.seen_by_middleware);
+    try testing.expectEqualStrings(
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"path_params","path":"id","message":"must be at least 1"}]}
+    , h.response.body.?);
+    h.deinit();
+
+    const S = struct {
+        fn deny(_: Next) !void {
+            return error.Forbidden;
+        }
+        fn handler(_: Body(NewName)) void {}
+    };
+    try h.run(TestInjector.endpoint(S.handler, .{S.deny}, "PUT /u"), json_put, null, "{\"name\": \"too long\"}");
+    defer h.deinit();
+    try testing.expectEqual(error.Forbidden, h.failed.?);
 }
 
 test "malformed JSON is a 422, even with other issues" {
@@ -888,10 +926,10 @@ test "malformed JSON is a 422, even with other issues" {
     , h.response.body.?);
     h.deinit();
 
-    try Rename.run(&h, "PUT /users/0 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "0", "{");
+    try Rename.run(&h, "PUT /users/7 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", "7", "{");
     defer h.deinit();
     try testing.expectEqual(422, @backingInt(h.response.status));
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, h.response.body.?, "\"location\""));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, h.response.body.?, "\"location\""));
 }
 
 test "valid JSON of the wrong shape is a 400" {
@@ -982,7 +1020,7 @@ test "extractors and Json take plain structs" {
     {
         var h: Harness = undefined;
         defer h.deinit();
-        try h.run(endpoint, raw, "x", "{\"role\": \"root\"}");
+        try h.run(TestInjector.endpoint(S.handler, .{}, "PUT /users/:id"), raw, "x", "{\"role\": \"root\"}");
         try testing.expectEqual(error.BadRequest, h.failed.?);
         try testing.expectEqualStrings("{\"title\":\"Bad Request\",\"status\":400,\"errors\":[" ++
             "{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be a number\"}," ++
@@ -1351,6 +1389,22 @@ test "a form body reaches the handler" {
     try testing.expectEqual(200, @backingInt(h.response.status));
 }
 
+test "a plain struct form reaches the handler, and unwraps to the struct" {
+    const Photo = struct { title: []const u8, photo: form_schema.File, extras: []const form_schema.File = &.{} };
+    const S = struct {
+        var got: ?Photo = null;
+        fn handler(form: Body(form_schema.Form(Photo, .{}))) void {
+            got = unwrap(form);
+        }
+    };
+    var h: Harness = undefined;
+    defer h.deinit();
+    try h.run(TestInjector.endpoint(S.handler, .{}, "POST /upload"), form_head, null, form_body);
+    try testing.expectEqualStrings("Beach", S.got.?.title);
+    try testing.expectEqualStrings("PNG", S.got.?.photo.data);
+    try testing.expectEqual(0, S.got.?.extras.len);
+}
+
 test "an invalid form is a 400 and a malformed one a 422" {
     var h: Harness = undefined;
     try Upload.run(&h, form_head, "--B\r\nContent-Disposition: form-data; name=\"photo\"\r\n\r\ntext\r\n--B--");
@@ -1441,7 +1495,42 @@ test "custom extractors" {
     , h.response.body.?);
 }
 
-test "an extractor taken required and optional is extracted once" {
+test "middlewares and the handler share one extraction, required or not" {
+    const Token = struct {
+        var extractions: u32 = 0;
+        pub const location = "headers";
+        pub const path = "X-Token";
+        pub fn extract(ctx: ExtractContext, _: *Issues) !Extraction(@This()) {
+            extractions += 1;
+            return if (ctx.request.headers.get("X-Token") == null) .missing else .{ .ok = .{} };
+        }
+    };
+    const S = struct {
+        var middleware_got: ?bool = null;
+        fn mw(token: ?Token, next: Next) !void {
+            middleware_got = token != null;
+            try next.run();
+        }
+        fn handler(_: Token) void {}
+    };
+    const endpoint = TestInjector.endpoint(S.handler, .{ S.mw, S.mw }, "GET /");
+    var h: Harness = undefined;
+    try h.run(endpoint, "GET / HTTP/1.1\r\nHost: x\r\nX-Token: t\r\n\r\n", null, null);
+    try testing.expectEqual(null, h.failed);
+    try testing.expectEqual(true, S.middleware_got);
+    try testing.expectEqual(1, Token.extractions);
+    h.deinit();
+
+    try h.run(endpoint, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", null, null);
+    defer h.deinit();
+    try testing.expectEqual(false, S.middleware_got);
+    try testing.expectEqual(2, Token.extractions);
+    try testing.expectEqualStrings(
+        \\{"title":"Bad Request","status":400,"errors":[{"location":"headers","path":"X-Token","message":"is required"}]}
+    , h.response.body.?);
+}
+
+test "optional parameters still reject invalid parts" {
     const S = struct {
         var id: ?u32 = null;
         fn mw(_: ?Path(UserPath), _: Body(NewName), action: TestAction) !void {

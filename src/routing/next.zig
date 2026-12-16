@@ -49,12 +49,12 @@ pub const Chain = struct {
     injected: *const anyopaque = undefined,
     request_context: *anyopaque = undefined,
     config: *const ResolvedRouteConfig = &ResolvedRouteConfig.default,
-    /// A route's extracted parameters, while its own middlewares run.
+    /// What a route's own middlewares and handler have extracted so far, while they run.
     extracted: ?*anyopaque = null,
 };
 
-/// `consumes` and `produces` are checked after the router's middlewares, before the route's
-/// parameters are validated.
+/// `consumes` and `produces` are checked after the router's middlewares, before the route's own
+/// middlewares and handler.
 pub fn checkRoute(action: Next) !void {
     if (stateOf(action).chain.config.consumes.len > 0) try checkContentType(action);
     if (stateOf(action).chain.config.produces.len > 0) try negotiate(action);
