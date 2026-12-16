@@ -140,7 +140,6 @@ pub fn Worker(comptime internals: anytype) type {
                 .handler_list = .{},
                 .linger_list = .{},
                 .max_payload_size = config.limits.max_payload_size,
-                .allowed_methods = config.limits.allowed_methods,
             };
         }
 

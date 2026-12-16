@@ -37,7 +37,7 @@ fn logRequest(request: *azig.Request, next: azig.Next) !void {
 
 /// Runs for every path under /api/v1, so unknown ones get a 401 rather than a 404.
 fn authenticate(request: *azig.Request, next: azig.Next) !void {
-    if (request.getHeader("X-User") == null) return error.Unauthorized;
+    if (request.headers.get("X-User") == null) return error.Unauthorized;
     try next.run();
 }
 

@@ -153,7 +153,18 @@ fn SchemaOf(comptime T: type, comptime what: []const u8) type {
 fn FieldsSchemaOf(comptime T: type, comptime what: []const u8) type {
     const S = SchemaOf(T, what);
     if (!@hasDecl(S, "parseFieldsLeaky")) @compileError(what ++ " takes a struct or a schema-validator Schema, got " ++ @typeName(T));
+    const fields = S.schema_fields;
+    for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |name| {
+        if (!readsText(@field(fields, name)))
+            @compileError(what ++ " field '" ++ name ++ "'" ++ (if (S == T) "" else " of " ++ @typeName(T)) ++
+                " can't be read from text; use numbers, bool, []const u8, enums, slices of those or a validator with fromText");
+    }
     return S;
+}
+
+fn readsText(comptime V: type) bool {
+    if (@hasDecl(V, "ItemValidator")) return @hasDecl(V.ItemValidator, "fromText");
+    return @hasDecl(V, "fromText") or @hasDecl(V, "fromTexts");
 }
 
 /// On a 415, `extractAll` sends the accepted types in `Accept-Post` or `Accept-Patch`.
@@ -258,7 +269,7 @@ pub fn Header(comptime name: []const u8) type {
         pub const path = canonical;
         pub const order = 2;
         pub fn extract(ctx: ExtractContext, _: *Issues) !Extraction([]const u8) {
-            return if (ctx.request.getHeader(canonical)) |v| .{ .ok = v } else .missing;
+            return if (ctx.request.headers.get(canonical)) |v| .{ .ok = v } else .missing;
         }
     });
 }
@@ -284,7 +295,7 @@ pub fn SignedCookie(comptime name: []const u8) type {
         pub const path = name;
         pub const order = 2;
         pub fn extract(ctx: ExtractContext, _: *Issues, signer: CookieSigner) !Extraction([]const u8) {
-            return if (try ctx.request.getSignedCookie(ctx.io, ctx.arena, signer, name)) |v| .{ .ok = v } else .missing;
+            return if (try ctx.request.getSignedCookie(ctx.io, signer, name)) |v| .{ .ok = v } else .missing;
         }
     });
 }
@@ -388,20 +399,20 @@ fn checkReturn(comptime f: anytype, comptime where: []const u8, comptime is_hand
     const P = Payload(f);
     if (P == void) return;
     if (!is_handler) @compileError(where ++ ": a middleware returns void, got " ++ @typeName(P));
-    if (P != []const u8 and P != []u8 and JsonOf(f) == null)
-        @compileError(where ++ ": a handler returns void, []const u8, azig.Json(S) or ?azig.Json(S), got " ++ @typeName(P));
+    const Value = if (@typeInfo(P) == .optional) @typeInfo(P).optional.child else P;
+    if (Value != []const u8 and Value != []u8 and !isJson(Value))
+        @compileError(where ++ ": a handler returns void, []const u8, azig.Json(S) or an optional of those two, got " ++ @typeName(P));
 }
 
-/// Sends what a handler returned: a slice as is, a `Json` as JSON, a null `?Json` as no body.
+/// Sends what a handler returned: a slice as is, a `Json` as JSON, null as no body.
 fn respond(comptime P: type, result: P, response: *Response, method: std.http.Method, path: []const u8) !void {
     if (P == void) return;
     if (P == []const u8 or P == []u8) {
         response.body = result;
-        if (response.headers.get("Content-Type") == null) try response.setHeader("Content-Type", "text/plain");
     } else if (comptime isJson(P)) {
         try result.write(response, method, path);
     } else if (result) |value| {
-        try value.write(response, method, path);
+        try respond(@TypeOf(value), value, response, method, path);
     } else {
         response.body = null;
     }
@@ -561,7 +572,7 @@ fn checkInjected(comptime Injected: type, comptime RequestContext: type) void {
             @compileError("injected values hold two " ++ @typeName(T) ++ "; wrap one in its own struct to tell them apart");
         if (extractorOf(T) != null)
             @compileError("cannot inject " ++ @typeName(T) ++ ": it is an extractor");
-        const reserved = [_]type{ std.Io, *Request, *Response, std.mem.Allocator, Next, ExtractContext, *Issues };
+        const reserved = [_]type{ std.Io, *Request, *const Request, *Response, std.mem.Allocator, Next, ExtractContext, *Issues };
         if (std.mem.indexOfScalar(type, &reserved, T) != null or (RequestContext != void and T == *RequestContext))
             @compileError("cannot inject " ++ @typeName(T) ++ ": azig already fills parameters of that type");
     }
@@ -647,7 +658,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                     args[i] = store[comptime slotOf(params, E)];
                 } else if (comptime T == std.Io) {
                     args[i] = io;
-                } else if (comptime T == *Request) {
+                } else if (comptime T == *Request or T == *const Request) {
                     args[i] = next_mod.stateOf(action).request;
                 } else if (comptime T == *Response) {
                     args[i] = next_mod.stateOf(action).response;
@@ -718,6 +729,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                     else
                         try Caller(f).call(args);
                     try respond(Payload(f), result, next_mod.stateOf(action).response, next_mod.stateOf(action).request.method, next_mod.stateOf(action).request.path);
+                    try http_response.setDefaultContentType(next_mod.stateOf(action).response);
                 }
             }.run;
         }
@@ -742,7 +754,6 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
 
 const testing = std.testing;
 const form_schema = @import("form_schema.zig");
-const test_allowed_methods: []const std.http.Method = &.{ .GET, .POST, .PUT, .PATCH, .DELETE, .HEAD };
 const TestContext = struct { user: u32 = 0 };
 const TestRequest = Request;
 const TestAction = Next;
@@ -774,7 +785,8 @@ const Harness = struct {
         self.response = &self.response_slot.response;
         self.request = &self.request_slot.request;
         self.context = .{};
-        try http_request.parseRequest(self.request, try allocator.dupe(u8, raw), test_allowed_methods);
+        self.request.arena = http_response.arenaAllocator(self.response);
+        try http_request.parseRequest(self.request, try allocator.dupe(u8, raw));
     }
 
     fn run(self: *Harness, endpoint: TestAction.Fn, raw: []const u8, id: ?[]const u8, body: ?[]const u8) !void {
@@ -1109,7 +1121,7 @@ test "handlers, middlewares and extractors get injected values" {
     var response_slot = http_response.init(arena.allocator());
     var request_slot = http_request.init(arena.allocator());
     const request = &request_slot.request;
-    try http_request.parseRequest(request, try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"), test_allowed_methods);
+    try http_request.parseRequest(request, try arena.allocator().dupe(u8, "GET /u/4 HTTP/1.1\r\nHost: x\r\n\r\n"));
     request_slot.path_params.fields[0] = .{ .name = "id", .value = "4" };
     request_slot.path_params.len = 1;
     http_request.syncFields(request);
@@ -1199,8 +1211,21 @@ test "a returned null sends no body, and a returned slice is the body" {
             response.status = .no_content;
             return null;
         }
+        fn noText() ?[]const u8 {
+            return null;
+        }
         fn text() []const u8 {
             return "hello";
+        }
+        fn maybeText(request: *const Request) ?[]const u8 {
+            return request.path;
+        }
+        fn printed(response: *Response) !void {
+            try response.print("{d}", .{1});
+        }
+        fn html(response: *Response) !void {
+            try response.setHeader("content-type", "text/html");
+            response.body = "<p>";
         }
     };
     var h: Harness = undefined;
@@ -1209,10 +1234,23 @@ test "a returned null sends no body, and a returned slice is the body" {
     try testing.expect(h.response.body == null);
     h.deinit();
 
-    try runGet(S.text, &h);
-    defer h.deinit();
-    try testing.expectEqualStrings("hello", h.response.body.?);
-    try testing.expectEqualStrings("text/plain", h.response.headers.get("Content-Type").?);
+    try runGet(S.noText, &h);
+    try testing.expect(h.response.body == null);
+    try testing.expectEqual(null, h.response.headers.get("Content-Type"));
+    h.deinit();
+
+    inline for (.{
+        .{ S.text, "hello", "text/plain" },
+        .{ S.maybeText, "/u", "text/plain" },
+        .{ S.printed, "1", "text/plain" },
+        .{ S.html, "<p>", "text/html" },
+    }) |case| {
+        try runGet(case[0], &h);
+        defer h.deinit();
+        try testing.expectEqualStrings(case[1], h.response.body.?);
+        try testing.expectEqualStrings(case[2], h.response.headers.get("Content-Type").?);
+        try testing.expectEqual(1, h.response.headers.count());
+    }
 }
 
 test "a Header name is matched in any case and reported in canonical form" {
@@ -1368,7 +1406,7 @@ const CurrentUser = struct {
     id: u32,
 
     pub fn extract(ctx: ExtractContext, issues: *Issues) !Extraction(CurrentUser) {
-        const token = ctx.request.getHeader("Authorization") orelse return .missing;
+        const token = ctx.request.headers.get("Authorization") orelse return .missing;
         if (!std.mem.eql(u8, token, "secret")) {
             try issues.add("is not a valid token");
             return .invalid;

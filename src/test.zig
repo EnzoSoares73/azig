@@ -5,6 +5,7 @@ const std = @import("std");
 test {
     _ = @import("azig.zig");
     _ = @import("config.zig");
+    _ = @import("testing.zig");
     _ = @import("constants.zig");
     _ = @import("util.zig");
 
@@ -35,6 +36,7 @@ test {
 
     _ = @import("pools/reuse_pool.zig");
 
+    _ = @import("routing/dispatch.zig");
     _ = @import("routing/next.zig");
     _ = @import("routing/form_schema.zig");
     _ = @import("routing/inject.zig");

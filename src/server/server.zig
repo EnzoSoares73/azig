@@ -9,7 +9,6 @@ const http_request = @import("../http/request.zig");
 const Request = http_request.Request;
 const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
-const next_mod = @import("../routing/next.zig");
 const suggested_buffer_size = @import("../constants.zig").suggested_buffer_size;
 const read_chunk_size = @import("../constants.zig").read_chunk_size;
 const reuse_pool = @import("../pools/reuse_pool.zig");
@@ -20,7 +19,8 @@ const HttpError = @import("../http/http_error.zig").HttpError;
 const toHttpError = @import("../http/http_error.zig").toHttpError;
 const routing = @import("../routing/router.zig");
 const Router = routing.Router;
-const Params = @import("../routing/router.zig").Params;
+const Dispatch = @import("../routing/dispatch.zig").Dispatch;
+const checkRequestContext = @import("../routing/dispatch.zig").checkRequestContext;
 const util = @import("../util.zig");
 
 const sync = @import("../io/sync.zig");
@@ -184,7 +184,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             handler_list: std.DoublyLinkedList,
             linger_list: std.DoublyLinkedList,
             max_payload_size: u64,
-            allowed_methods: []const std.http.Method,
         };
 
         pub const StartError = error{
@@ -724,50 +723,13 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         fn handleCallback(connection: *State, request: *Request, response: *Response) void {
             const ctx = connection.context;
-            const routes = ctx.routes;
-            var state: next_mod.State = .{
-                .io = ctx.lio.io(),
-                .request = request,
-                .response = response,
-                .chain = .{
-                    .injected = ctx.injected,
-                    .request_context = if (RequestContext == void) undefined else &connection.request_context,
-                    .middleware_list = undefined,
-                    .endpoint = undefined,
-                },
-            };
-            var allow: []const u8 = "";
-            var on_error: failure.Formatter = undefined;
-
-            const matched = routes.match(request.method, request.path, &http_request.slotOf(request).path_params);
-            http_request.syncFields(request);
-            if (matched) |entry| {
-                state.chain.middleware_list = entry.middlewares;
-                state.chain.endpoint = entry.endpoint;
-                state.chain.allow = entry.allow;
-                response.status = entry.config.status;
-                state.chain.config = &entry.config;
-                on_error = entry.config.on_error;
-                // Any other phase means the request has already timed out or been dropped.
-                if (connection.phase == .processing) {
-                    if (entry.config.handler_timeout) |timeout| armDeadlineIn(connection, .handler, timeout);
-                }
-            } else |err| {
-                // The middlewares still run.
-                const miss = routes.miss(request.path);
-                state.chain.middleware_list = miss.middlewares;
-                state.chain.allow = miss.allow;
-                state.chain.endpoint = routing.failWith(err);
-                on_error = miss.on_error;
-                if (err == error.MethodNotAllowed) allow = miss.allow;
+            const request_context: *anyopaque = if (RequestContext == void) undefined else &connection.request_context;
+            const dispatch: Dispatch = .init(ctx.routes, ctx.lio.io(), ctx.injected, request_context, request, response);
+            // Any other phase means the request has already timed out or been dropped.
+            if (connection.phase == .processing) {
+                if (dispatch.handler_timeout) |timeout| armDeadlineIn(connection, .handler, timeout);
             }
-
-            next_mod.of(&state).run() catch |err| {
-                failure.respond(on_error, failure.of(response, err), request, response);
-                if (allow.len > 0 and response.status == .method_not_allowed) {
-                    response.addHeader("Allow", allow) catch http_response.setResponseError(response, 500);
-                }
-            };
+            _ = dispatch.run();
         }
 
         fn transferBufferSlice(old_buffer: []u8, old_slice: []u8, new_buffer: []u8) []u8 {
@@ -898,21 +860,21 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             state.request = request;
             state.head_len = head_len;
 
-            http_request.parseRequest(request, data[0..head_len], ctx.allowed_methods) catch |err| {
+            http_request.parseRequest(request, data[0..head_len]) catch |err| {
                 logger.debug("{}", .{err});
                 return toHttpError(err, HttpError.BadRequest);
             };
             state.after_write = if (http_request.isKeepAlive(request)) .read_next else .close;
 
-            state.max_payload_size = payloadLimit(ctx, request);
+            state.max_payload_size = if (declaresBody(request)) ctx.routes.payloadLimit(request, ctx.max_payload_size) else ctx.max_payload_size;
 
             // Reject an oversized body up front instead of buffering it first.
-            if (request.getHeader("Content-Length")) |header| {
+            if (request.headers.get("Content-Length")) |header| {
                 const content_length = std.fmt.parseInt(usize, header, 10) catch 0;
                 if (content_length > state.max_payload_size) return HttpError.PayloadTooLarge;
             }
 
-            if (request.getHeader("Expect")) |expect| {
+            if (request.headers.get("Expect")) |expect| {
                 if (!std.ascii.eqlIgnoreCase(mem.trim(u8, expect, " \t"), "100-continue")) return HttpError.ExpectationFailed;
                 if (declaresBody(request) and data.len == head_len) {
                     try sendContinue(state);
@@ -921,18 +883,9 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         }
 
         fn declaresBody(request: *Request) bool {
-            if (request.getHeader("Transfer-Encoding") != null) return true;
-            const content_length = request.getHeader("Content-Length") orelse return false;
+            if (request.headers.get("Transfer-Encoding") != null) return true;
+            const content_length = request.headers.get("Content-Length") orelse return false;
             return !mem.eql(u8, content_length, "0");
-        }
-
-        /// Matches into its own params: `request.path_params` are not rebased when the read
-        /// buffer grows, so the real match happens once the body is in (handleCallback).
-        fn payloadLimit(ctx: *Context, request: *Request) u64 {
-            if (!ctx.routes.has_payload_limits or !declaresBody(request)) return ctx.max_payload_size;
-            var params: Params = .{};
-            const entry = ctx.routes.match(request.method, request.path, &params) catch return ctx.max_payload_size;
-            return entry.config.max_payload_size orelse ctx.max_payload_size;
         }
 
         const continue_response = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -973,7 +926,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             state.request_len = state.head_len + body_len;
             request.body = if (body_len > 0) body_data[0..body_len] else null;
 
-            if (request.getHeader("Transfer-Encoding") != null) {
+            if (request.headers.get("Transfer-Encoding") != null) {
                 // bodyLength only accepts chunked. Decoding happens in place, within this
                 // request's bytes, so any pipelined bytes after it are untouched.
                 http_request.parseChunkedBody(request) catch return HttpError.BadRequest;
@@ -1421,18 +1374,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 }
 
 /// Each request starts with a fresh `.{}`, so a handler never reads a context no middleware set.
-fn checkRequestContext(comptime T: type) void {
-    if (T == void) return;
-    const info = switch (@typeInfo(T)) {
-        .@"struct" => |s| s,
-        else => @compileError("RequestContext must be a struct, got " ++ @typeName(T)),
-    };
-    for (info.field_names, info.field_attrs) |name, attrs| {
-        if (attrs.default_value_ptr == null)
-            @compileError("RequestContext field '" ++ name ++ "' needs a default value: each request starts with " ++ @typeName(T) ++ "{}");
-    }
-}
-
 const testing = std.testing;
 
 fn routeListHandler(_: std.Io, _: *Request, _: *Response) !void {}

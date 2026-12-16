@@ -85,7 +85,7 @@ test "testing server" {
             } else if (mem.eql(u8, request.path, "/bad-request")) {
                 return HttpError.BadRequest;
             } else if (mem.eql(u8, request.path, "/fail")) {
-                return response.fail(error.Conflict, "already exists");
+                return response.fail(error.Conflict, "already exists", .{});
             } else if (mem.eql(u8, request.path, "/timeout")) {
                 response.status = .request_timeout;
             } else if (mem.eql(u8, request.path, "/custom-status")) {
@@ -493,8 +493,8 @@ test "a reused request and response carry nothing over to the next request" {
     const received = try raw_client.receiveAll(stream, allocator);
     defer allocator.free(received);
 
-    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nX-First: yes\r\nContent-Length: 6\r\n\r\n/first" ++
-        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n/second", received);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nX-First: yes\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\n/first" ++
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\n/second", received);
 }
 
 test "connections past max_connections get a 503 and the slot is reused once freed" {

@@ -64,7 +64,7 @@ fn negotiate(action: Next) !void {
     const produces = stateOf(action).chain.config.produces;
     // Caches must not reuse a response for requests with another Accept.
     if (produces.len > 1) try stateOf(action).response.addHeader("Vary", "Accept");
-    const i = negotiation.select(produces, stateOf(action).request.getHeaders("Accept")) orelse
+    const i = negotiation.select(produces, stateOf(action).request.headers.getAll("Accept")) orelse
         return HttpError.NotAcceptable;
     try stateOf(action).response.setHeader("Content-Type", produces[i]);
 }

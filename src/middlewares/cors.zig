@@ -57,9 +57,9 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
             const response = state.response;
             if (!wildcard) try response.addHeader("Vary", "Origin");
 
-            const origin = request.getHeader("Origin") orelse return action.run();
+            const origin = request.headers.get("Origin") orelse return action.run();
             const preflight = request.method == .OPTIONS and
-                request.getHeader("Access-Control-Request-Method") != null;
+                request.headers.get("Access-Control-Request-Method") != null;
 
             // Unknown path: let the router answer 404.
             if (preflight and state.chain.allow.len == 0) return action.run();
@@ -78,7 +78,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
             try response.addHeader("Access-Control-Allow-Methods", state.chain.allow);
             if (allow_headers) |h| {
                 if (h.len > 0) try response.addHeader("Access-Control-Allow-Headers", h);
-            } else if (request.getHeader("Access-Control-Request-Headers")) |h| {
+            } else if (request.headers.get("Access-Control-Request-Headers")) |h| {
                 try response.addHeader("Access-Control-Allow-Headers", h);
             }
             if (max_age) |s| try response.addHeader("Access-Control-Max-Age", s);
@@ -90,8 +90,6 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
 }
 
 const testing = std.testing;
-const test_allowed_methods: []const std.http.Method = &.{ .GET, .PUT, .OPTIONS };
-
 const TestRequest = Request;
 const TestAction = Next;
 
@@ -112,7 +110,7 @@ const Harness = struct {
         const allocator = self.arena.allocator();
         self.response_slot = http_response.init(allocator);
         self.request_slot = http_request.init(allocator);
-        try http_request.parseRequest(&self.request_slot.request, try allocator.dupe(u8, raw), test_allowed_methods);
+        try http_request.parseRequest(&self.request_slot.request, try allocator.dupe(u8, raw));
 
         handler_called = false;
         const state: next_mod.State = .{ .io = testing.io, .request = &self.request_slot.request, .response = &self.response_slot.response, .chain = .{ .middleware_list = &.{middleware}, .endpoint = endpoint, .allow = allow } };

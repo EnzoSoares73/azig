@@ -288,6 +288,15 @@ pub const Table = struct {
     /// Whether some route sets `max_payload_size`; when none does, the server skips
     /// matching before it reads the body.
     has_payload_limits: bool = false,
+
+    /// The route's `max_payload_size`, or `default`. Matches into its own params: the server calls
+    /// it before the body is in, when the request may still move.
+    pub fn payloadLimit(self: Table, request: *const http_request.Request, default: u64) u64 {
+        if (!self.has_payload_limits) return default;
+        var params: Params = .{};
+        const entry = self.match(request.method, request.path, &params) catch return default;
+        return entry.config.max_payload_size orelse default;
+    }
 };
 
 pub fn failWith(err: MatchError) EndpointFn {
@@ -545,7 +554,7 @@ fn insert(
                 @compileError("duplicate route: " ++ @tagName(h.method.?) ++ " " ++ n.path);
         }
         checkPathParams(h, sources, n.path);
-        const where = whereOf(h.method, h.path);
+        const where = whereOf(h.method, n.path);
         const own = inject.configFor(h.function(), h.middlewares.tuple(), h.config, where);
         n.entries[n.entries_len] = .{
             .method = h.method,
@@ -1165,7 +1174,7 @@ test "router: consumes and produces are checked before the parameters" {
     defer arena.deinit();
     const raw = "PUT /x HTTP/1.1\r\nHost: x\r\nAccept: text/html\r\nContent-Type: application/json\r\n\r\n";
     var request = http_request.init(arena.allocator());
-    try http_request.parseRequest(&request.request, try arena.allocator().dupe(u8, raw), &.{.PUT});
+    try http_request.parseRequest(&request.request, try arena.allocator().dupe(u8, raw));
     request.request.body = "{\"name\": \"\"}";
     var response = http_response.init(arena.allocator());
     const state: next_mod.State = .{ .io = testing.io, .request = &request.request, .response = &response.response, .chain = .{ .middleware_list = &.{}, .endpoint = entry.endpoint, .config = &entry.config } };

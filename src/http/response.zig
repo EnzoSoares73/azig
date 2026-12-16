@@ -64,8 +64,10 @@ pub const Response = struct {
     }
 
     /// Fails the request with `err`'s status, and `message` for the error formatter to send
-    /// (see `Router.on_error`). Return what it returns: `return response.fail(error.BadRequest, "q is too short");`
-    pub fn fail(self: *Response, err: HttpError, message: []const u8) HttpError {
+    /// (see `Router.on_error`). Return what it returns:
+    /// `return response.fail(error.BadRequest, "{s} is too short", .{name});`
+    pub fn fail(self: *Response, err: HttpError, comptime format: []const u8, args: anytype) HttpError {
+        const message = std.fmt.allocPrint(arenaAllocator(self), format, args) catch null;
         return recordFailure(self, .{ .err = err, .message = message });
     }
 };
@@ -121,6 +123,14 @@ pub fn deinit(slot: *Slot) void {
     slot.headers.deinit();
     slot.arena.deinit();
     slot.* = undefined;
+}
+
+/// A body without a `Content-Type` is sent as `text/plain`.
+pub fn setDefaultContentType(self: *Response) mem.Allocator.Error!void {
+    if (self.body == null or self.headers.get("Content-Type") != null) return;
+    const slot = slotOf(self);
+    defer self.headers = slot.headers.view();
+    try slot.headers.append("Content-Type", "text/plain");
 }
 
 /// Removes every header, for a response replaced as a whole.
@@ -478,7 +488,7 @@ test "Response fail records its message for the error, without touching the resp
     const response = &slot.response;
     defer deinit(&slot);
 
-    try testing.expectEqual(HttpError.BadRequest, response.fail(HttpError.BadRequest, "q is required"));
+    try testing.expectEqual(HttpError.BadRequest, response.fail(HttpError.BadRequest, "{s} is required", .{"q"}));
     try testing.expectEqual(.ok, response.status);
     try testing.expectEqual(@as(?[]const u8, null), response.body);
     try testing.expectEqualStrings("q is required", slot.failure.?.message.?);

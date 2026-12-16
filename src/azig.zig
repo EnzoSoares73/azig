@@ -66,6 +66,9 @@ pub const ExtractContext = inject.ExtractContext;
 pub const Issues = inject.Issues;
 pub const Extraction = inject.Extraction;
 
+/// For your own tests: requests to a router, without a server.
+pub const testing = @import("testing.zig");
+
 pub const Form = form_schema.Form;
 pub const FormFile = form_schema.FormFile;
 pub const FormFiles = form_schema.FormFiles;

@@ -18,6 +18,7 @@ It requires Zig 0.17.1
 * [Jobs](#jobs)
 * [Configuration](#configuration)
 * [Stopping the server](#stopping-the-server)
+* [Testing](#testing)
 * [Examples](#examples)
 
 ## Installation
@@ -63,7 +64,7 @@ A handler declares the parameters it needs, in any order, and gets them filled f
 | Parameter                                  | What it gets                                                                  |
 |--------------------------------------------|-------------------------------------------------------------------------------|
 | `*azig.Response`                           | The response to fill in.                                                      |
-| `*azig.Request`                            | The raw request: method, path, headers, query and path params, body.          |
+| `*azig.Request` or `*const azig.Request`   | The raw request: method, path, headers, query and path params, body.          |
 | `std.Io`                                   | The `Io` to wait through (see [Handlers and std.Io](#handlers-and-stdio)).   |
 | `std.mem.Allocator`                        | The request's arena, freed once the response has been sent.                   |
 | Injected types, `*RequestContext`          | [Injected values and the request context](#injected-values-and-the-request-context). |
@@ -127,10 +128,10 @@ fn greet(greeting: Greeting, visits: *Visits, context: *RequestContext, response
 
 ## Responses and errors
 
-Set `response.body`, `response.status` (a `std.http.Status`), `response.content_type` (sent as `Content-Type`
-when there is a body) and headers with `response.addHeader(name, value)` (repeated names are all
-sent) or `response.setHeader(name, value)` (replaces them). `response.print(format, args)` sets a
-formatted body. Other memory the response needs to outlive the handler can be allocated from
+Set `response.body`, `response.status` (a `std.http.Status`) and headers with
+`response.addHeader(name, value)` (repeated names are all sent) or `response.setHeader(name, value)`
+(replaces them). `response.print(format, args)` sets a formatted body. A body is sent as
+`text/plain` unless you set a `Content-Type`. Other memory the response needs to outlive the handler can be allocated from
 the request's arena: take a `std.mem.Allocator` parameter. It is freed once the response has been
 sent, so nothing allocated from it needs freeing:
 
@@ -140,8 +141,8 @@ fn echoPath(arena: std.mem.Allocator, request: *azig.Request, response: *azig.Re
 }
 ```
 
-A handler can also return its body: a `[]const u8` is sent as is (as `text/plain`, unless
-`Content-Type` is set), and an `azig.Json(S)` as [typed JSON](#typed-responses).
+A handler can also return its body: a `[]const u8` is sent as is, and an `azig.Json(S)` as
+[typed JSON](#typed-responses). Either can be optional; `null` sends no body.
 Middlewares return `void`.
 
 Returning an error from a handler or middleware sends an error response. Errors from
@@ -155,11 +156,11 @@ fn onlyRoot(request: *azig.Request) !void {
 }
 ```
 
-To give the error a message, return `response.fail(err, message)`:
+To give the error a message, return `response.fail(err, format, args)`:
 
 ```zig
 fn search(query: azig.Query(Search), response: *azig.Response) !void {
-    if (query.q.len < 3) return response.fail(error.BadRequest, "q needs at least 3 characters");
+    if (query.q.len < 3) return response.fail(error.BadRequest, "q needs at least {d} characters", .{3});
     ...
 }
 ```
@@ -200,12 +201,11 @@ fn htmlError(failure: azig.Failure, _: ?*const azig.Request, response: *azig.Res
 
 If `on_error` itself fails, the response is the bare status, without a body.
 
-On the request side, `request.method` (a `std.http.Method`), `request.path`, `request.body`, `request.getHeader(name)`,
-`request.getHeaders(name)` (every value of a repeated header), and the read-only lists
-`request.headers`, `request.query_params` and `request.path_params` (with `get(name)`,
-`getAll(name)` and `items()`) are available. Header names are case-insensitive: `getHeader("content-type")` finds
-`Content-Type`. For validated access, use
-[extractors](#validation) instead.
+On the request side, `request.method` (a `std.http.Method`), `request.path`, `request.body` and the
+read-only lists `request.headers`, `request.query_params` and `request.path_params` are available.
+Each list has `get(name)`, `getAll(name)` (every value of a repeated name), `count()` and `items()`.
+Header names are case-insensitive: `request.headers.get("content-type")` finds `Content-Type`. For
+validated access, use [extractors](#validation) instead.
 
 ### Cookies
 
@@ -243,7 +243,7 @@ fn login(io: std.Io, signer: azig.CookieSigner, response: *azig.Response) !void 
 
 On the request side, `request.getCookie(name)` gives a cookie's first value and
 `request.getCookies(name)` every value. Browsers send one per path and domain the cookie was set
-for. Cookie names are case-sensitive. `request.getSignedCookie(io, arena, signer, name)` gives the
+for. Cookie names are case-sensitive. `request.getSignedCookie(io, signer, name)` gives the
 decoded value of the first one that verifies and hasn't expired, or `null`.
 
 The `azig.Cookie(name)` and `azig.SignedCookie(name)` [extractors](#validation) do the same.
@@ -516,7 +516,7 @@ const CurrentUser = struct {
     id: u32,
 
     pub fn extract(ctx: azig.ExtractContext, issues: *azig.Issues, sessions: *Sessions) !azig.Extraction(CurrentUser) {
-        const token = ctx.request.getHeader("Authorization") orelse return .missing;
+        const token = ctx.request.headers.get("Authorization") orelse return .missing;
         const id = sessions.lookup(token) orelse {
             try issues.add("is not a valid token");
             return .invalid;
@@ -589,8 +589,8 @@ so an upload route usually needs a larger [`max_payload_size`](#body-size) than 
 Without a schema, read a form with `request.parseForm`:
 
 ```zig
-fn search(arena: std.mem.Allocator, request: *azig.Request, response: *azig.Response) !void {
-    const form = try request.parseForm(arena, .{});
+fn search(request: *azig.Request, response: *azig.Response) !void {
+    const form = try request.parseForm(.{});
     const q = form.fields.get("q") orelse return error.BadRequest;
     const attachment: ?azig.File = form.file("attachment");
     ...
@@ -760,7 +760,6 @@ try azig.Server(.{}).run(init.gpa, router, .{ .config = .{
 | `handler_timeout`  | 15 s                                                       | How long a handler and its middlewares may run before the client gets a `408` and the handler is canceled. `.max` for no limit. Routes can override it. |
 | `max_connections`  | `1024`                                                     | Open connections per event loop.                                                                                             |
 | `max_payload_size` | `1048576`                                                  | Largest accepted request body, in bytes. Larger bodies get a `413`. Routes can override it.                                  |
-| `allowed_methods`  | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS` | Requests with any other method get a `405`.                                                                                  |
 
 **`handlers`**: how handlers run.
 
@@ -796,6 +795,10 @@ many worker processes, and replaces those that die. In exchange:
 `init` takes the same options as `run`. `stop()` can be called from any thread. It returns
 immediately; `start()` returns once open connections have been closed.
 
+`server.listeningPort()`, also callable from any thread, returns the port once the server is ready to
+accept connections, and `null` until then. With `.listen = .{ .port = 0 }` the system picks a free
+port, and this tells you which.
+
 ```zig
 const std = @import("std");
 const azig = @import("azig");
@@ -815,6 +818,41 @@ fn hello(response: *azig.Response) void {
     response.body = "Hello";
 }
 ```
+
+## Testing
+
+`azig.testing.Client` sends requests to a router without starting a server or opening a socket.
+Routing, middlewares, validation and error responses all work as they do in the server:
+
+```zig
+test "users are created" {
+    var db: Db = .{};
+    var client: azig.testing.Client(.{ .Injected = struct { *Db } }) =
+        .init(std.testing.allocator, router, .{ .inject = .{&db} });
+    defer client.deinit();
+
+    const created = try client.requestJson(.POST, "/users", NewUser{ .name = "Ana" }, .{});
+    try std.testing.expectEqual(.created, created.status);
+    try std.testing.expectEqualStrings("Ana", (try created.json(User)).name);
+
+    const missing = try client.request(.GET, "/users/99", .{
+        .headers = &.{.{ .name = "Accept", .value = "application/json" }},
+    });
+    try std.testing.expectEqual(.not_found, missing.status);
+}
+```
+
+* `Client` takes the same contexts as `azig.Server`. Keep them in a constant to share them:
+  `const contexts: azig.Contexts = .{ ... };`.
+* A response has `status`, `headers`, `body` and `json(T)`, and stays valid until
+  `client.deinit()`. When a request failed, `err` is the error behind it, which tells you what
+  caused a 500.
+* `request` takes a `.body` for anything other than JSON. Set its `Content-Type` in `.headers`.
+* Handlers run on `std.testing.io`, one request at a time. Timeouts and jobs don't run, and of the
+  config only `limits.max_payload_size` has an effect.
+
+Build requests and responses this way rather than as an `azig.Request{}` or `azig.Response{}`: most
+of their methods only work on ones azig has made.
 
 ## Examples
 

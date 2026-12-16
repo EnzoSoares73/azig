@@ -6,4 +6,5 @@ test {
     _ = @import("concurrency.zig");
     _ = @import("jobs.zig");
     _ = @import("process_isolation.zig");
+    _ = @import("testing.zig");
 }

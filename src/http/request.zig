@@ -3,7 +3,6 @@ const mem = std.mem;
 const ascii = std.ascii;
 const Fields = @import("fields.zig").Fields;
 const View = @import("fields.zig").View;
-const ValueIterator = @import("fields.zig").ValueIterator;
 const supported_versions = @import("../constants.zig").supported_versions;
 const HttpError = @import("http_error.zig").HttpError;
 const http_header = @import("header.zig");
@@ -25,16 +24,9 @@ pub const Request = struct {
     body: ?[]const u8 = null,
     /// The body's media type without parameters, set when the route has `consumes`.
     content_type: ?[]const u8 = null,
-
-    /// The first value of a header. `name` is matched case-insensitively.
-    pub fn getHeader(self: *const Request, name: []const u8) ?[]const u8 {
-        return self.headers.get(name);
-    }
-
-    /// Every value of a header, in order.
-    pub fn getHeaders(self: *const Request, name: []const u8) ValueIterator {
-        return self.headers.getAll(name);
-    }
+    /// The request's arena, freed once the response has been sent. Set before any handler or
+    /// middleware runs.
+    arena: mem.Allocator = undefined,
 
     /// The first value of a cookie. Names are case-sensitive.
     pub fn getCookie(self: *const Request, name: []const u8) ?[]const u8 {
@@ -45,25 +37,26 @@ pub const Request = struct {
     /// Every value of a cookie, in order: browsers send one per path and domain it was set for,
     /// the most specific path first.
     pub fn getCookies(self: *const Request, name: []const u8) cookie.Iterator {
-        return .{ .headers = self.getHeaders("Cookie"), .name = name };
+        return .{ .headers = self.headers.getAll("Cookie"), .name = name };
     }
 
     /// The first value of a cookie that `signer` signed and that hasn't expired, decoded into
-    /// `arena`. Every value is tried, so a cookie planted with the same name (by a subdomain, for
+    /// the request's arena. Every value is tried, so a cookie planted with the same name (by a subdomain, for
     /// instance) can't hide the real one.
-    pub fn getSignedCookie(self: *const Request, io: std.Io, arena: mem.Allocator, signer: cookie.Signer, name: []const u8) mem.Allocator.Error!?[]const u8 {
+    pub fn getSignedCookie(self: *const Request, io: std.Io, signer: cookie.Signer, name: []const u8) mem.Allocator.Error!?[]const u8 {
         const now = std.Io.Clock.real.now(io).toSeconds();
         var it = self.getCookies(name);
         while (it.next()) |signed| {
-            if (try cookie.verify(arena, signer, now, name, signed)) |value| return value;
+            if (try cookie.verify(self.arena, signer, now, name, signed)) |value| return value;
         }
         return null;
     }
 
-    pub fn parseForm(self: *const Request, arena: mem.Allocator, options: form.Options) (HttpError || mem.Allocator.Error)!form.FormData {
-        const body = self.body orelse return .empty(arena);
-        if (body.len == 0) return .empty(arena);
-        return form.parse(arena, try bodyContentType(self), body, options) catch |err| switch (err) {
+    /// The body as a form, allocated in the request's arena.
+    pub fn parseForm(self: *const Request, options: form.Options) (HttpError || mem.Allocator.Error)!form.FormData {
+        const body = self.body orelse return .empty(self.arena);
+        if (body.len == 0) return .empty(self.arena);
+        return form.parse(self.arena, try bodyContentType(self), body, options) catch |err| switch (err) {
             error.InvalidContentType, error.InvalidBody => HttpError.BadRequest,
             error.Unsupported => HttpError.UnsupportedMediaType,
             error.TooLarge => HttpError.PayloadTooLarge,
@@ -113,7 +106,7 @@ pub fn syncFields(self: *Request) void {
 }
 
 pub fn bodyContentType(self: *const Request) HttpError![]const u8 {
-    var values = self.getHeaders("Content-Type");
+    var values = self.headers.getAll("Content-Type");
     // RFC 9110 §8.3: a body without a type may be treated as application/octet-stream.
     const value = values.next() orelse return "application/octet-stream";
     while (values.next()) |other| {
@@ -152,8 +145,8 @@ pub fn parseChunkedBody(self: *Request) !void {
 /// body (for a chunked body, including its framing), or null if `data` does not hold the
 /// whole body yet. Bytes after that belong to the next (pipelined) request.
 pub fn bodyLength(self: *Request, data: []const u8) !?usize {
-    const content_length_header = self.getHeader("Content-Length");
-    const transfer_encoding_header = self.getHeader("Transfer-Encoding");
+    const content_length_header = self.headers.get("Content-Length");
+    const transfer_encoding_header = self.headers.get("Transfer-Encoding");
 
     if (transfer_encoding_header) |transfer_encoding| {
         // A request must not have both (RFC 9112 §6.3); accepting it enables request smuggling.
@@ -246,14 +239,9 @@ pub fn headLength(data: []const u8) ?usize {
     return null;
 }
 
-fn parseMethod(raw: []const u8, allowed_methods: []const std.http.Method) ?std.http.Method {
-    const method = std.meta.stringToEnum(std.http.Method, raw) orelse return null;
-    return if (mem.indexOfScalar(std.http.Method, allowed_methods, method) != null) method else null;
-}
-
-pub fn parseRequest(self: *Request, request_raw: []u8, allowed_methods: []const std.http.Method) !void {
+pub fn parseRequest(self: *Request, request_raw: []u8) !void {
     defer syncFields(self);
-    const headers_start = try parseRequestLine(self, request_raw, allowed_methods);
+    const headers_start = try parseRequestLine(self, request_raw);
     const body_start = try parseHeaders(self, request_raw, headers_start);
     if (body_start < request_raw.len) {
         self.body = request_raw[body_start..];
@@ -261,9 +249,9 @@ pub fn parseRequest(self: *Request, request_raw: []u8, allowed_methods: []const 
 }
 
 /// Returns the offset of the first header line.
-fn parseRequestLine(self: *Request, request_raw: []u8, allowed_methods: []const std.http.Method) !usize {
+fn parseRequestLine(self: *Request, request_raw: []u8) !usize {
     const method_end = mem.indexOfScalar(u8, request_raw, ' ') orelse return HttpError.BadRequest;
-    self.method = parseMethod(request_raw[0..method_end], allowed_methods) orelse return HttpError.MethodNotAllowed;
+    self.method = std.meta.stringToEnum(std.http.Method, request_raw[0..method_end]) orelse return HttpError.MethodNotAllowed;
 
     const path_start = method_end + 1;
     const path_end = mem.indexOfScalarPos(u8, request_raw, path_start, ' ') orelse return HttpError.BadRequest;
@@ -409,7 +397,7 @@ fn isValidDomain(domain: []const u8) bool {
 }
 
 pub fn isKeepAlive(self: *Request) bool {
-    const connection_header = self.getHeader("Connection");
+    const connection_header = self.headers.get("Connection");
 
     if (connection_header) |header| {
         if (!std.ascii.eqlIgnoreCase(header, "keep-alive")) {

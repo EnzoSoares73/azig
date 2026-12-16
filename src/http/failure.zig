@@ -75,9 +75,14 @@ pub fn of(response: *Response, err: anyerror) Failure {
 /// `format` fails.
 pub fn respond(format: Formatter, failure: Failure, request: ?*const Request, response: *Response) void {
     http_response.setResponseError(response, @backingInt(failure.status));
-    format(failure, request, response) catch {
+    formatInto(format, failure, request, response) catch {
         http_response.setResponseError(response, @backingInt(failure.status));
     };
+}
+
+fn formatInto(format: Formatter, failure: Failure, request: ?*const Request, response: *Response) !void {
+    try format(failure, request, response);
+    try http_response.setDefaultContentType(response);
 }
 
 const testing = std.testing;
@@ -107,7 +112,7 @@ test "of maps errors to statuses and keeps what fail recorded for the same error
 
     try testing.expectEqual(.internal_server_error, of(response, error.OutOfMemory).status);
 
-    try testing.expectEqual(HttpError.Conflict, response.fail(HttpError.Conflict, "taken"));
+    try testing.expectEqual(HttpError.Conflict, response.fail(HttpError.Conflict, "taken", .{}));
     const failure = of(response, error.Conflict);
     try testing.expectEqual(.conflict, failure.status);
     try testing.expectEqualStrings("taken", failure.message.?);

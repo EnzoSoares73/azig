@@ -72,7 +72,7 @@ pub const raw_client = struct {
 
     /// The exact bytes the server sends for a 200 response with this body and no headers.
     pub fn okResponse(allocator: mem.Allocator, body: []const u8) ![]u8 {
-        return std.fmt.allocPrint(allocator, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        return std.fmt.allocPrint(allocator, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
     }
 };
 

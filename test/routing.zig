@@ -201,7 +201,7 @@ fn countRequests(_: std.Io, _: *Request, response: *Response, next: Next) !void 
 }
 
 fn requireUser(_: std.Io, request: *Request, _: *Response, next: Next) !void {
-    if (request.getHeader("X-User") == null) return error.Unauthorized;
+    if (request.headers.get("X-User") == null) return error.Unauthorized;
     try next.run();
 }
 
@@ -606,7 +606,7 @@ fn brokenError(_: azig.Failure, _: ?*const Request, response: *Response) !void {
 }
 
 fn conflicting(response: *Response) !void {
-    return response.fail(error.Conflict, "taken");
+    return response.fail(error.Conflict, "taken", .{});
 }
 
 fn crashing() !void {
