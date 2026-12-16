@@ -43,6 +43,8 @@ const max_head_size: usize = suggested_buffer_size;
 const max_retained_buffer_size: usize = suggested_buffer_size;
 /// How long a connection rejected mid-request keeps draining input (see lingeringClose).
 const linger_timeout_ms: u64 = 2000;
+/// Pooled objects a traffic peak left behind are freed one to two intervals after it.
+const pool_prune_interval_ms: u64 = 60_000;
 
 pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
     comptime checkRequestContext(RequestContext);
@@ -195,7 +197,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             .Error = WorkerError,
             .initPools = initPools,
             .loopJobs = loopJobs,
-            .prunePools = prunePools,
             .watchStopSignals = watchStopSignals,
             .publishStopSignal = publishStopSignal,
             .unpublishStopSignal = unpublishStopSignal,
@@ -1267,9 +1268,22 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         }
 
         /// The jobs every event loop runs. Each job's `owner` must point to a `TaskOwner`.
-        fn loopJobs(ctx: *Context) [0]Job {
-            _ = ctx;
-            return .{};
+        fn loopJobs(ctx: *Context) [1]Job {
+            return .{
+                .{
+                    .name = prune_pools_owner.job,
+                    .interval = pool_prune_interval_ms,
+                    .run = runPrunePools,
+                    .arg = ctx,
+                    .owner = @constCast(&prune_pools_owner),
+                },
+            };
+        }
+
+        const prune_pools_owner: TaskOwner = .{ .job = "prune pools" };
+
+        fn runPrunePools(_: std.Io, arg: ?*anyopaque) anyerror!void {
+            prunePools(@ptrCast(@alignCast(arg.?)));
         }
 
         /// Frees the pooled objects the loop's busiest moment since the last call didn't need.
@@ -1389,4 +1403,20 @@ test "prunePools trims every pool down to the window's peak, never below pool_si
     try testing.expectEqual(@as(usize, 2), ctx.client_allocator.all.len());
     try testing.expectEqual(@as(usize, 2), ctx.state_allocator.all.len());
     try testing.expectEqual(@as(usize, 2), ctx.request_allocator.all.len());
+}
+
+test "the loop's prune job trims the pools" {
+    const TestServer = Server(@Tuple(&.{}), void);
+    var ctx: TestServer.Context = undefined;
+    ctx.pool_size = 1;
+    const cleanup = try TestServer.initPools(testing.allocator, &ctx, ctx.pool_size);
+    defer cleanup(testing.allocator, &ctx);
+
+    var clients: [3]*uv.uv_tcp_t = undefined;
+    for (&clients) |*client| client.* = try ctx.client_allocator.acquire();
+    for (clients) |client| ctx.client_allocator.release(client);
+
+    const jobs = TestServer.loopJobs(&ctx);
+    for (0..2) |_| try jobs[0].run(testing.io, jobs[0].arg);
+    try testing.expectEqual(@as(usize, 1), ctx.client_allocator.all.len());
 }

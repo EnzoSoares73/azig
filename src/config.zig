@@ -26,7 +26,8 @@ pub const Config = struct {
         /// Per process, for offloaded handlers and `offload` calls, started as work arrives. null
         /// is the number of CPU cores.
         offload_threads: ?u16 = null,
-        /// Objects preallocated per pool of each event loop; the pools grow as needed.
+        /// Objects preallocated per pool of each event loop; the pools grow as needed and
+        /// shrink back to this size once idle.
         pool_size: u16 = constants.default_pool_size,
     };
 
