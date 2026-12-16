@@ -1077,6 +1077,9 @@ test "a Header name is matched in any case and reported in canonical form" {
 
 test "debug builds check a returned Json against the schema's constraints" {
     if (builtin.mode != .debug) return error.SkipZigTest;
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
     const Out = sv.Schema(.{
         .name = sv.String(.{ .min = 1 }),
         .items = sv.Array(sv.Number(u8, .{ .max = 9 }), .{}),

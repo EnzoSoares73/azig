@@ -197,6 +197,9 @@ test "jobs run every interval, each on its own schedule" {
 }
 
 test "a failing job keeps its schedule" {
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
     var counter: Counter = .{};
     var jobs = [_]Job{.{ .name = "failing", .interval = 10, .run = Counter.fail, .arg = &counter }};
     try runJobs(&jobs, 55);

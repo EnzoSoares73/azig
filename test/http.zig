@@ -27,6 +27,9 @@ const read_chunk_size: usize = 4096;
 const max_head_size: usize = 65536;
 
 test "start returns an error when the port is already in use" {
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
     const TestServer = azig.Server(.{});
 
     const allocator = testing.allocator;
