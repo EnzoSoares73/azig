@@ -25,6 +25,8 @@ pub const FilesConfig = struct {
     types: []const []const u8 = &.{},
 };
 
+const FieldAttributes = std.builtin.Type.Struct.FieldAttributes;
+
 const FileField = struct {
     multiple: bool,
     required: bool,
@@ -78,12 +80,6 @@ pub const FormConfig = struct {
     max_part_header_size: u32 = default_limits.max_part_header_size,
 };
 
-fn nullDefault(comptime T: type) *const anyopaque {
-    return &struct {
-        const value: ?T = null;
-    }.value;
-}
-
 /// The file field a plain struct's field of type `F` stands for, or null for a text field.
 fn plainFile(comptime F: type, comptime has_default: bool) ?FileField {
     const optional = @typeInfo(F) == .optional;
@@ -100,111 +96,111 @@ fn plainFile(comptime F: type, comptime has_default: bool) ?FileField {
 
 /// The default value of a field of `T`, or null.
 fn defaultOf(comptime T: type, comptime name: []const u8) @FieldType(T, name) {
-    const info = @typeInfo(T).@"struct";
-    for (info.field_names, info.field_attrs) |field_name, attrs| {
-        if (!mem.eql(u8, field_name, name)) continue;
-        const ptr = attrs.default_value_ptr orelse return null;
-        return @as(*const @FieldType(T, name), @ptrCast(@alignCast(ptr))).*;
+    const attrs = @typeInfo(T).@"struct".field_attrs[std.meta.fieldIndex(T, name).?];
+    return attrs.defaultValue(@FieldType(T, name)) orelse return null;
+}
+
+/// The fields of a form, by how they are sent.
+const Fields = struct {
+    text: []const []const u8 = &.{},
+    files: []const NamedFile = &.{},
+};
+
+const NamedFile = struct { name: []const u8, field: FileField };
+
+fn isPlain(comptime definition: anytype) bool {
+    return @TypeOf(definition) == type;
+}
+
+fn checkDefinition(comptime definition: anytype) void {
+    if (!isPlain(definition)) return;
+    const ok = @typeInfo(definition) == .@"struct" and !@typeInfo(definition).@"struct".is_tuple and !@hasDecl(definition, "fromValue");
+    if (!ok) @compileError("Form takes a plain struct or a literal of validators, like .{ .name = sv.String(.{}) }, got " ++ @typeName(definition));
+}
+
+fn fieldsOf(comptime definition: anytype) Fields {
+    const info = @typeInfo(if (isPlain(definition)) definition else @TypeOf(definition)).@"struct";
+    var out: Fields = .{};
+    for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+        const file: ?FileField = if (isPlain(definition))
+            plainFile(F, attrs.default_value_ptr != null)
+        else if (isFile(@field(definition, name))) @field(definition, name).form_file else null;
+        if (file) |field| {
+            out.files = out.files ++ &[_]NamedFile{.{ .name = name, .field = field }};
+        } else {
+            out.text = out.text ++ &[_][]const u8{name};
+        }
     }
-    unreachable;
+    return out;
+}
+
+/// The schema of the text fields `names` of a plain struct.
+fn PlainText(comptime T: type, comptime names: []const []const u8) type {
+    const info = @typeInfo(T).@"struct";
+    var types: [names.len]type = undefined;
+    var attrs: [names.len]FieldAttributes = undefined;
+    var i: usize = 0;
+    for (info.field_types, info.field_attrs) |F, a| {
+        if (plainFile(F, a.default_value_ptr != null) != null) continue;
+        types[i] = F;
+        attrs[i] = a;
+        i += 1;
+    }
+    const S = sv.Derive(@Struct(.auto, null, names, &types, &attrs), .{});
+    for (names) |name| {
+        const V = @field(S.schema_fields, name);
+        const Item = if (@hasDecl(V, "ItemValidator")) V.ItemValidator else V;
+        if (!@hasDecl(Item, "fromText"))
+            @compileError("Form field '" ++ name ++ "' of " ++ @typeName(T) ++
+                " can't be read from a form; use numbers, bool, []const u8, enums, slices of those, azig.File or []const azig.File");
+    }
+    return S;
+}
+
+/// The schema of the text fields `names` of a literal of validators.
+fn LiteralText(comptime definition: anytype, comptime names: []const []const u8) type {
+    var types: [names.len]type = undefined;
+    var attrs: [names.len]FieldAttributes = undefined;
+    for (names, &types, &attrs) |name, *T, *a| {
+        T.* = type;
+        a.* = .{ .@"comptime" = true, .default_value_ptr = &@field(definition, name) };
+    }
+    const Definition = @Struct(.auto, null, names, &types, &attrs);
+    return sv.Schema(Definition{}, .{});
+}
+
+/// What a literal of validators parses into: `TextValue`'s fields and the files, as declared.
+fn LiteralValue(comptime definition: anytype, comptime TextValue: type) type {
+    const names = @typeInfo(@TypeOf(definition)).@"struct".field_names;
+    var types: [names.len]type = undefined;
+    var attrs: [names.len]FieldAttributes = undefined;
+    for (names, &types, &attrs) |name, *T, *a| {
+        const V = @field(definition, name);
+        if (isFile(V)) {
+            T.* = if (V.form_file.required) V.Type else ?V.Type;
+            a.* = if (V.form_file.required) .{} else .{ .default_value_ptr = &@as(?V.Type, null) };
+        } else {
+            T.* = @FieldType(TextValue, name);
+            a.* = .{};
+        }
+    }
+    return @Struct(.auto, null, names, &types, &attrs);
 }
 
 /// A form body schema for `Body`. `definition` is a plain struct, whose files are `File` or
 /// `[]const File` fields, or a literal with schema-validator validators for text fields, and
 /// `FormFile` and `FormFiles` for files.
 pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
-    const is_plain = @TypeOf(definition) == type;
-    if (is_plain) {
-        const ok = @typeInfo(definition) == .@"struct" and !@typeInfo(definition).@"struct".is_tuple and !@hasDecl(definition, "fromValue");
-        if (!ok) @compileError("Form takes a plain struct or a literal of validators, like .{ .name = sv.String(.{}) }, got " ++ @typeName(definition));
-    }
-    const info = @typeInfo(if (is_plain) definition else @TypeOf(definition)).@"struct";
-    const names = info.field_names;
-
-    const file_fields = blk: {
-        var out: [names.len]?FileField = undefined;
-        for (names, &out, 0..) |name, *o, i| {
-            o.* = if (is_plain)
-                plainFile(info.field_types[i], info.field_attrs[i].default_value_ptr != null)
-            else if (isFile(@field(definition, name))) @field(definition, name).form_file else null;
-        }
-        const final = out;
-        break :blk final;
-    };
-
-    const split = blk: {
-        var text: [names.len][]const u8 = undefined;
-        var files: [names.len][]const u8 = undefined;
-        var t: usize = 0;
-        var f: usize = 0;
-        for (names, file_fields) |name, file_field| {
-            if (file_field != null) {
-                files[f] = name;
-                f += 1;
-            } else {
-                text[t] = name;
-                t += 1;
-            }
-        }
-        const text_final = text[0..t].*;
-        const files_final = files[0..f].*;
-        break :blk .{ .text = &text_final, .files = &files_final };
-    };
-    const text_names: []const []const u8 = split.text;
-    const file_names: []const []const u8 = split.files;
-
-    const Text = if (is_plain) blk: {
-        var types: [text_names.len]type = undefined;
-        var attrs: [text_names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
-        var i: usize = 0;
-        for (info.field_types, info.field_attrs, file_fields) |F, a, file_field| {
-            if (file_field != null) continue;
-            types[i] = F;
-            attrs[i] = a;
-            i += 1;
-        }
-        const S = sv.Derive(@Struct(.auto, null, text_names, &types, &attrs), .{});
-        for (text_names) |name| {
-            const V = @field(S.schema_fields, name);
-            const Item = if (@hasDecl(V, "ItemValidator")) V.ItemValidator else V;
-            if (!@hasDecl(Item, "fromText"))
-                @compileError("Form field '" ++ name ++ "' of " ++ @typeName(definition) ++
-                    " can't be read from a form; use numbers, bool, []const u8, enums, slices of those, azig.File or []const azig.File");
-        }
-        break :blk S;
-    } else blk: {
-        var types: [text_names.len]type = undefined;
-        var attrs: [text_names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
-        for (text_names, &types, &attrs) |name, *T, *a| {
-            T.* = type;
-            a.* = .{ .@"comptime" = true, .default_value_ptr = &@field(definition, name) };
-        }
-        const Definition = @Struct(.auto, null, text_names, &types, &attrs);
-        break :blk sv.Schema(Definition{}, .{});
-    };
-
-    const Merged = if (is_plain) definition else blk: {
-        var types: [names.len]type = undefined;
-        var attrs: [names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
-        for (names, &types, &attrs) |name, *T, *a| {
-            const V = @field(definition, name);
-            if (isFile(V)) {
-                T.* = if (V.form_file.required) V.Type else ?V.Type;
-                a.* = if (V.form_file.required) .{} else .{ .default_value_ptr = nullDefault(V.Type) };
-            } else {
-                T.* = @FieldType(Text.Type, name);
-                a.* = .{};
-            }
-        }
-        break :blk @Struct(.auto, null, names, &types, &attrs);
-    };
+    checkDefinition(definition);
+    const fields = fieldsOf(definition);
+    const Text = if (isPlain(definition)) PlainText(definition, fields.text) else LiteralText(definition, fields.text);
 
     return struct {
         pub const form_schema = true;
         pub const required = config.required;
-        pub const Type = Merged;
+        pub const Type = if (isPlain(definition)) definition else LiteralValue(definition, Text.Type);
         /// Files can only be sent as multipart.
-        pub const media_types: []const []const u8 = if (file_names.len > 0)
+        pub const media_types: []const []const u8 = if (fields.files.len > 0)
             &.{multipart_type}
         else
             &.{ multipart_type, urlencoded_type };
@@ -230,67 +226,67 @@ pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
                 .max_parts = config.max_parts,
                 .max_part_header_size = config.max_part_header_size,
             }) catch |err| switch (err) {
-                error.InvalidBody => {
-                    const media = negotiation.matchContentType(&form.media_types, content_type) catch multipart_type;
-                    const issues = try arena.alloc(Issue, 1);
-                    issues[0] = .{ .code = .{ .custom = try std.fmt.allocPrint(arena, "must be valid {s}", .{media}) } };
-                    return .{ .value = null, .issues = issues, .malformed = true };
-                },
+                error.InvalidBody => return .{ .value = null, .issues = try malformedIssues(arena, content_type), .malformed = true },
                 else => |e| return e,
             };
 
             var issues: std.ArrayList(Issue) = .empty;
-
             const text = try Text.parseFieldsLeaky(arena, data.fields.items());
-            for (text.issues()) |issue| {
-                if (!sentAsFileInstead(&data, issue)) try issues.append(arena, issue);
-            }
-            inline for (text_names) |name| {
-                if (data.file(name) != null) try issues.append(arena, fieldIssue(name, .{ .custom = "must not be a file" }));
-            }
-
-            inline for (file_names) |name| try checkFiles(arena, &data, name, comptime fileFieldOf(name), &issues);
-
+            try checkText(arena, &data, fields.text, text.issues(), &issues);
+            inline for (fields.files) |file| try checkFiles(arena, &data, file.name, file.field, &issues);
             if (issues.items.len > 0) return .{ .value = null, .issues = issues.items };
 
             var out: Type = undefined;
             const text_value = text.value().?;
-            inline for (text_names) |name| @field(out, name) = @field(text_value, name);
-            inline for (file_names) |name| {
-                const field = comptime fileFieldOf(name);
-                if (field.multiple) {
-                    var list: std.ArrayList(File) = .empty;
-                    var it = data.files(name);
-                    while (it.next()) |f| try list.append(arena, f);
-                    @field(out, name) = if (!field.required and list.items.len == 0) comptime defaultOf(Type, name) else list.items;
-                } else {
-                    @field(out, name) = if (field.required) data.file(name).? else data.file(name) orelse comptime defaultOf(Type, name);
-                }
-            }
+            inline for (fields.text) |name| @field(out, name) = @field(text_value, name);
+            inline for (fields.files) |file| @field(out, file.name) = try fileValue(arena, &data, Type, file);
             return .{ .value = out, .issues = &.{} };
         }
-
-        fn fileFieldOf(comptime name: []const u8) FileField {
-            for (names, file_fields) |n, file_field| {
-                if (mem.eql(u8, n, name)) return file_field.?;
-            }
-            unreachable;
-        }
-
-        /// schema-validator reports a text field sent as a file as missing; `parseLeaky`
-        /// reports `must not be a file` instead.
-        fn sentAsFileInstead(data: *const form.FormData, issue: Issue) bool {
-            if (issue.code != .required or issue.segments.len != 1) return false;
-            const field = switch (issue.segments[0]) {
-                .field => |f| f,
-                .index => return false,
-            };
-            inline for (text_names) |name| {
-                if (mem.eql(u8, field, name)) return data.file(name) != null;
-            }
-            return false;
-        }
     };
+}
+
+fn malformedIssues(arena: mem.Allocator, content_type: []const u8) ![]const Issue {
+    const media = negotiation.matchContentType(&form.media_types, content_type) catch multipart_type;
+    const issues = try arena.alloc(Issue, 1);
+    issues[0] = .{ .code = .{ .custom = try std.fmt.allocPrint(arena, "must be valid {s}", .{media}) } };
+    return issues;
+}
+
+/// Adds the issues `found` in the text fields `names`, and those of the ones sent as files.
+fn checkText(arena: mem.Allocator, data: *const form.FormData, comptime names: []const []const u8, found: []const Issue, issues: *std.ArrayList(Issue)) !void {
+    for (found) |issue| {
+        if (!sentAsFileInstead(data, names, issue)) try issues.append(arena, issue);
+    }
+    inline for (names) |name| {
+        if (data.file(name) != null) try issues.append(arena, fieldIssue(name, .{ .custom = "must not be a file" }));
+    }
+}
+
+/// schema-validator reports a text field sent as a file as missing; `checkText` reports
+/// `must not be a file` instead.
+fn sentAsFileInstead(data: *const form.FormData, comptime names: []const []const u8, issue: Issue) bool {
+    if (issue.code != .required or issue.segments.len != 1) return false;
+    const field = switch (issue.segments[0]) {
+        .field => |f| f,
+        .index => return false,
+    };
+    inline for (names) |name| {
+        if (mem.eql(u8, field, name)) return data.file(name) != null;
+    }
+    return false;
+}
+
+/// The value of the field `file` of `T`, once `checkFiles` has passed.
+fn fileValue(arena: mem.Allocator, data: *const form.FormData, comptime T: type, comptime file: NamedFile) !@FieldType(T, file.name) {
+    if (!file.field.multiple) {
+        if (file.field.required) return data.file(file.name).?;
+        return data.file(file.name) orelse comptime defaultOf(T, file.name);
+    }
+    var list: std.ArrayList(File) = .empty;
+    var it = data.files(file.name);
+    while (it.next()) |f| try list.append(arena, f);
+    if (!file.field.required and list.items.len == 0) return comptime defaultOf(T, file.name);
+    return list.items;
 }
 
 fn fieldIssue(comptime name: []const u8, code: sv.Code) Issue {
@@ -531,4 +527,22 @@ test "malformed bodies, urlencoded forms and limits" {
     try expectIssues(bad, &.{.{ "", "must be valid application/x-www-form-urlencoded" }});
     try testing.expectError(error.TooLarge, Search.parseLeaky(a, urlencoded_type, "q=1&q=2&q=3"));
     try testing.expectError(error.InvalidContentType, Upload.parseLeaky(a, "multipart/form-data", "--B--"));
+}
+
+fn WideBody(comptime field_count: usize) type {
+    @setEvalBranchQuota(100_000);
+    var names: [field_count][:0]const u8 = undefined;
+    for (&names, 0..) |*name, i| name.* = std.fmt.comptimePrint("field_{d}", .{i});
+    const default: []const u8 = "-";
+    const attrs: FieldAttributes = .{ .default_value_ptr = @ptrCast(&default) };
+    return @Struct(.auto, null, &names, &@splat([]const u8), &@splat(attrs));
+}
+
+test "plain structs with many fields" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const F = Form(WideBody(60), .{});
+    const value = (try F.parseLeaky(arena.allocator(), urlencoded_type, "field_59=x")).value.?;
+    try testing.expectEqualStrings("-", value.field_0);
+    try testing.expectEqualStrings("x", value.field_59);
 }

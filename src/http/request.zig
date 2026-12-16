@@ -205,7 +205,7 @@ const ChunkReader = struct {
     fn next(self: *ChunkReader, data: []const u8) !?Chunk {
         if (self.line == null) {
             // The "\r" may have been the last byte searched.
-            const line_end = mem.indexOfPos(u8, data, @max(self.pos, self.searched -| 1), "\r\n") orelse {
+            const line_end = mem.findPos(u8, data, @max(self.pos, self.searched -| 1), "\r\n") orelse {
                 self.searched = data.len;
                 return null;
             };
@@ -221,7 +221,7 @@ const ChunkReader = struct {
             if (mem.eql(u8, data[start .. start + 2], "\r\n")) {
                 return .{ .start = start, .len = 0, .next = start + 2 };
             }
-            const trailer_end = mem.indexOfPos(u8, data, @max(start, self.searched -| 3), "\r\n\r\n") orelse {
+            const trailer_end = mem.findPos(u8, data, @max(start, self.searched -| 3), "\r\n\r\n") orelse {
                 self.searched = data.len;
                 return null;
             };
@@ -242,7 +242,7 @@ const ChunkReader = struct {
 fn parseChunkSize(line: []const u8) !usize {
     var size_str = line;
     // Chunk extensions (";name=value") are allowed and ignored.
-    if (mem.indexOfScalar(u8, size_str, ';')) |extension_start| {
+    if (mem.findScalar(u8, size_str, ';')) |extension_start| {
         size_str = mem.trim(u8, size_str[0..extension_start], " \t");
     }
     if (size_str.len == 0) return error.InvalidCharacter;
@@ -258,7 +258,7 @@ fn parseChunkSize(line: []const u8) !usize {
 /// complete head.
 pub fn headLength(data: []const u8, searched: usize) ?usize {
     var pos: usize = @max(3, searched);
-    while (mem.indexOfScalarPos(u8, data, pos, '\n')) |lf| {
+    while (mem.findScalarPos(u8, data, pos, '\n')) |lf| {
         if (data[lf - 1] == '\r' and data[lf - 2] == '\n' and data[lf - 3] == '\r') {
             return lf + 1;
         }
@@ -278,15 +278,15 @@ pub fn parseRequest(self: *Request, request_raw: []u8) !void {
 
 /// Returns the offset of the first header line.
 fn parseRequestLine(self: *Request, request_raw: []u8) !usize {
-    const method_end = mem.indexOfScalar(u8, request_raw, ' ') orelse return HttpError.BadRequest;
+    const method_end = mem.findScalar(u8, request_raw, ' ') orelse return HttpError.BadRequest;
     self.method = std.meta.stringToEnum(std.http.Method, request_raw[0..method_end]) orelse return HttpError.MethodNotAllowed;
 
     const path_start = method_end + 1;
-    const path_end = mem.indexOfScalarPos(u8, request_raw, path_start, ' ') orelse return HttpError.BadRequest;
+    const path_end = mem.findScalarPos(u8, request_raw, path_start, ' ') orelse return HttpError.BadRequest;
     try parseTarget(self, request_raw[path_start..path_end]);
 
     const version_start = path_end + 1;
-    const version_end = mem.indexOfScalarPos(u8, request_raw, version_start, '\r') orelse return HttpError.BadRequest;
+    const version_end = mem.findScalarPos(u8, request_raw, version_start, '\r') orelse return HttpError.BadRequest;
     self.version = request_raw[version_start..version_end];
     for (supported_versions) |supported_version| {
         if (mem.eql(u8, self.version, supported_version)) break;
@@ -298,14 +298,14 @@ fn parseRequestLine(self: *Request, request_raw: []u8) !usize {
 
 /// Splits the target into path and query parameters, percent-decoding both in place.
 fn parseTarget(self: *Request, target: []u8) !void {
-    const query_start = mem.indexOfScalar(u8, target, '?') orelse target.len;
+    const query_start = mem.findScalar(u8, target, '?') orelse target.len;
     self.path = try percentDecode(target[0..query_start], .path);
     if (query_start == target.len) return;
 
     var query_iter = mem.splitScalar(u8, target[query_start + 1 ..], '&');
     while (query_iter.next()) |param_const| {
         const param = @constCast(param_const);
-        if (mem.indexOfScalar(u8, param, '=')) |equals_pos| {
+        if (mem.findScalar(u8, param, '=')) |equals_pos| {
             try slotOf(self).query_params.append(
                 try percentDecode(param[0..equals_pos], .query),
                 try percentDecode(param[equals_pos + 1 ..], .query),
@@ -330,11 +330,11 @@ fn parseHeaders(self: *Request, request_raw: []u8, start: usize) !usize {
             break;
         }
 
-        const line_end = mem.indexOfScalarPos(u8, request_raw, i, '\r') orelse return HttpError.BadRequest;
+        const line_end = mem.findScalarPos(u8, request_raw, i, '\r') orelse return HttpError.BadRequest;
         if (line_end + 1 >= request_raw.len or request_raw[line_end + 1] != '\n') {
             return HttpError.BadRequest;
         }
-        const colon_pos = mem.indexOfScalar(u8, request_raw[i..line_end], ':') orelse return HttpError.BadRequest;
+        const colon_pos = mem.findScalar(u8, request_raw[i..line_end], ':') orelse return HttpError.BadRequest;
 
         // No trimming of the name: whitespace before the colon must be rejected
         // (RFC 9112 §5.1), otherwise proxies and this server may disagree on the headers.
@@ -377,9 +377,9 @@ fn isSingletonHeader(name: []const u8) bool {
 fn isValidHost(host: []const u8) bool {
     const is_ipv6 = mem.startsWith(u8, host, "[");
     const name_len = if (is_ipv6)
-        (mem.indexOfScalar(u8, host, ']') orelse return false) + 1
+        (mem.findScalar(u8, host, ']') orelse return false) + 1
     else
-        mem.indexOfScalar(u8, host, ':') orelse host.len;
+        mem.findScalar(u8, host, ':') orelse host.len;
     const name = host[0..name_len];
     const suffix = host[name_len..];
     if (suffix.len > 0 and (suffix[0] != ':' or !isValidPort(suffix[1..]))) return false;

@@ -152,14 +152,14 @@ test "routes are chosen by path and method" {
         const received = try routedRequest(allocator, port, "HEAD /users");
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
-        try testing.expect(mem.indexOf(u8, received, "Content-Length: 4\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Content-Length: 4\r\n") != null);
         try testing.expect(mem.endsWith(u8, received, "\r\n\r\n"));
     }
     {
         const received = try routedRequest(allocator, port, "DELETE /users");
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 405 Method Not Allowed\r\n"));
-        try testing.expect(mem.indexOf(u8, received, "Allow: GET, HEAD, POST\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Allow: GET, HEAD, POST\r\n") != null);
     }
     {
         const received = try routedRequest(allocator, port, "GET /nope");
@@ -241,8 +241,8 @@ test "404 and 405 run the middlewares of the routers the path is under" {
             std.debug.print("{s} ({s}) got:\n{s}\n", .{ case[0], case[1], received });
             return err;
         };
-        try testing.expect(mem.indexOf(u8, received, "X-Seen: 1\r\n") != null);
-        const has_allow = mem.indexOf(u8, received, "Allow: GET, HEAD\r\n") != null;
+        try testing.expect(mem.find(u8, received, "X-Seen: 1\r\n") != null);
+        const has_allow = mem.find(u8, received, "Allow: GET, HEAD\r\n") != null;
         try testing.expectEqual(mem.startsWith(u8, case[2], "HTTP/1.1 405"), has_allow);
     }
     try testing.expectEqual(@as(u32, cases.len), guarded_requests.load(.monotonic));
@@ -464,31 +464,31 @@ test "produces negotiates the response type from Accept" {
         const received = try guardedRequest(allocator, port, "GET /doc", "");
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
-        try testing.expect(mem.indexOf(u8, received, "Content-Type: application/json\r\n") != null);
-        try testing.expect(mem.indexOf(u8, received, "Vary: Accept\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Content-Type: application/json\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Vary: Accept\r\n") != null);
         try testing.expect(mem.endsWith(u8, received, "\r\n\r\n{\"doc\":1}"));
     }
     {
         const received = try guardedRequest(allocator, port, "GET /doc", "Accept: application/json;q=0.5, text/*\r\n");
         defer allocator.free(received);
-        try testing.expect(mem.indexOf(u8, received, "Content-Type: text/html\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Content-Type: text/html\r\n") != null);
         try testing.expect(mem.endsWith(u8, received, "\r\n\r\n<p>doc</p>"));
     }
     {
         // HEAD keeps the type, drops the body.
         const received = try guardedRequest(allocator, port, "HEAD /doc", "Accept: text/html\r\n");
         defer allocator.free(received);
-        try testing.expect(mem.indexOf(u8, received, "Content-Type: text/html\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Content-Type: text/html\r\n") != null);
         try testing.expect(mem.endsWith(u8, received, "\r\n\r\n"));
     }
     {
         const received = try guardedRequest(allocator, port, "GET /doc", "Accept: image/png\r\n");
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 406 Not Acceptable\r\n"));
-        try testing.expect(mem.indexOf(u8, received, "Vary: Accept\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Vary: Accept\r\n") != null);
         // The negotiated type was dropped with the body; the error has its own.
         try testing.expectEqual(@as(usize, 1), mem.count(u8, received, "Content-Type:"));
-        try testing.expect(mem.indexOf(u8, received, "Content-Type: application/problem+json\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Content-Type: application/problem+json\r\n") != null);
     }
     {
         // The handler's own Content-Type wins; a single type needs no Vary.
@@ -496,8 +496,8 @@ test "produces negotiates the response type from Accept" {
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
         try testing.expectEqual(@as(usize, 1), mem.count(u8, received, "Content-Type:"));
-        try testing.expect(mem.indexOf(u8, received, "Content-Type: application/json; charset=utf-8\r\n") != null);
-        try testing.expect(mem.indexOf(u8, received, "Vary:") == null);
+        try testing.expect(mem.find(u8, received, "Content-Type: application/json; charset=utf-8\r\n") != null);
+        try testing.expect(mem.find(u8, received, "Vary:") == null);
     }
     {
         const received = try guardedRequest(allocator, port, "GET /own", "Accept: text/html\r\n");
@@ -584,8 +584,8 @@ test "consumes checks the Content-Type of request bodies" {
             std.debug.print("{s}: expected {s}, got:\n{s}\n", .{ c.line, c.status, received });
             return err;
         };
-        if (c.expect.len > 0) try testing.expect(mem.indexOf(u8, received, c.expect) != null);
-        if (c.absent.len > 0) try testing.expect(mem.indexOf(u8, received, c.absent) == null);
+        if (c.expect.len > 0) try testing.expect(mem.find(u8, received, c.expect) != null);
+        if (c.absent.len > 0) try testing.expect(mem.find(u8, received, c.absent) == null);
     }
 }
 

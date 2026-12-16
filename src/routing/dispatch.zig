@@ -69,7 +69,7 @@ pub const Dispatch = struct {
         self.respond() catch |err| {
             failure.respond(self.on_error, failure.of(response, err), request, response);
             if (self.allow.len > 0 and response.status == .method_not_allowed) {
-                response.addHeader("Allow", self.allow) catch http_response.setResponseError(response, 500);
+                response.addHeader("Allow", self.allow) catch http_response.setResponseError(response, .internal_server_error);
             }
             return err;
         };

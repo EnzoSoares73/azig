@@ -81,7 +81,7 @@ const Supervisor = struct {
         while (!deadline.passed()) {
             if (self.exited) return error.SupervisorExited;
             if (self.whoAnswers()) |pid| {
-                if (std.mem.indexOfScalar(c_int, excluded, pid) != null) return error.KilledWorkerAnswered;
+                if (std.mem.findScalar(c_int, excluded, pid) != null) return error.KilledWorkerAnswered;
                 return pid;
             } else |err| switch (err) {
                 error.WrongMarker => return err,
@@ -96,9 +96,9 @@ const Supervisor = struct {
         var exchange: Exchange = .{};
         const received = try exchange.run(&self.loop, self.port);
         if (!std.mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n")) return error.UnexpectedResponse;
-        const body_start = (std.mem.indexOf(u8, received, "\r\n\r\n") orelse return error.UnexpectedResponse) + 4;
+        const body_start = (std.mem.find(u8, received, "\r\n\r\n") orelse return error.UnexpectedResponse) + 4;
         const body = received[body_start..];
-        const space = std.mem.indexOfScalar(u8, body, ' ') orelse return error.UnexpectedResponse;
+        const space = std.mem.findScalar(u8, body, ' ') orelse return error.UnexpectedResponse;
         if (!std.mem.eql(u8, body[space + 1 ..], marker)) {
             std.debug.print("the worker got the argument {s}, expected {s}\n", .{ body[space + 1 ..], marker });
             return error.WrongMarker;

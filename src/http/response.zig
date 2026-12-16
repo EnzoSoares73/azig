@@ -230,12 +230,12 @@ fn reasonPhrase(status: std.http.Status) []const u8 {
 }
 
 /// Drops the body, and its `Content-Type`, keeping the other headers.
-pub fn setResponseError(self: *Response, code: u16) void {
+pub fn setResponseError(self: *Response, status: std.http.Status) void {
     const slot = slotOf(self);
     slot.headers.remove("Content-Type");
     self.headers = slot.headers.view();
     self.body = null;
-    self.status = @fromBackingInt(@as(u10, @intCast(code)));
+    self.status = status;
 }
 
 fn toString(self: *Response, allocator: mem.Allocator, send_body: bool) ![]u8 {
@@ -280,8 +280,8 @@ test "Response toString with small response" {
     defer testing.allocator.free(response_str);
 
     try testing.expect(mem.startsWith(u8, response_str, "HTTP/1.1 200 OK\r\n"));
-    try testing.expect(mem.indexOf(u8, response_str, "Content-Type: text/plain\r\n") != null);
-    try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 13\r\n") != null);
+    try testing.expect(mem.find(u8, response_str, "Content-Type: text/plain\r\n") != null);
+    try testing.expect(mem.find(u8, response_str, "Content-Length: 13\r\n") != null);
     try testing.expect(mem.endsWith(u8, response_str, "\r\n\r\nHello, World!"));
 }
 
@@ -300,8 +300,8 @@ test "Response toString with large response" {
     defer testing.allocator.free(response_str);
 
     try testing.expect(mem.startsWith(u8, response_str, "HTTP/1.1 200 OK\r\n"));
-    try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 5000\r\n") != null);
-    try testing.expect(mem.indexOf(u8, response_str, "\r\n\r\n").? + 4 + body_size == response_str.len);
+    try testing.expect(mem.find(u8, response_str, "Content-Length: 5000\r\n") != null);
+    try testing.expect(mem.find(u8, response_str, "\r\n\r\n").? + 4 + body_size == response_str.len);
 }
 
 test "Response status code strings" {
@@ -336,8 +336,8 @@ test "Response with no body" {
     defer testing.allocator.free(response_str);
 
     try testing.expect(mem.startsWith(u8, response_str, "HTTP/1.1 200 OK\r\n"));
-    try testing.expect(mem.indexOf(u8, response_str, "X-Empty: true\r\n") != null);
-    try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 0\r\n") != null);
+    try testing.expect(mem.find(u8, response_str, "X-Empty: true\r\n") != null);
+    try testing.expect(mem.find(u8, response_str, "Content-Length: 0\r\n") != null);
     try testing.expect(mem.endsWith(u8, response_str, "\r\n\r\n"));
 }
 
@@ -370,9 +370,9 @@ test "Response without send_body keeps Content-Length but omits the body (HEAD)"
     const response_str = try toString(response, testing.allocator, false);
     defer testing.allocator.free(response_str);
 
-    try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 13\r\n") != null);
+    try testing.expect(mem.find(u8, response_str, "Content-Length: 13\r\n") != null);
     try testing.expect(mem.endsWith(u8, response_str, "\r\n\r\n"));
-    try testing.expect(mem.indexOf(u8, response_str, "Hello") == null);
+    try testing.expect(mem.find(u8, response_str, "Hello") == null);
 }
 
 test "Response addHeader rejects header injection" {
@@ -394,14 +394,14 @@ test "Response setResponseError keeps the headers and drops the body" {
     const response = &slot.response;
     try response.addHeader("Access-Control-Allow-Origin", "*");
     response.body = "partial";
-    setResponseError(response, 404);
+    setResponseError(response, .not_found);
 
     const response_str = try toString(response, testing.allocator, true);
     defer testing.allocator.free(response_str);
 
     try testing.expect(mem.startsWith(u8, response_str, "HTTP/1.1 404 Not Found\r\n"));
-    try testing.expect(mem.indexOf(u8, response_str, "Access-Control-Allow-Origin: *\r\n") != null);
-    try testing.expect(mem.indexOf(u8, response_str, "Content-Length: 0\r\n") != null);
+    try testing.expect(mem.find(u8, response_str, "Access-Control-Allow-Origin: *\r\n") != null);
+    try testing.expect(mem.find(u8, response_str, "Content-Length: 0\r\n") != null);
     try testing.expect(mem.endsWith(u8, response_str, "\r\n\r\n"));
 }
 
@@ -473,7 +473,7 @@ test "Response setResponseError drops the body's Content-Type" {
     try response.setHeader("Content-Type", "application/json");
     try response.addHeader("X-Request-Id", "1");
     response.body = "{}";
-    setResponseError(response, 500);
+    setResponseError(response, .internal_server_error);
 
     const out = try toString(response, testing.allocator, true);
     defer testing.allocator.free(out);

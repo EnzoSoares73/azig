@@ -2,6 +2,7 @@ const std = @import("std");
 const uv = @import("uv");
 const util = @import("../util.zig");
 const sockets = @import("sockets.zig");
+const logRoutes = @import("route_log.zig").logRoutes;
 const Libuv = @import("../io/libuv.zig").Libuv;
 const Scheduler = @import("../jobs/scheduler.zig").Scheduler;
 const Role = @import("../jobs/scheduler.zig").Role;
@@ -60,8 +61,8 @@ pub fn Worker(comptime internals: anytype) type {
             defer allocator.destroy(ctx);
             initContext(ctx, self);
 
-            try internals.initPools(ctx);
-            defer internals.deinitPools(ctx);
+            try ctx.initPools();
+            defer ctx.deinitPools();
             logger.debug("Pools allocated", .{});
 
             var loop: uv.uv_loop_t = undefined;
@@ -70,9 +71,7 @@ pub fn Worker(comptime internals: anytype) type {
             // and in-flight requests finish.
             defer util.closeLoop(&loop);
 
-            // Never keeps the loop alive: it is stopped whenever no connection has a deadline.
-            try util.uvCheck(uv.uv_timer_init(&loop, &ctx.deadline_timer), "initialize the deadline timer", error.LoopInitFailed);
-            ctx.deadline_timer.data = ctx;
+            try ctx.deadlines.init(&loop, internals.onDeadline);
 
             // Deinit runs before closeLoop, once uv_run returned, i.e. every handler task finished.
             var lio: Libuv = undefined;
@@ -110,7 +109,7 @@ pub fn Worker(comptime internals: anytype) type {
             switch (source) {
                 .socket => if (worker.index == 0) {
                     logger.info("Server listening on {s}:{d} with {d} threads", .{ config.listen.address, self.bound_port, self.workers.len });
-                    internals.logRoutes(allocator, self.routes.list);
+                    logRoutes(allocator, self.routes.list);
                 },
                 .supervisor => _ = uv.uv_read_start(@ptrCast(&handles.channel), allocChannelBuffer, onChannelRead),
             }
@@ -132,11 +131,7 @@ pub fn Worker(comptime internals: anytype) type {
                 .handler_timeout = util.milliseconds(config.limits.handler_timeout),
                 .max_connections = config.limits.max_connections,
                 .connections = 0,
-                .deadline_timer = undefined,
-                .deadline_timer_due = null,
-                .idle_list = .{},
-                .handler_list = .{},
-                .linger_list = .{},
+                .deadlines = undefined,
                 .max_payload_size = config.limits.max_payload_size,
             };
         }

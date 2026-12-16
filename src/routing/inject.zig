@@ -431,16 +431,15 @@ fn extractorTypes(comptime f: anytype, comptime middlewares: anytype) []const ty
             const params = if (i == 0) paramTypes(f) else paramTypes(middlewares[i - 1]);
             for (params) |maybe_t| {
                 const T = extractorOf(maybe_t orelse continue) orelse continue;
-                if (std.mem.indexOfScalar(type, distinct, T) == null) distinct = distinct ++ &[_]type{T};
+                if (std.mem.findScalar(type, distinct, T) == null) distinct = distinct ++ &[_]type{T};
             }
         }
         var sorted = distinct[0..distinct.len].*;
-        for (0..sorted.len) |i| {
-            var j = i;
-            while (j > 0 and orderOf(sorted[j - 1]) > orderOf(sorted[j])) : (j -= 1) {
-                std.mem.swap(type, &sorted[j - 1], &sorted[j]);
+        std.sort.insertion(type, &sorted, {}, struct {
+            fn lessThan(_: void, A: type, B: type) bool {
+                return orderOf(A) < orderOf(B);
             }
-        }
+        }.lessThan);
         const final = sorted;
         return &final;
     }
@@ -450,8 +449,8 @@ fn extractorTypes(comptime f: anytype, comptime middlewares: anytype) []const ty
 fn useOf(comptime f: anytype, comptime T: type) enum { none, optional, required } {
     comptime {
         const params = paramTypes(f);
-        if (std.mem.indexOfScalar(?type, params, T) != null) return .required;
-        if (std.mem.indexOfScalar(?type, params, ?T) != null) return .optional;
+        if (std.mem.findScalar(?type, params, T) != null) return .required;
+        if (std.mem.findScalar(?type, params, ?T) != null) return .optional;
         return .none;
     }
 }
@@ -561,12 +560,12 @@ fn checkInjected(comptime Injected: type, comptime RequestContext: type) void {
         @compileError("injected values must be a tuple, like .{ &db, config }, got " ++ @typeName(Injected));
     const info = type_info.@"struct";
     for (info.field_types, 0..) |T, i| {
-        if (std.mem.indexOfScalar(type, info.field_types[0..i], T) != null)
+        if (std.mem.findScalar(type, info.field_types[0..i], T) != null)
             @compileError("injected values hold two " ++ @typeName(T) ++ "; wrap one in its own struct to tell them apart");
         if (extractorOf(T) != null)
             @compileError("cannot inject " ++ @typeName(T) ++ ": it is an extractor");
         const reserved = [_]type{ std.Io, *Request, *const Request, *Response, std.mem.Allocator, Next, ExtractContext, *Issues };
-        if (std.mem.indexOfScalar(type, &reserved, T) != null or (RequestContext != void and T == *RequestContext))
+        if (std.mem.findScalar(type, &reserved, T) != null or (RequestContext != void and T == *RequestContext))
             @compileError("cannot inject " ++ @typeName(T) ++ ": azig already fills parameters of that type");
     }
 }
@@ -649,7 +648,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             inline for (comptime paramTypes(f), 0..) |maybe_t, i| {
                 const T = maybe_t.?;
                 if (comptime extractorOf(T)) |E| {
-                    const extracted = store[comptime std.mem.indexOfScalar(type, types, E).?];
+                    const extracted = store[comptime std.mem.findScalar(type, types, E).?];
                     args[i] = if (comptime T == E) extracted.value else switch (extracted) {
                         .value => |v| v,
                         .missing => null,
@@ -1177,7 +1176,7 @@ test "cookie extractors" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const set_cookie = try @import("../http/cookie.zig").formatSigned(scratch.allocator(), signer, std.Io.Clock.real.now(testing.io).toSeconds(), "session", "user:42", .{ .max_age = .fromSeconds(60), .path = null, .same_site = null });
-    const signed = set_cookie["session=".len..std.mem.indexOfScalar(u8, set_cookie, ';').?];
+    const signed = set_cookie["session=".len..std.mem.findScalar(u8, set_cookie, ';').?];
 
     const raw = try std.fmt.allocPrint(scratch.allocator(), "GET / HTTP/1.1\r\nHost: x\r\nCookie: session=forged.AAAA; theme=dark; session={s}\r\n\r\n", .{signed});
     var h: Harness = undefined;

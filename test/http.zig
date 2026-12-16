@@ -528,8 +528,8 @@ test "bytes sent after an inactivity timeout are ignored and the server keeps se
         defer allocator.free(received);
         if (received.len > 0) {
             try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 408 "));
-            try testing.expect(mem.indexOf(u8, received, "/late") == null);
-            try testing.expect(mem.indexOf(u8, received, "200 OK") == null);
+            try testing.expect(mem.find(u8, received, "/late") == null);
+            try testing.expect(mem.find(u8, received, "200 OK") == null);
         }
     }
 

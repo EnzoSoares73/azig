@@ -111,7 +111,7 @@ fn parseUrlencoded(arena: mem.Allocator, body: []const u8, options: Options) Err
         if (pair.len == 0) continue;
         count += 1;
         if (count > options.max_parts) return error.TooLarge;
-        const eq = mem.indexOfScalar(u8, pair, '=') orelse pair.len;
+        const eq = mem.findScalar(u8, pair, '=') orelse pair.len;
         const name = try decode(arena, pair[0..eq]);
         const value = if (eq < pair.len) try decode(arena, pair[eq + 1 ..]) else "";
         try form.fields.append(name, value);

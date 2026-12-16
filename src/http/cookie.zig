@@ -65,7 +65,7 @@ pub fn formatSigned(arena: mem.Allocator, signer: Signer, now: i64, name: []cons
 /// The value `formatSigned` signed, decoded into `arena`; null when the MAC doesn't match, the
 /// expiry has passed, or `signed` isn't in that format.
 pub fn verify(arena: mem.Allocator, signer: Signer, now: i64, name: []const u8, signed: []const u8) mem.Allocator.Error!?[]u8 {
-    const dot = mem.lastIndexOfScalar(u8, signed, '.') orelse return null;
+    const dot = mem.findScalarLast(u8, signed, '.') orelse return null;
     const body = signed[0..dot];
     const encoded_mac = signed[dot + 1 ..];
     var mac: [HmacSha256.mac_length]u8 = undefined;
@@ -74,7 +74,7 @@ pub fn verify(arena: mem.Allocator, signer: Signer, now: i64, name: []const u8, 
     if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, mac, macOf(signer, name, body))) return null;
 
     var encoded = body;
-    if (mem.indexOfScalar(u8, body, '.')) |i| {
+    if (mem.findScalar(u8, body, '.')) |i| {
         const expiry = std.fmt.parseInt(i64, body[i + 1 ..], 10) catch return null;
         if (now >= expiry) return null;
         encoded = body[0..i];
@@ -105,10 +105,10 @@ pub const Iterator = struct {
         if (it.name.len == 0) return null;
         while (true) {
             while (it.rest.len == 0) it.rest = it.headers.next() orelse return null;
-            const end = mem.indexOfScalar(u8, it.rest, ';') orelse it.rest.len;
+            const end = mem.findScalar(u8, it.rest, ';') orelse it.rest.len;
             const pair = it.rest[0..end];
             it.rest = if (end < it.rest.len) it.rest[end + 1 ..] else "";
-            const eq = mem.indexOfScalar(u8, pair, '=') orelse continue;
+            const eq = mem.findScalar(u8, pair, '=') orelse continue;
             if (mem.eql(u8, mem.trim(u8, pair[0..eq], " \t"), it.name)) return mem.trim(u8, pair[eq + 1 ..], " \t");
         }
     }
@@ -299,7 +299,7 @@ test "signed cookies stop verifying at their expiry" {
     const signer: Signer = try .init(&test_key);
 
     const set_cookie = try formatSigned(a, signer, 1_000, "id", "v", .{ .max_age = .fromSeconds(60), .path = null, .same_site = null });
-    const signed = set_cookie["id=".len..mem.indexOfScalar(u8, set_cookie, ';').?];
+    const signed = set_cookie["id=".len..mem.findScalar(u8, set_cookie, ';').?];
     try testing.expectEqualStrings("v", (try verify(a, signer, 1_059, "id", signed)).?);
     try testing.expectEqual(null, try verify(a, signer, 1_060, "id", signed));
 }

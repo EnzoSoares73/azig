@@ -82,7 +82,7 @@ pub const PartIterator = struct {
         const raw_headers = try it.readHeaders();
         var part = try parseHeaders(it.arena, raw_headers);
 
-        const end = mem.indexOfPos(u8, it.body, it.pos, it.delimiter()) orelse return error.Malformed;
+        const end = mem.findPos(u8, it.body, it.pos, it.delimiter()) orelse return error.Malformed;
         part.data = it.body[it.pos..end];
         it.pos = end + it.delimiter_len;
         try it.afterDelimiter();
@@ -94,7 +94,7 @@ pub const PartIterator = struct {
         if (mem.startsWith(u8, it.body, dash_boundary)) {
             it.pos = dash_boundary.len;
         } else {
-            const start = mem.indexOf(u8, it.body, it.delimiter()) orelse return error.Malformed;
+            const start = mem.find(u8, it.body, it.delimiter()) orelse return error.Malformed;
             it.pos = start + it.delimiter_len;
         }
         try it.afterDelimiter();
@@ -121,7 +121,7 @@ pub const PartIterator = struct {
         }
         const limit = it.limits.max_part_header_size;
         const window = rest[0..@min(rest.len, @as(usize, limit) + 4)];
-        const end = mem.indexOf(u8, window, "\r\n\r\n") orelse
+        const end = mem.find(u8, window, "\r\n\r\n") orelse
             return if (window.len < rest.len) error.PartHeadersTooLarge else error.Malformed;
         it.pos += end + 4;
         return rest[0..end];
@@ -135,7 +135,7 @@ fn parseHeaders(arena: mem.Allocator, raw_headers: []const u8) Error!Part {
     var lines = mem.splitSequence(u8, raw_headers, "\r\n");
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == ' ' or line[0] == '\t') return error.Malformed;
-        const colon = mem.indexOfScalar(u8, line, ':') orelse return error.Malformed;
+        const colon = mem.findScalar(u8, line, ':') orelse return error.Malformed;
         const name = line[0..colon];
         const value = mem.trim(u8, line[colon + 1 ..], " \t");
         if (!http_header.isValidName(name) or !http_header.isValidValue(value)) return error.Malformed;
@@ -160,7 +160,7 @@ fn parseHeaders(arena: mem.Allocator, raw_headers: []const u8) Error!Part {
     };
 
     const d = disposition orelse return error.Malformed;
-    const disposition_type = mem.trim(u8, d[0 .. mem.indexOfScalar(u8, d, ';') orelse d.len], " \t");
+    const disposition_type = mem.trim(u8, d[0 .. mem.findScalar(u8, d, ';') orelse d.len], " \t");
     if (!ascii.eqlIgnoreCase(disposition_type, "form-data")) return error.Malformed;
 
     var name: ?[]const u8 = null;

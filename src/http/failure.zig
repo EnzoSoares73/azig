@@ -53,9 +53,7 @@ pub fn problemJson(failure: Failure, _: ?*const Request, response: *Response) !v
     response.body = out.written();
 }
 
-pub fn statusOf(err: HttpError) std.http.Status {
-    return @fromBackingInt(@as(u10, @intCast(http_error.errorToStatusCode(err))));
-}
+pub const statusOf = http_error.statusOf;
 
 /// The failure `err` stands for: an `HttpError`'s status, or a 500, with what `response.fail`
 /// or validation recorded for that error.
@@ -74,9 +72,9 @@ pub fn of(response: *Response, err: anyerror) Failure {
 /// Replaces the response with `format`'s answer to `failure`, or with the bare status when
 /// `format` fails.
 pub fn respond(format: Formatter, failure: Failure, request: ?*const Request, response: *Response) void {
-    http_response.setResponseError(response, @backingInt(failure.status));
+    http_response.setResponseError(response, failure.status);
     formatInto(format, failure, request, response) catch {
-        http_response.setResponseError(response, @backingInt(failure.status));
+        http_response.setResponseError(response, failure.status);
     };
 }
 

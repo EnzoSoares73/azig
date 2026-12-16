@@ -42,47 +42,47 @@ pub const HttpError = error{
     NetworkAuthenticationRequired,
 };
 
-pub fn errorToStatusCode(err: HttpError) u16 {
+pub fn statusOf(err: HttpError) std.http.Status {
     return switch (err) {
-        HttpError.BadRequest => 400,
-        HttpError.Unauthorized => 401,
-        HttpError.PaymentRequired => 402,
-        HttpError.Forbidden => 403,
-        HttpError.NotFound => 404,
-        HttpError.MethodNotAllowed => 405,
-        HttpError.NotAcceptable => 406,
-        HttpError.ProxyAuthenticationRequired => 407,
-        HttpError.RequestTimeout => 408,
-        HttpError.Conflict => 409,
-        HttpError.Gone => 410,
-        HttpError.LengthRequired => 411,
-        HttpError.PreconditionFailed => 412,
-        HttpError.PayloadTooLarge => 413,
-        HttpError.UriTooLong => 414,
-        HttpError.UnsupportedMediaType => 415,
-        HttpError.RangeNotSatisfiable => 416,
-        HttpError.ExpectationFailed => 417,
-        HttpError.MisdirectedRequest => 421,
-        HttpError.UnprocessableContent => 422,
-        HttpError.Locked => 423,
-        HttpError.FailedDependency => 424,
-        HttpError.TooEarly => 425,
-        HttpError.UpgradeRequired => 426,
-        HttpError.PreconditionRequired => 428,
-        HttpError.TooManyRequests => 429,
-        HttpError.RequestHeaderFieldsTooLarge => 431,
-        HttpError.UnavailableForLegalReasons => 451,
-        HttpError.InternalServerError => 500,
-        HttpError.NotImplemented => 501,
-        HttpError.BadGateway => 502,
-        HttpError.ServiceUnavailable => 503,
-        HttpError.GatewayTimeout => 504,
-        HttpError.HttpVersionNotSupported => 505,
-        HttpError.VariantAlsoNegotiates => 506,
-        HttpError.InsufficientStorage => 507,
-        HttpError.LoopDetected => 508,
-        HttpError.NotExtended => 510,
-        HttpError.NetworkAuthenticationRequired => 511,
+        HttpError.BadRequest => .bad_request,
+        HttpError.Unauthorized => .unauthorized,
+        HttpError.PaymentRequired => .payment_required,
+        HttpError.Forbidden => .forbidden,
+        HttpError.NotFound => .not_found,
+        HttpError.MethodNotAllowed => .method_not_allowed,
+        HttpError.NotAcceptable => .not_acceptable,
+        HttpError.ProxyAuthenticationRequired => .proxy_auth_required,
+        HttpError.RequestTimeout => .request_timeout,
+        HttpError.Conflict => .conflict,
+        HttpError.Gone => .gone,
+        HttpError.LengthRequired => .length_required,
+        HttpError.PreconditionFailed => .precondition_failed,
+        HttpError.PayloadTooLarge => .payload_too_large,
+        HttpError.UriTooLong => .uri_too_long,
+        HttpError.UnsupportedMediaType => .unsupported_media_type,
+        HttpError.RangeNotSatisfiable => .range_not_satisfiable,
+        HttpError.ExpectationFailed => .expectation_failed,
+        HttpError.MisdirectedRequest => .misdirected_request,
+        HttpError.UnprocessableContent => .unprocessable_entity,
+        HttpError.Locked => .locked,
+        HttpError.FailedDependency => .failed_dependency,
+        HttpError.TooEarly => .too_early,
+        HttpError.UpgradeRequired => .upgrade_required,
+        HttpError.PreconditionRequired => .precondition_required,
+        HttpError.TooManyRequests => .too_many_requests,
+        HttpError.RequestHeaderFieldsTooLarge => .request_header_fields_too_large,
+        HttpError.UnavailableForLegalReasons => .unavailable_for_legal_reasons,
+        HttpError.InternalServerError => .internal_server_error,
+        HttpError.NotImplemented => .not_implemented,
+        HttpError.BadGateway => .bad_gateway,
+        HttpError.ServiceUnavailable => .service_unavailable,
+        HttpError.GatewayTimeout => .gateway_timeout,
+        HttpError.HttpVersionNotSupported => .http_version_not_supported,
+        HttpError.VariantAlsoNegotiates => .variant_also_negotiates,
+        HttpError.InsufficientStorage => .insufficient_storage,
+        HttpError.LoopDetected => .loop_detected,
+        HttpError.NotExtended => .not_extended,
+        HttpError.NetworkAuthenticationRequired => .network_authentication_required,
     };
 }
 
@@ -99,11 +99,11 @@ pub fn toHttpError(err: anyerror, default_err: HttpError) HttpError {
 test "every HttpError maps to a distinct 4xx or 5xx code with a reason phrase" {
     var seen: std.StaticBitSet(600) = .empty;
     inline for (@typeInfo(HttpError).error_set.error_names.?) |name| {
-        const code = errorToStatusCode(@field(HttpError, name));
+        const status = statusOf(@field(HttpError, name));
+        const code = @backingInt(status);
         try std.testing.expect(code >= 400 and code < 600);
         try std.testing.expect(!seen.isSet(code));
         seen.set(code);
-        const status: std.http.Status = @fromBackingInt(@intCast(code));
         try std.testing.expect(status.phrase() != null);
     }
 }

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const uv = @import("uv");
 const util = @import("../util.zig");
 const sockets = @import("sockets.zig");
+const logRoutes = @import("route_log.zig").logRoutes;
 const logger = std.log.scoped(.server);
 
 pub const supported = switch (builtin.os.tag) {
@@ -125,7 +126,7 @@ pub fn Supervisor(comptime internals: anytype) type {
 
             if (!internals.isStopping(self)) for (sup.slots) |*slot| spawn(slot);
             logger.info("Server listening on {s}:{d} with {d} worker processes of {d} threads", .{ config.listen.address, port, sup.processes, sup.threads });
-            internals.logRoutes(allocator, self.routes.list);
+            logRoutes(allocator, self.routes.list);
             _ = uv.uv_run(loop, uv.UV_RUN_DEFAULT);
         }
 
@@ -391,7 +392,7 @@ test "processArgs reads back this process's arguments" {
     const args = try processArgs(arena_state.allocator(), &loop);
     try testing.expect(args.len >= 1);
     // On Windows the whole command line is one argument; it starts with the executable.
-    try testing.expect(std.mem.indexOf(u8, std.mem.span(args[0].?), "test") != null);
+    try testing.expect(std.mem.find(u8, std.mem.span(args[0].?), "test") != null);
 }
 
 test "readFile reads a whole file through libuv" {

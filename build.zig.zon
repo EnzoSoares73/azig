@@ -9,8 +9,8 @@
             .hash = "libuv-1.53.0-htqqv09uAAARV-6ZqCVoCzfQ9y0UnGaUXEnkcmgbWgCW",
         },
         .schema_validator = .{
-            .url = "git+https://github.com/EnzoSoares73/schema-validator?ref=v1.1.0#abf9b47f585bc863c3d33ef4e51ad41a9a06df41",
-            .hash = "schema_validator-1.1.0-Zwl3KpHZAgAxp4hKhsQzeIhlQGLM7XOgGuYEgVrolpNg",
+            .url = "git+https://github.com/EnzoSoares73/schema-validator?ref=v1.1.1#610346e481c9095cd628c7d905b3e25c606fec75",
+            .hash = "schema_validator-1.1.1-Zwl3Kr7fAgAWUhCpZ8QeoQwxCZbh8xShwd3JHzhJ6gXB",
         },
     },
     .paths = .{

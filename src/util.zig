@@ -12,7 +12,7 @@ pub fn comptimeJoin(comptime list: anytype, comptime separator: []const u8) []co
 
 /// The index of the first field of type `T` in the tuple `Tuple`.
 pub fn fieldIndexOfType(comptime Tuple: type, comptime T: type) ?usize {
-    return std.mem.indexOfScalar(type, @typeInfo(Tuple).@"struct".field_types, T);
+    return std.mem.findScalar(type, @typeInfo(Tuple).@"struct".field_types, T);
 }
 
 pub fn shrinkOrClear(list: anytype, allocator: std.mem.Allocator, max_capacity: usize) void {
@@ -36,7 +36,7 @@ pub fn seconds(d: std.Io.Duration) u32 {
 
 fn wholeUnits(d: std.Io.Duration, unit: i96, max: i96) u64 {
     if (d.nanoseconds <= 0) return 0;
-    return @intCast(@min(@divFloor(d.nanoseconds - 1, unit) + 1, max));
+    return @intCast(@min(@divCeil(d.nanoseconds, unit), max));
 }
 
 /// Logs a failed libuv call (as a warning: the caller decides how serious it is), returns `err`.

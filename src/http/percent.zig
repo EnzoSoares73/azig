@@ -36,7 +36,7 @@ pub fn decode(dest: []u8, src: []const u8, comptime mode: Mode) error{Invalid}![
 
 /// The copy may be shorter than its allocation, so `arena` should be an arena.
 pub fn decodeAlloc(arena: mem.Allocator, src: []const u8) (error{Invalid} || mem.Allocator.Error)![]const u8 {
-    if (mem.indexOfAny(u8, src, "%+") == null) return src;
+    if (mem.findAny(u8, src, "%+") == null) return src;
     return decode(try arena.alloc(u8, src.len), src, .query);
 }
 

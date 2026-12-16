@@ -483,15 +483,15 @@ const BuildNode = struct {
 fn build(comptime Injector: type, comptime root: Router) []const CNode {
     comptime {
         @setEvalBranchQuota(1_000_000);
-        var nodes: [max_nodes]BuildNode = undefined;
+        var builder: Builder = .{ .Injector = Injector };
         // The root's middlewares cover every path, even outside a root `path`.
-        nodes[0] = .{ .mount = compileMiddlewares(Injector, root.middlewares, true), .on_error = root.on_error orelse failure.problemJson };
-        var count: u16 = 1;
-        insert(Injector, &nodes, &count, 0, root, &.{}, &.{}, &.{}, .{});
-        checkShadowing(nodes[0..count], 0);
+        builder.nodes[0] = .{ .mount = compileMiddlewares(Injector, root.middlewares, true), .on_error = root.on_error orelse failure.problemJson };
+        builder.addRouter(0, root, .{});
+        const nodes = builder.nodes[0..builder.count];
+        checkShadowing(nodes, 0);
 
-        var out: [count]CNode = undefined;
-        for (nodes[0..count], 0..) |*b, i| {
+        var out: [nodes.len]CNode = undefined;
+        for (nodes, 0..) |*b, i| {
             var kvs: [b.len]struct { []const u8, u16 } = undefined;
             for (0..b.len) |j| kvs[j] = .{ b.keys[j], b.vals[j] };
             var entries = b.entries[0..b.entries_len].*;
@@ -512,55 +512,122 @@ fn build(comptime Injector: type, comptime root: Router) []const CNode {
     }
 }
 
-fn insert(
-    comptime Injector: type,
-    comptime nodes: *[max_nodes]BuildNode,
-    comptime count: *u16,
-    comptime parent: u16,
-    comptime router: Router,
-    comptime inherited: []const MiddlewareFn,
-    comptime inherited_miss: []const MiddlewareFn,
-    comptime inherited_sources: []const Router.Middlewares,
-    comptime inherited_config: RouteConfig,
-) void {
-    const at = descend(nodes, count, parent, router.path);
-    const mws: []const MiddlewareFn = inherited ++ compileMiddlewares(Injector, router.middlewares, false);
-    const miss_mws: []const MiddlewareFn = inherited_miss ++ compileMiddlewares(Injector, router.middlewares, true);
-    const sources = inherited_sources ++ &[_]Router.Middlewares{router.middlewares};
-    const cfg = inherited_config.merge(.of(router));
-    mount(&nodes[at], miss_mws, cfg.on_error orelse failure.problemJson, inherited_config.on_error orelse failure.problemJson);
+/// What a router passes down to its routes and nested routers.
+const Scope = struct {
+    middlewares: []const MiddlewareFn = &.{},
+    /// Those of `middlewares` that also run when no route matches.
+    miss_middlewares: []const MiddlewareFn = &.{},
+    /// Where `middlewares` come from, to check their params.
+    sources: []const Router.Middlewares = &.{},
+    config: RouteConfig = .{},
 
-    for (router.routes) |h| {
-        const n = &nodes[descend(nodes, count, at, h.path)];
-        for (n.handlers()) |e| {
-            if (e.method == null or h.method == null)
-                @compileError("route " ++ n.path ++ " has a handler for any method and another one; keep only one");
-            if (e.method == h.method)
-                @compileError("duplicate route: " ++ @tagName(h.method.?) ++ " " ++ n.path);
+    fn enter(comptime outer: Scope, comptime Injector: type, comptime router: Router) Scope {
+        return .{
+            .middlewares = outer.middlewares ++ compileMiddlewares(Injector, router.middlewares, false),
+            .miss_middlewares = outer.miss_middlewares ++ compileMiddlewares(Injector, router.middlewares, true),
+            .sources = outer.sources ++ &[_]Router.Middlewares{router.middlewares},
+            .config = outer.config.merge(.of(router)),
+        };
+    }
+
+    fn onError(comptime scope: Scope) Formatter {
+        return scope.config.on_error orelse failure.problemJson;
+    }
+};
+
+/// The tree being built. Nodes refer to each other by index.
+const Builder = struct {
+    Injector: type,
+    nodes: [max_nodes]BuildNode = undefined,
+    /// Starts with the root.
+    count: u16 = 1,
+
+    /// Adds `router` and everything below it under the node `parent`.
+    fn addRouter(comptime b: *Builder, comptime parent: u16, comptime router: Router, comptime outer: Scope) void {
+        const at = b.descend(parent, router.path);
+        const scope = outer.enter(b.Injector, router);
+        mount(&b.nodes[at], scope.miss_middlewares, scope.onError(), outer.onError());
+
+        for (router.routes) |route| b.addRoute(at, route, scope);
+
+        for (router.routers, 0..) |r, i| {
+            // Routers without a path only group routes; any number of them may sit side by side.
+            for (router.routers[0..i]) |prev| {
+                if (r.path.len != 0 and prev.path.len != 0 and std.mem.eql(u8, normalize(prev.path), normalize(r.path)))
+                    @compileError("routers with the same path under " ++ b.nodes[at].path ++ ": \"" ++
+                        prev.path ++ "\" and \"" ++ r.path ++ "\"; merge them into one");
+            }
+            b.addRouter(at, r, scope);
         }
-        checkPathParams(h, sources, n.path);
-        const where = whereOf(h.method, n.path);
-        const own = inject.configFor(h.function(), h.middlewares.tuple(), h.config, where);
+    }
+
+    fn addRoute(comptime b: *Builder, comptime parent: u16, comptime route: Router.Route, comptime scope: Scope) void {
+        const n = &b.nodes[b.descend(parent, route.path)];
+        for (n.handlers()) |e| {
+            if (e.method == null or route.method == null)
+                @compileError("route " ++ n.path ++ " has a handler for any method and another one; keep only one");
+            if (e.method == route.method)
+                @compileError("duplicate route: " ++ @tagName(route.method.?) ++ " " ++ n.path);
+        }
+        checkPathParams(route, scope.sources, n.path);
+        const where = whereOf(route.method, n.path);
+        const own = inject.configFor(route.function(), route.middlewares.tuple(), route.config, where);
         n.entries[n.entries_len] = .{
-            .method = h.method,
-            .endpoint = Injector.endpoint(h.function(), h.middlewares.tuple(), where),
-            .middlewares = mws,
+            .method = route.method,
+            .endpoint = b.Injector.endpoint(route.function(), route.middlewares.tuple(), where),
+            .middlewares = scope.middlewares,
             .allow = &.{},
-            .config = .resolve(cfg.merge(own), n.path),
+            .config = .resolve(scope.config.merge(own), n.path),
         };
         n.entries_len += 1;
     }
 
-    for (router.routers, 0..) |r, i| {
-        // Routers without a path only group routes; any number of them may sit side by side.
-        for (router.routers[0..i]) |prev| {
-            if (r.path.len != 0 and prev.path.len != 0 and std.mem.eql(u8, normalize(prev.path), normalize(r.path)))
-                @compileError("routers with the same path under " ++ nodes[at].path ++ ": \"" ++
-                    prev.path ++ "\" and \"" ++ r.path ++ "\"; merge them into one");
-        }
-        insert(Injector, nodes, count, at, r, mws, miss_mws, sources, cfg);
+    /// The node `path` leads to from `at`, created as needed.
+    fn descend(comptime b: *Builder, comptime at: u16, comptime path: []const u8) u16 {
+        var cur = at;
+        var it = std.mem.tokenizeScalar(u8, path, '/');
+        while (it.next()) |seg| cur = b.childOf(cur, seg);
+        return cur;
     }
-}
+
+    fn childOf(comptime b: *Builder, comptime at: u16, comptime seg: []const u8) u16 {
+        const n = &b.nodes[at];
+        const sep = if (std.mem.eql(u8, n.path, "/")) "" else "/";
+        if (seg[0] == ':') {
+            const name = seg[1..];
+            if (name.len == 0) @compileError("empty param name under " ++ n.path);
+            var ancestors = std.mem.tokenizeScalar(u8, n.path, '/');
+            while (ancestors.next()) |prev| {
+                if (prev[0] == ':' and std.mem.eql(u8, prev[1..], name))
+                    @compileError("param :" ++ name ++ " appears twice in route " ++ n.path ++ sep ++ seg);
+            }
+            if (n.param_name) |existing| {
+                if (!std.mem.eql(u8, existing, name))
+                    @compileError("conflicting params under " ++ n.path ++ ": :" ++ existing ++ " vs :" ++ name);
+                return n.param_child;
+            }
+            if (n.depth + 1 > max_params) @compileError("too many params in route " ++ n.path ++ sep ++ seg);
+            const id = b.newNode(n.path ++ sep ++ seg, n.depth + 1);
+            n.param_name = name;
+            n.param_child = id;
+            return id;
+        }
+        if (n.find(seg)) |v| return v;
+        if (n.len == max_children) @compileError("too many static children under " ++ n.path);
+        const id = b.newNode(n.path ++ sep ++ seg, n.depth);
+        n.keys[n.len] = seg;
+        n.vals[n.len] = id;
+        n.len += 1;
+        return id;
+    }
+
+    fn newNode(comptime b: *Builder, comptime path: []const u8, comptime depth: usize) u16 {
+        if (b.count == max_nodes) @compileError("too many route nodes; raise max_nodes in router.zig");
+        b.nodes[b.count] = .{ .path = path, .depth = depth };
+        b.count += 1;
+        return b.count - 1;
+    }
+};
 
 /// Every `Path` of a route must find its params in the route's path, or each request would fail.
 fn checkPathParams(comptime h: Router.Route, comptime sources: []const Router.Middlewares, comptime path: []const u8) void {
@@ -574,14 +641,6 @@ fn checkPathParams(comptime h: Router.Route, comptime sources: []const Router.Mi
                 @compileError(where ++ ": a middleware's Path needs a param :" ++ name ++ ", which the route does not have");
         }
     }
-}
-
-/// The node `path` leads to from `at`, created as needed.
-fn descend(comptime nodes: *[max_nodes]BuildNode, comptime count: *u16, comptime at: u16, comptime path: []const u8) u16 {
-    var cur = at;
-    var it = std.mem.tokenizeScalar(u8, path, '/');
-    while (it.next()) |seg| cur = childOf(nodes, count, cur, seg);
-    return cur;
 }
 
 /// When several routers cover the same node, misses there run only the middlewares
@@ -604,44 +663,6 @@ fn normalize(comptime path: []const u8) []const u8 {
     var it = std.mem.tokenizeScalar(u8, path, '/');
     while (it.next()) |seg| out = out ++ "/" ++ seg;
     return if (out.len == 0) "/" else out;
-}
-
-fn childOf(comptime nodes: *[max_nodes]BuildNode, comptime count: *u16, comptime at: u16, comptime seg: []const u8) u16 {
-    const n = &nodes[at];
-    const sep = if (std.mem.eql(u8, n.path, "/")) "" else "/";
-    if (seg[0] == ':') {
-        const name = seg[1..];
-        if (name.len == 0) @compileError("empty param name under " ++ n.path);
-        var ancestors = std.mem.tokenizeScalar(u8, n.path, '/');
-        while (ancestors.next()) |prev| {
-            if (prev[0] == ':' and std.mem.eql(u8, prev[1..], name))
-                @compileError("param :" ++ name ++ " appears twice in route " ++ n.path ++ sep ++ seg);
-        }
-        if (n.param_name) |existing| {
-            if (!std.mem.eql(u8, existing, name))
-                @compileError("conflicting params under " ++ n.path ++ ": :" ++ existing ++ " vs :" ++ name);
-            return n.param_child;
-        }
-        if (n.depth + 1 > max_params) @compileError("too many params in route " ++ n.path ++ sep ++ seg);
-        const id = newNode(nodes, count, n.path ++ sep ++ seg, n.depth + 1);
-        n.param_name = name;
-        n.param_child = id;
-        return id;
-    }
-    if (n.find(seg)) |v| return v;
-    if (n.len == max_children) @compileError("too many static children under " ++ n.path);
-    const id = newNode(nodes, count, n.path ++ sep ++ seg, n.depth);
-    n.keys[n.len] = seg;
-    n.vals[n.len] = id;
-    n.len += 1;
-    return id;
-}
-
-fn newNode(comptime nodes: *[max_nodes]BuildNode, comptime count: *u16, comptime path: []const u8, comptime depth: usize) u16 {
-    if (count.* == max_nodes) @compileError("too many route nodes; raise max_nodes in router.zig");
-    nodes[count.*] = .{ .path = path, .depth = depth };
-    count.* += 1;
-    return count.* - 1;
 }
 
 /// Rejects trees where "static beats param" would make a param route unreachable.

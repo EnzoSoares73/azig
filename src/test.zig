@@ -42,6 +42,10 @@ test {
     _ = @import("routing/inject.zig");
     _ = @import("routing/router.zig");
 
+    _ = @import("server/connection.zig");
+    _ = @import("server/deadlines.zig");
+    _ = @import("server/plan.zig");
+    _ = @import("server/route_log.zig");
     _ = @import("server/server.zig");
     _ = @import("server/sockets.zig");
     _ = @import("server/supervisor.zig");

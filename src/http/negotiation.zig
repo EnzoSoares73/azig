@@ -30,7 +30,7 @@ const MediaType = struct {
 };
 
 fn splitMediaType(s: []const u8) ?MediaType {
-    const slash = mem.indexOfScalar(u8, s, '/') orelse return null;
+    const slash = mem.findScalar(u8, s, '/') orelse return null;
     const t = s[0..slash];
     const sub = s[slash + 1 ..];
     if (!http_header.isValidName(t) or !http_header.isValidName(sub)) return null;
@@ -70,7 +70,7 @@ pub const Parameter = struct {
 
     /// Only `\"` and `\\` are escapes: browsers do not escape backslashes in filenames.
     pub fn value(p: Parameter, arena: mem.Allocator) mem.Allocator.Error![]const u8 {
-        if (!p.quoted or mem.indexOfScalar(u8, p.raw, '\\') == null) return p.raw;
+        if (!p.quoted or mem.findScalar(u8, p.raw, '\\') == null) return p.raw;
         const out = try arena.alloc(u8, p.raw.len);
         var w: usize = 0;
         var r: usize = 0;
@@ -92,7 +92,7 @@ pub const ParameterIterator = struct {
     pos: usize,
 
     pub fn init(header_value: []const u8) ParameterIterator {
-        const start = if (mem.indexOfScalar(u8, header_value, ';')) |i| i + 1 else header_value.len;
+        const start = if (mem.findScalar(u8, header_value, ';')) |i| i + 1 else header_value.len;
         return .{ .s = header_value, .pos = start };
     }
 
@@ -183,7 +183,7 @@ fn parseRange(element: []const u8) ?MediaRange {
     var q: Quality = 1000;
     while (parts.next()) |raw| {
         const param = mem.trim(u8, raw, " \t");
-        const eq = mem.indexOfScalar(u8, param, '=') orelse continue;
+        const eq = mem.findScalar(u8, param, '=') orelse continue;
         if (!ascii.eqlIgnoreCase(mem.trim(u8, param[0..eq], " \t"), "q")) continue;
         q = parseQuality(mem.trim(u8, param[eq + 1 ..], " \t")) orelse return null;
         break; // anything after q is an accept-ext

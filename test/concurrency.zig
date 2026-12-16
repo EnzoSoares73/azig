@@ -119,7 +119,7 @@ test "offloaded handlers block a pool thread, not the event loop" {
     const received = try raw_client.receiveAll(busy, allocator);
     defer allocator.free(received);
     try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 "));
-    try testing.expect(mem.indexOf(u8, received, "X-Middleware: ran\r\n") != null);
+    try testing.expect(mem.find(u8, received, "X-Middleware: ran\r\n") != null);
     try testing.expect(mem.endsWith(u8, received, "\r\n\r\nbusy"));
 }
 

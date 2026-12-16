@@ -390,7 +390,7 @@ test "headLength edge cases" {
     };
     try testing.expectEqual(@as(?usize, long_head.len), http_request.headLength(long_head ++ "GET / HTTP/1.1", 0));
     for (0..long_head.len + 1) |n| {
-        const expected = if (mem.indexOf(u8, long_head[0..n], "\r\n\r\n")) |e| e + 4 else null;
+        const expected = if (mem.find(u8, long_head[0..n], "\r\n\r\n")) |e| e + 4 else null;
         try testing.expectEqual(expected, http_request.headLength(long_head[0..n], 0));
         if (n > 0) try testing.expectEqual(expected, http_request.headLength(long_head[0..n], n - 1));
     }

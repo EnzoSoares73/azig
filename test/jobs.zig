@@ -23,7 +23,7 @@ const Runs = struct {
     fn distinct(runs: *const Runs) usize {
         const ids = runs.threads();
         var count: usize = 0;
-        for (ids, 0..) |id, i| count += @intFromBool(std.mem.indexOfScalar(std.Thread.Id, ids[0..i], id) == null);
+        for (ids, 0..) |id, i| count += @intFromBool(std.mem.findScalar(std.Thread.Id, ids[0..i], id) == null);
         return count;
     }
 };

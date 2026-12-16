@@ -1283,11 +1283,7 @@ pub const Libuv = struct {
             .error_union => |eu| eu.error_set,
             else => return false,
         };
-        const names = @typeInfo(E).error_set.error_names orelse return true;
-        for (names) |err_name| {
-            if (std.mem.eql(u8, err_name, "Canceled")) return true;
-        }
-        return false;
+        return (E || error{Canceled}) == E;
     }
 
     /// Generates a `VTable` function that forwards `name` to the fallback `Io.Threaded`,
