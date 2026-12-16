@@ -25,7 +25,8 @@ const Supervisor = struct {
     exit_status: i64 = 0,
     term_signal: c_int = 0,
 
-    fn start(self: *Supervisor, reuse_port: bool) !void {
+    /// `jobs_dir`: where the app's jobs leave their files, "-" for nowhere.
+    fn start(self: *Supervisor, reuse_port: bool, jobs_dir: [:0]const u8) !void {
         self.* = .{};
         try expectOk(uv.uv_loop_init(&self.loop));
         errdefer _ = uv.uv_loop_close(&self.loop);
@@ -33,7 +34,7 @@ const Supervisor = struct {
 
         var port_buf: [8]u8 = undefined;
         const port_arg = try std.fmt.bufPrintSentinel(&port_buf, "{d}", .{self.port}, 0);
-        var args = [_:null]?[*:0]const u8{ app_path, port_arg, if (reuse_port) "1" else "0", marker };
+        var args = [_:null]?[*:0]const u8{ app_path, port_arg, if (reuse_port) "1" else "0", marker, jobs_dir };
         var stdio = [_]uv.uv_stdio_container_t{
             .{ .flags = uv.UV_IGNORE },
             .{ .flags = uv.UV_IGNORE },
@@ -273,7 +274,7 @@ fn expectOk(status: c_int) !void {
 
 fn expectWorkersReplaced(reuse_port: bool) !void {
     var supervisor: Supervisor = undefined;
-    try supervisor.start(reuse_port);
+    try supervisor.start(reuse_port, "-");
     defer supervisor.deinit();
 
     var killed: [3]c_int = undefined;
@@ -296,4 +297,54 @@ test "killed worker processes are replaced, and stop with the supervisor (shared
 test "killed worker processes are replaced, and stop with the supervisor (reuse_port)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     try expectWorkersReplaced(true);
+}
+
+/// The pids of the `<scope>-<pid>` files in `dir`.
+fn markedPids(dir: std.Io.Dir, scope: []const u8, pids: *[8]c_int) ![]const c_int {
+    var len: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, scope) or entry.name.len <= scope.len or entry.name[scope.len] != '-') continue;
+        if (len == pids.len) return error.TooManyMarks;
+        pids[len] = try std.fmt.parseInt(c_int, entry.name[scope.len + 1 ..], 10);
+        len += 1;
+    }
+    return pids[0..len];
+}
+
+fn waitForMarks(supervisor: *Supervisor, dir: std.Io.Dir, scope: []const u8, count: usize, pids: *[8]c_int) ![]const c_int {
+    const deadline = Deadline.start();
+    while (!deadline.passed()) {
+        const marked = try markedPids(dir, scope, pids);
+        if (marked.len >= count) return marked;
+        supervisor.tick();
+    }
+    return error.JobsDidNotRun;
+}
+
+test ".once jobs run in one worker process, and move to the replacement of a killed one" {
+    if (!supported) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const jobs_dir = ".zig-cache/tmp/" ++ tmp.sub_path ++ "\x00";
+
+    var supervisor: Supervisor = undefined;
+    try supervisor.start(false, jobs_dir[0 .. jobs_dir.len - 1 :0]);
+    defer supervisor.deinit();
+
+    var pids: [8]c_int = undefined;
+    _ = try waitForMarks(&supervisor, tmp.dir, "per_process", 2, &pids);
+    // Many intervals: a second process running it would have left its mark.
+    for (0..10) |_| supervisor.tick();
+    var once_pids: [8]c_int = undefined;
+    const once = try markedPids(tmp.dir, "once", &once_pids);
+    try testing.expectEqual(@as(usize, 1), once.len);
+
+    const first = once[0];
+    try supervisor.killWorker(first);
+    const after = try waitForMarks(&supervisor, tmp.dir, "once", 2, &once_pids);
+    try testing.expectEqual(@as(usize, 2), after.len);
+    try testing.expect(after[0] != after[1]);
+
+    try supervisor.stop();
 }

@@ -15,6 +15,7 @@ It requires Zig 0.17.1
 * [Middlewares](#middlewares)
 * [Validation](#validation)
 * [Handlers and std.Io](#handlers-and-stdio)
+* [Jobs](#jobs)
 * [Configuration](#configuration)
 * [Stopping the server](#stopping-the-server)
 * [Examples](#examples)
@@ -644,6 +645,53 @@ Offloaded code runs in parallel with the loop and with other offloaded code:
 * **Anything it shares must be thread-safe**, like injected values (as with `workers.threads > 1`).
   The request, response and arena are its own until it returns.
 
+## Jobs
+
+Jobs are functions the server runs at fixed intervals, passed in the `.jobs` option of `run` or
+`init`. `.every(name, interval, f, .{})` runs `f` every `interval` milliseconds, the first time one
+interval after the server starts:
+
+```zig
+const Server = azig.Server(.{ .Injected = struct { *Db } });
+
+try Server.run(init.gpa, router, .{
+    .inject = .{&db},
+    .jobs = &.{
+        .every("purge sessions", 5 * std.time.ms_per_min, purgeSessions, .{}),
+        .every("refresh cache", std.time.ms_per_min, refreshCache, .{ .scope = .per_process }),
+    },
+});
+
+fn purgeSessions(io: std.Io, arena: std.mem.Allocator, db: *Db) !void {
+    // ...
+}
+```
+
+A job function takes, in any order, `std.Io`, a `std.mem.Allocator` (an arena freed after each
+run) and [injected values](#injected-values-and-the-request-context), and returns `void` or `!void`.
+It runs on an event loop like a handler, so the same [rules](#handlers-and-stdio) apply: wait through
+its `io`, and `yield` or `offload` long computations.
+
+**`.scope`** says which event loops run it:
+
+| Scope                  | Runs on                                    | For                                                         |
+|------------------------|--------------------------------------------|-------------------------------------------------------------|
+| `.once` (the default)  | One event loop of the whole server         | Work to do once: cleanups, reports, emails                  |
+| `.per_process`         | The first event loop of each process       | State a process's threads share, like a cache in its memory |
+| `.per_loop`            | Every event loop                           | State of each event loop                                    |
+
+`.once` means once per server, not per deployment: several servers, on one machine or many, each run
+it. Use a lock (in your database, for instance) when that matters. The job keeps running when the
+worker process that runs it crashes: the replacement process takes it over.
+
+* **Runs of a job never overlap.** A run still going when its next one is due delays it, and the
+  runs it overlapped are skipped with a warning.
+* **A failed run is logged**, and the job keeps its schedule.
+* **Stopping the server cancels running jobs**, like handlers: their `io` returns `error.Canceled`.
+* **An interval of 0** keeps the server from starting (`error.InvalidJobInterval`).
+
+The jobs list, like the rest of the options, must outlive the server.
+
 ## Configuration
 
 The `.config` option of `Server.run` and `Server.init` takes a `Config`. Every field has a default:
@@ -728,3 +776,4 @@ fn hello(response: *azig.Response) void {
 | [`forms`](examples/forms.zig)                | Form uploads with `Body(Form)`, and `request.parseForm`    |
 | [`offload`](examples/offload.zig)            | `yield`, `offload` and offloaded handlers                  |
 | [`cookies`](examples/cookies.zig)            | Setting, reading, signing and clearing cookies             |
+| [`jobs`](examples/jobs.zig)                  | Jobs with `.once` and `.per_process` scopes                |

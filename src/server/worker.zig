@@ -89,11 +89,12 @@ pub fn Worker(comptime internals: anytype) type {
             ctx.lio = &lio;
 
             // Lives on this stack like the loop's other handles; stopped before the Io's deinit.
-            var jobs = internals.serverJobs(ctx);
+            const jobs = try internals.serverJobs(allocator, ctx, self.job_runs);
+            defer allocator.free(jobs);
             var scheduler: Scheduler = undefined;
             // Worker 0 exists in every mode and is restarted with its process, in the same slot.
             const role: Role = if (worker.index != 0) .loop else if (worker.slot != 0) .process_first else .server_first;
-            scheduler.start(&loop, &lio, &jobs, role) catch return error.LoopInitFailed;
+            scheduler.start(&loop, &lio, jobs, role) catch return error.LoopInitFailed;
             defer scheduler.stop();
             worker.scheduler = &scheduler;
 

@@ -28,7 +28,8 @@ const Libuv = @import("../io/libuv.zig").Libuv;
 const OffloadPool = @import("../io/offload_pool.zig").OffloadPool;
 const Task = @import("../io/libuv.zig").Task;
 const GenericWorker = @import("worker.zig").Worker;
-const Job = @import("../jobs/scheduler.zig").Job;
+const scheduler = @import("../jobs/scheduler.zig");
+const job_mod = @import("../jobs/job.zig");
 const supervisor = @import("supervisor.zig");
 const sockets = @import("sockets.zig");
 const logger = std.log.scoped(.server);
@@ -99,6 +100,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         bound_port: u16 = 0,
         /// Where offloaded handlers and `offload` calls run, while `start()` runs.
         offload_pool: ?*OffloadPool = null,
+        /// Must outlive the server.
+        jobs: []const Job = &.{},
+        /// One per job of `jobs`, while `start()` runs.
+        job_runs: []JobRun = &.{},
 
         const Self = @This();
 
@@ -177,6 +182,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         };
 
         pub const StartError = error{
+            InvalidJobInterval,
             LoopInitFailed,
             ServerInitFailed,
             InvalidListenAddress,
@@ -224,12 +230,26 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             slot: usize = 0,
         };
 
+        /// A user-defined job: `.every(name, interval, f, .{})`. See `Job.every`.
+        pub const Job = job_mod.Job(Injected);
+
+        /// A job of `jobs` as the event loops run it: the server's, with its stall owner.
+        const JobRun = struct {
+            server: *Self,
+            job: *const Job,
+            owner: TaskOwner,
+        };
+
         pub const Options = if (@typeInfo(Injected).@"struct".field_types.len == 0) struct {
             config: Config = .{},
             inject: Injected = .{},
+            /// Must outlive the server.
+            jobs: []const Job = &.{},
         } else struct {
             config: Config = .{},
             inject: Injected,
+            /// Must outlive the server.
+            jobs: []const Job = &.{},
         };
 
         /// Call `deinit` after `start()` has returned. `router` is compiled at comptime; invalid
@@ -239,6 +259,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 .allocator = allocator,
                 .config = options.config,
                 .injected = options.inject,
+                .jobs = options.jobs,
                 .routes = routing.Compiled(Injected, RequestContext, router).table,
             };
         }
@@ -260,6 +281,18 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         pub fn start(self: *Self) WorkerError!void {
             const plan = planFor(self.config);
             if (plan.mode != .worker_process) logger.info("Starting server", .{});
+
+            for (self.jobs) |job| {
+                if (job.interval == 0) {
+                    logger.warn("Job '{s}' has an interval of 0", .{job.name});
+                    return error.InvalidJobInterval;
+                }
+            }
+            const job_runs = try self.allocator.alloc(JobRun, self.jobs.len);
+            defer self.allocator.free(job_runs);
+            for (job_runs, self.jobs) |*job_run, *job| job_run.* = .{ .server = self, .job = job, .owner = .{ .job = job.name } };
+            self.job_runs = job_runs;
+            defer self.job_runs = &.{};
 
             // The supervisor's workers are processes.
             const workers = try self.allocator.alloc(Worker, if (plan.mode == .processes) 0 else plan.threads);
@@ -1273,9 +1306,31 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             buf.* = uv.uv_buf_init(spare.ptr, len);
         }
 
-        /// The jobs of every event loop, `.per_process` ones running only on each process's first
+        /// Every event loop's jobs, internal and user-defined; each loop runs those its role covers
         /// (see `Scheduler.start`). Each job's `owner` must point to a `TaskOwner`.
-        fn serverJobs(ctx: *Context) [1]Job {
+        fn serverJobs(allocator: mem.Allocator, ctx: *Context, job_runs: []JobRun) mem.Allocator.Error![]scheduler.Job {
+            const internal = internalJobs(ctx);
+            const jobs = try allocator.alloc(scheduler.Job, internal.len + job_runs.len);
+            @memcpy(jobs[0..internal.len], &internal);
+            for (jobs[internal.len..], job_runs) |*job, *job_run| job.* = .{
+                .name = job_run.job.name,
+                .scope = job_run.job.scope,
+                .interval = job_run.job.interval,
+                .run = runUserJob,
+                .arg = job_run,
+                .owner = &job_run.owner,
+            };
+            return jobs;
+        }
+
+        fn runUserJob(io: std.Io, arg: ?*anyopaque) anyerror!void {
+            const job_run: *JobRun = @ptrCast(@alignCast(arg.?));
+            var arena: std.heap.ArenaAllocator = .init(job_run.server.allocator);
+            defer arena.deinit();
+            return job_run.job.run(io, &job_run.server.injected, arena.allocator());
+        }
+
+        fn internalJobs(ctx: *Context) [1]scheduler.Job {
             return .{
                 .{
                     .name = prune_pools_owner.job,
@@ -1424,7 +1479,7 @@ test "the loop's prune job trims the pools" {
     for (&clients) |*client| client.* = try ctx.client_allocator.acquire();
     for (clients) |client| ctx.client_allocator.release(client);
 
-    const jobs = TestServer.serverJobs(&ctx);
+    const jobs = TestServer.internalJobs(&ctx);
     for (0..2) |_| try jobs[0].run(testing.io, jobs[0].arg);
     try testing.expectEqual(@as(usize, 1), ctx.client_allocator.all.len());
 }

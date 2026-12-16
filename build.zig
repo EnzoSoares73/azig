@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const examples = [_][]const u8{ "hello", "routing", "contexts", "validation", "forms", "offload", "cookies" };
+const examples = [_][]const u8{ "hello", "routing", "contexts", "validation", "forms", "offload", "cookies", "jobs" };
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});

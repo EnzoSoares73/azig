@@ -38,6 +38,9 @@ pub const Failure = @import("http/failure.zig").Failure;
 pub const Issue = @import("http/failure.zig").Issue;
 /// The default error formatter: an `application/problem+json` body (RFC 9457).
 pub const problemJson = @import("http/failure.zig").problemJson;
+/// Which event loops run a job: `.once` (the default), `.per_process` or `.per_loop`. Jobs are
+/// made with `Server.Job.every` and passed to the server as `.jobs`.
+pub const JobScope = @import("jobs/scheduler.zig").Scope;
 /// Runs a function on the offload pool's threads, off the event loop.
 pub const offload = @import("io/libuv.zig").offload;
 /// Lets the event loop serve other requests during a long computation.
