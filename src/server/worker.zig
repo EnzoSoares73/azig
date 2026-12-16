@@ -123,8 +123,6 @@ pub fn Worker(comptime internals: anytype) type {
                 .allocator = server.allocator,
                 .request_allocator = undefined,
                 .response_allocator = undefined,
-                .client_allocator = undefined,
-                .write_req_allocator = undefined,
                 .state_allocator = undefined,
                 .pool_size = config.workers.pool_size,
                 .injected = &server.injected,

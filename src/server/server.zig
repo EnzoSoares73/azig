@@ -34,9 +34,6 @@ const supervisor = @import("supervisor.zig");
 const sockets = @import("sockets.zig");
 const logger = std.log.scoped(.server);
 
-const ClientPool = ReusePool(uv.uv_tcp_t, reuse_pool.Plain(uv.uv_tcp_t));
-const WriteReqPool = ReusePool(uv.uv_write_t, reuse_pool.Plain(uv.uv_write_t));
-
 /// Largest accepted request head (request line + headers). Larger heads get a 431.
 const max_head_size: usize = suggested_buffer_size;
 /// Read/write buffers that grew past this are freed once empty, so one large message does not
@@ -117,7 +114,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         const State = struct {
             context: *Context,
-            stream: [*c]uv.uv_stream_t,
+            client: uv.uv_tcp_t,
             /// Unconsumed bytes: the current request, maybe followed by a pipelined one. The parsed
             /// request points into it; libuv reads into its spare capacity (see allocBuffer). Kept
             /// across keep-alive requests.
@@ -145,6 +142,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             /// True from uv_write until onWriteComplete. Not implied by the phase: a write can
             /// still be in flight once the connection is `.closing`.
             write_in_flight: bool,
+            /// The response write's; in use while `write_in_flight`.
+            write_req: uv.uv_write_t,
             /// The response whose body the write in flight reads. It and `request`, which the body
             /// may point into, are released once the write completes.
             borrowed_response: ?*Response,
@@ -162,6 +161,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             deadline: u64,
             deadline_node: std.DoublyLinkedList.Node,
             task_owner: TaskOwner,
+
+            fn stream(state: *State) *uv.uv_stream_t {
+                return @ptrCast(&state.client);
+            }
         };
 
         const StatePool = ReusePool(State, reuse_pool.Plain(State));
@@ -171,8 +174,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             allocator: mem.Allocator,
             request_allocator: RequestPool,
             response_allocator: ResponsePool,
-            client_allocator: ClientPool,
-            write_req_allocator: WriteReqPool,
             state_allocator: StatePool,
             /// The fewest objects `prunePools` leaves in each pool.
             pool_size: u16,
@@ -523,26 +524,16 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         }
 
         fn acceptConnection(ctx: *Context, listener: [*c]uv.uv_stream_t) void {
-            const client_pool = &ctx.client_allocator;
-            const state_pool = &ctx.state_allocator;
             const over_limit = ctx.connections >= ctx.max_connections;
 
-            const client = client_pool.acquire() catch {
-                logger.err("Failed to allocate client", .{});
-                return;
-            };
-
-            const state = state_pool.acquire() catch {
+            const state = ctx.state_allocator.acquire() catch {
                 logger.err("Failed to allocate state", .{});
-                client_pool.release(client);
                 return;
             };
-
-            const stream: [*c]uv.uv_stream_t = @ptrCast(client);
 
             state.* = .{
                 .context = ctx,
-                .stream = stream,
+                .client = undefined,
                 .read_buf = .empty,
                 .phase = .reading,
                 .after_write = .close,
@@ -556,6 +547,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 .task = null,
                 .write_buf = .empty,
                 .write_in_flight = false,
+                .write_req = undefined,
                 .borrowed_response = null,
                 .max_payload_size = ctx.max_payload_size,
                 .continue_in_flight = false,
@@ -568,27 +560,26 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 .task_owner = .{ .connection = state },
             };
 
-            if (uv.uv_tcp_init(listener.*.loop, client) != 0) {
+            if (uv.uv_tcp_init(listener.*.loop, &state.client) != 0) {
                 logger.err("Failed to initialize client handle", .{});
-                state_pool.release(state);
-                client_pool.release(client);
+                ctx.state_allocator.release(state);
                 return;
             }
-            client.data = state;
+            state.client.data = state;
             state.stream_open = true;
             ctx.connections += 1;
 
-            if (uv.uv_accept(listener, stream) != 0) {
+            if (uv.uv_accept(listener, state.stream()) != 0) {
                 logger.debug("Connection refused", .{});
                 closeConnection(state);
             } else if (over_limit) {
                 logger.debug("Connection rejected: max_connections reached", .{});
-                _ = uv.uv_tcp_nodelay(client, 1);
+                _ = uv.uv_tcp_nodelay(&state.client, 1);
                 setResponseAndSend(state, HttpError.ServiceUnavailable, .linger);
             } else {
                 logger.debug("Connection accepted", .{});
                 // Responses are written in one go, so there is nothing to gain from Nagle's algorithm.
-                _ = uv.uv_tcp_nodelay(client, 1);
+                _ = uv.uv_tcp_nodelay(&state.client, 1);
                 armDeadline(state, .idle);
                 startReading(state);
             }
@@ -596,11 +587,11 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         fn startReading(state: *State) void {
             std.debug.assert(state.phase == .reading or state.phase == .draining);
-            _ = uv.uv_read_start(state.stream, allocBuffer, onRead);
+            _ = uv.uv_read_start(state.stream(), allocBuffer, onRead);
         }
 
         fn stopReading(state: *State) void {
-            _ = uv.uv_read_stop(state.stream);
+            _ = uv.uv_read_stop(state.stream());
         }
 
         const BodyMode = enum {
@@ -614,7 +605,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         fn sendResponse(state: *State, response: *Response, mode: BodyMode) void {
             const ctx = state.context;
             const allocator = ctx.allocator;
-            const write_req_pool = &ctx.write_req_allocator;
 
             std.debug.assert(!state.write_in_flight);
 
@@ -635,22 +625,15 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 };
             };
 
-            const write_req = write_req_pool.acquire() catch {
-                logger.err("Failed to allocate write_req", .{});
-                closeConnection(state);
-                return;
-            };
-
             const head = state.write_buf.items;
             const body = borrowed orelse "";
             const bufs = [_]uv.uv_buf_t{
                 uv.uv_buf_init(head.ptr, @intCast(head.len)),
                 uv.uv_buf_init(@constCast(body.ptr), @intCast(body.len)),
             };
-            const result = uv.uv_write(write_req, state.stream, &bufs, if (borrowed == null) 1 else 2, onWriteComplete);
+            const result = uv.uv_write(&state.write_req, state.stream(), &bufs, if (borrowed == null) 1 else 2, onWriteComplete);
             if (result != 0) {
                 logger.err("Write error: {s}", .{uv.uv_strerror(result)});
-                write_req_pool.release(write_req);
                 closeConnection(state);
                 return;
             }
@@ -923,7 +906,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         fn sendContinue(state: *State) error{WriteFailed}!void {
             var buf = uv.uv_buf_init(@constCast(continue_response.ptr), continue_response.len);
-            const result = uv.uv_write(&state.continue_req, state.stream, &buf, 1, onContinueWritten);
+            const result = uv.uv_write(&state.continue_req, state.stream(), &buf, 1, onContinueWritten);
             if (result != 0) {
                 logger.err("Write error: {s}", .{uv.uv_strerror(result)});
                 return error.WriteFailed;
@@ -989,9 +972,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         fn onWriteComplete(req: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
             const state: *State = @ptrCast(@alignCast(req.*.handle.*.data));
-            const ctx = state.context;
-
-            ctx.write_req_allocator.release(req);
 
             state.write_in_flight = false;
             resetWriteBuf(state);
@@ -1117,7 +1097,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         /// response, and discard input until the client closes or linger_timeout_ms passes.
         fn lingeringClose(state: *State) void {
             state.phase = .draining;
-            if (uv.uv_shutdown(&state.shutdown_req, state.stream, onShutdown) != 0) {
+            if (uv.uv_shutdown(&state.shutdown_req, state.stream(), onShutdown) != 0) {
                 closeConnection(state);
                 return;
             }
@@ -1269,7 +1249,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             }
 
             disarmDeadline(state);
-            uv.uv_close(@ptrCast(@alignCast(state.stream)), onHandleClosed);
+            uv.uv_close(@ptrCast(&state.client), onHandleClosed);
         }
 
         fn onHandleClosed(handle: [*c]uv.uv_handle_t) callconv(.c) void {
@@ -1290,7 +1270,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             state.write_buf.deinit(allocator);
 
             logger.debug("Connection closed", .{});
-            ctx.client_allocator.release(@ptrCast(@alignCast(state.stream)));
             ctx.state_allocator.release(state);
             ctx.connections -= 1;
         }
@@ -1371,8 +1350,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const floor = ctx.pool_size;
             const freed = ctx.request_allocator.prune(floor) +
                 ctx.response_allocator.prune(floor) +
-                ctx.client_allocator.prune(floor) +
-                ctx.write_req_allocator.prune(floor) +
                 ctx.state_allocator.prune(floor);
             if (freed > 0) logger.debug("Pruned {d} pooled objects", .{freed});
         }
@@ -1383,18 +1360,12 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             errdefer ctx.request_allocator.deinit();
             ctx.response_allocator = try .initPreheated(ctx.allocator, ctx.pool_size);
             errdefer ctx.response_allocator.deinit();
-            ctx.client_allocator = try .initPreheated(ctx.allocator, ctx.pool_size);
-            errdefer ctx.client_allocator.deinit();
-            ctx.write_req_allocator = try .initPreheated(ctx.allocator, ctx.pool_size);
-            errdefer ctx.write_req_allocator.deinit();
             ctx.state_allocator = try .initPreheated(ctx.allocator, ctx.pool_size);
         }
 
         fn deinitPools(ctx: *Context) void {
             ctx.request_allocator.deinit();
             ctx.response_allocator.deinit();
-            ctx.client_allocator.deinit();
-            ctx.write_req_allocator.deinit();
             ctx.state_allocator.deinit();
         }
     };
@@ -1461,14 +1432,13 @@ test "prunePools trims every pool down to the window's peak, never below pool_si
     try TestServer.initPools(&ctx);
     defer TestServer.deinitPools(&ctx);
 
-    var clients: [5]*uv.uv_tcp_t = undefined;
-    for (&clients) |*client| client.* = try ctx.client_allocator.acquire();
-    for (clients) |client| ctx.client_allocator.release(client);
+    var states: [5]*TestServer.State = undefined;
+    for (&states) |*state| state.* = try ctx.state_allocator.acquire();
+    for (states) |state| ctx.state_allocator.release(state);
 
     TestServer.prunePools(&ctx);
-    try testing.expectEqual(@as(usize, 5), ctx.client_allocator.all.len());
+    try testing.expectEqual(@as(usize, 5), ctx.state_allocator.all.len());
     TestServer.prunePools(&ctx);
-    try testing.expectEqual(@as(usize, 2), ctx.client_allocator.all.len());
     try testing.expectEqual(@as(usize, 2), ctx.state_allocator.all.len());
     try testing.expectEqual(@as(usize, 2), ctx.request_allocator.all.len());
 }
@@ -1481,9 +1451,9 @@ test "the loop's prune job trims the pools and the idle task stacks" {
     try TestServer.initPools(&ctx);
     defer TestServer.deinitPools(&ctx);
 
-    var clients: [3]*uv.uv_tcp_t = undefined;
-    for (&clients) |*client| client.* = try ctx.client_allocator.acquire();
-    for (clients) |client| ctx.client_allocator.release(client);
+    var states: [3]*TestServer.State = undefined;
+    for (&states) |*state| state.* = try ctx.state_allocator.acquire();
+    for (states) |state| ctx.state_allocator.release(state);
 
     var loop: uv.uv_loop_t = undefined;
     try util.initLoop(&loop);
@@ -1501,6 +1471,6 @@ test "the loop's prune job trims the pools and the idle task stacks" {
 
     const jobs = TestServer.internalJobs(&ctx);
     for (0..2) |_| try jobs[0].run(testing.io, jobs[0].arg);
-    try testing.expectEqual(@as(usize, 1), ctx.client_allocator.all.len());
+    try testing.expectEqual(@as(usize, 1), ctx.state_allocator.all.len());
     try testing.expectEqual(1, lio.idle_count);
 }
