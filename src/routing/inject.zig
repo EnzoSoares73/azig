@@ -1010,7 +1010,7 @@ test "cookie extractors" {
 
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
-    const set_cookie = try @import("../http/cookie.zig").formatSigned(scratch.allocator(), signer, std.Io.Clock.real.now(testing.io).toSeconds(), "session", "user:42", .{ .max_age = 60, .path = null, .same_site = null });
+    const set_cookie = try @import("../http/cookie.zig").formatSigned(scratch.allocator(), signer, std.Io.Clock.real.now(testing.io).toSeconds(), "session", "user:42", .{ .max_age = .fromSeconds(60), .path = null, .same_site = null });
     const signed = set_cookie["session=".len..std.mem.indexOfScalar(u8, set_cookie, ';').?];
 
     const raw = try std.fmt.allocPrint(scratch.allocator(), "GET / HTTP/1.1\r\nHost: x\r\nCookie: session=forged.AAAA; theme=dark; session={s}\r\n\r\n", .{signed});

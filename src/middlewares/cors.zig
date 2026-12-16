@@ -1,5 +1,6 @@
 const std = @import("std");
-const comptimeJoin = @import("../util.zig").comptimeJoin;
+const util = @import("../util.zig");
+const comptimeJoin = util.comptimeJoin;
 const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
 const http_request = @import("../http/request.zig");
@@ -13,7 +14,8 @@ pub const CorsOptions = struct {
     /// null echoes the requested headers back.
     allow_headers: ?[]const []const u8 = null,
     expose_headers: []const []const u8 = &.{},
-    max_age: ?u32 = null,
+    /// Sent in whole seconds, rounded up.
+    max_age: ?std.Io.Duration = null,
 };
 
 /// This should be the first middleware
@@ -31,7 +33,7 @@ pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
 
         const allow_headers: ?[]const u8 = if (opts.allow_headers) |h| comptimeJoin(h, ", ") else null;
         const expose_headers = comptimeJoin(opts.expose_headers, ", ");
-        const max_age: ?[]const u8 = if (opts.max_age) |s| std.fmt.comptimePrint("{d}", .{s}) else null;
+        const max_age: ?[]const u8 = if (opts.max_age) |s| std.fmt.comptimePrint("{d}", .{util.seconds(s)}) else null;
         const preflight_vary: ?[]const u8 = if (!wildcard and allow_headers == null)
             "Origin, Access-Control-Request-Headers"
         else if (!wildcard)
@@ -137,7 +139,7 @@ const preflight_raw =
 
 test "preflight from a listed origin is answered without reaching the handler" {
     var h: Harness = undefined;
-    try h.run(CorsMiddleware(.{ .origins = &.{"https://app.example.com"}, .credentials = true, .max_age = 300 }), preflight_raw, "GET, HEAD, PUT");
+    try h.run(CorsMiddleware(.{ .origins = &.{"https://app.example.com"}, .credentials = true, .max_age = .fromSeconds(300) }), preflight_raw, "GET, HEAD, PUT");
     defer h.deinit();
 
     try testing.expect(!h.called);

@@ -9,8 +9,8 @@ pub const Scope = @import("scheduler.zig").Scope;
 pub fn Job(comptime Injected: type) type {
     return struct {
         name: []const u8,
-        /// Milliseconds between the starts of two runs; the first starts one interval in.
-        interval: u64,
+        /// The time between the starts of two runs; the first starts one interval in.
+        interval: Io.Duration,
         scope: Scope,
         run: *const fn (io: Io, injected: *const Injected, arena: Allocator) anyerror!void,
 
@@ -20,12 +20,12 @@ pub fn Job(comptime Injected: type) type {
             scope: Scope = .once,
         };
 
-        /// Runs `f` every `interval` milliseconds, on the event loops `opts.scope` names. `f`
+        /// Runs `f` every `interval`, on the event loops `opts.scope` names. `f`
         /// takes, in any order, `std.Io`, a `std.mem.Allocator` (an arena freed after each run)
         /// and injected values, and returns `void` or `!void`. A run that fails is logged; runs
         /// never overlap, and those a slow run overlaps are skipped. Canceled when the server
         /// stops.
-        pub fn every(name: []const u8, interval: u64, comptime f: anytype, opts: Options) Self {
+        pub fn every(name: []const u8, interval: Io.Duration, comptime f: anytype, opts: Options) Self {
             return .{ .name = name, .interval = interval, .scope = opts.scope, .run = Thunk(f).run };
         }
 
@@ -82,9 +82,9 @@ fn failRun() error{Boom}!void {
 test "every fills parameters by type, in any order" {
     const J = Job(struct { *Counter });
     var counter: Counter = .{};
-    const job: J = .every("count", 1000, countRun, .{ .scope = .per_loop });
+    const job: J = .every("count", .fromSeconds(1), countRun, .{ .scope = .per_loop });
     try testing.expectEqualStrings("count", job.name);
-    try testing.expectEqual(@as(u64, 1000), job.interval);
+    try testing.expectEqual(Io.Duration.fromSeconds(1), job.interval);
     try testing.expectEqual(Scope.per_loop, job.scope);
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -96,7 +96,7 @@ test "every fills parameters by type, in any order" {
 
 test "jobs run once per server by default, and return their errors" {
     const J = Job(@Tuple(&.{}));
-    const job: J = .every("fail", 10, failRun, .{});
+    const job: J = .every("fail", .fromMilliseconds(10), failRun, .{});
     try testing.expectEqual(Scope.once, job.scope);
     try testing.expectError(error.Boom, job.run(testing.io, &.{}, testing.allocator));
 }

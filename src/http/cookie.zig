@@ -1,6 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
 const http_header = @import("header.zig");
+const seconds = @import("../util.zig").seconds;
 const ValueIterator = @import("fields.zig").ValueIterator;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const b64 = std.base64.url_safe_no_pad;
@@ -10,8 +11,8 @@ pub const SameSite = enum { strict, lax, none };
 pub const Options = struct {
     path: ?[]const u8 = "/",
     domain: ?[]const u8 = null,
-    /// Seconds. null makes a session cookie; 0 expires it now.
-    max_age: ?u32 = null,
+    /// Sent in whole seconds, rounded up. null makes a session cookie; `.zero` expires it now.
+    max_age: ?std.Io.Duration = null,
     http_only: bool = false,
     secure: bool = false,
     same_site: ?SameSite = .lax,
@@ -52,7 +53,7 @@ pub fn formatSigned(arena: mem.Allocator, signer: Signer, now: i64, name: []cons
     var body: std.ArrayList(u8) = .empty;
     try body.ensureTotalCapacity(arena, b64.Encoder.calcSize(value.len));
     body.items.len = b64.Encoder.encode(body.unusedCapacitySlice(), value).len;
-    if (opts.max_age) |age| try body.print(arena, ".{d}", .{now + age});
+    if (opts.max_age) |age| try body.print(arena, ".{d}", .{now + seconds(age)});
 
     const mac = macOf(signer, name, body.items);
     var encoded_mac: [b64.Encoder.calcSize(mac.len)]u8 = undefined;
@@ -121,7 +122,7 @@ fn formatChecked(arena: mem.Allocator, name: []const u8, value: []const u8, opts
     try out.print(arena, "{s}={s}", .{ name, value });
     if (opts.path) |path| try out.print(arena, "; Path={s}", .{path});
     if (opts.domain) |domain| try out.print(arena, "; Domain={s}", .{domain});
-    if (opts.max_age) |age| try out.print(arena, "; Max-Age={d}", .{age});
+    if (opts.max_age) |age| try out.print(arena, "; Max-Age={d}", .{seconds(age)});
     if (opts.http_only) try out.appendSlice(arena, "; HttpOnly");
     if (opts.secure) try out.appendSlice(arena, "; Secure");
     if (opts.same_site) |same_site| try out.appendSlice(arena, switch (same_site) {
@@ -191,7 +192,7 @@ test "cookie with every attribute" {
         "id=1; Path=/app; Domain=example.com; Max-Age=3600; HttpOnly; Secure; SameSite=None; Partitioned",
         "id",
         "1",
-        .{ .path = "/app", .domain = "example.com", .max_age = 3600, .http_only = true, .secure = true, .same_site = .none, .partitioned = true },
+        .{ .path = "/app", .domain = "example.com", .max_age = .fromSeconds(3600), .http_only = true, .secure = true, .same_site = .none, .partitioned = true },
     );
     try expectFormat("id=1", "id", "1", .{ .path = null, .same_site = null });
     try expectFormat("id=\"ab\"", "id", "\"ab\"", .{ .path = null, .same_site = null });
@@ -258,7 +259,7 @@ test "signed cookies with a max age sign their expiry" {
     defer arena.deinit();
     const signer: Signer = try .init(&test_key);
 
-    const cookie = try formatSigned(arena.allocator(), signer, 1_000, "id", "", .{ .max_age = 60, .same_site = null });
+    const cookie = try formatSigned(arena.allocator(), signer, 1_000, "id", "", .{ .max_age = .fromSeconds(60), .same_site = null });
     const mac = expectedMac(signer.key, "id=.1060");
     try testing.expectEqualStrings("id=.1060." ++ mac ++ "; Path=/; Max-Age=60", cookie);
 }
@@ -297,7 +298,7 @@ test "signed cookies stop verifying at their expiry" {
     const a = arena.allocator();
     const signer: Signer = try .init(&test_key);
 
-    const set_cookie = try formatSigned(a, signer, 1_000, "id", "v", .{ .max_age = 60, .path = null, .same_site = null });
+    const set_cookie = try formatSigned(a, signer, 1_000, "id", "v", .{ .max_age = .fromSeconds(60), .path = null, .same_site = null });
     const signed = set_cookie["id=".len..mem.indexOfScalar(u8, set_cookie, ';').?];
     try testing.expectEqualStrings("v", (try verify(a, signer, 1_059, "id", signed)).?);
     try testing.expectEqual(null, try verify(a, signer, 1_060, "id", signed));

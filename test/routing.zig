@@ -67,8 +67,8 @@ test "should call middlewares in order" {
 
     var server = TestServer.init(allocator, .{
         .middlewares = .of(.{ mid1, mid2, mid3 }),
-        .handlers = &.{.on(.ANY, "", onResponse, .{})},
-    }, .{ .config = Config{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+        .routes = &.{.on(.ANY, "", onResponse, .{})},
+    }, .{ .config = Config{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -108,15 +108,15 @@ fn routedOverride(_: std.Io, _: *Request, response: *Response) !void {
 }
 
 const routed_router: Router = .{
-    .handlers = &.{
+    .routes = &.{
         .on(.GET, "/users", routedUsers, .{}),
         .on(.POST, "/users", routedCreate, .{}),
         .on(.GET, "/users/:id", routedUser, .{}),
     },
-    .routes = &.{.{
+    .routers = &.{.{
         .path = "/jobs",
         .status = .accepted,
-        .handlers = &.{ .on(.POST, "", routedAccepted, .{}), .on(.PUT, "", routedOverride, .{}) },
+        .routes = &.{ .on(.POST, "", routedAccepted, .{}), .on(.PUT, "", routedOverride, .{}) },
     }},
 };
 
@@ -130,7 +130,7 @@ fn routedRequest(allocator: mem.Allocator, port: u16, comptime request_line: []c
 test "routes are chosen by path and method" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, routed_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, routed_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -207,10 +207,10 @@ fn requireUser(_: std.Io, request: *Request, _: *Response, next: Next) !void {
 
 const guarded_router: Router = .{
     .middlewares = .of(.{countRequests}),
-    .routes = &.{.{
+    .routers = &.{.{
         .path = "/api",
         .middlewares = .of(.{requireUser}),
-        .handlers = &.{.on(.GET, "/users", routedUsers, .{})},
+        .routes = &.{.on(.GET, "/users", routedUsers, .{})},
     }},
 };
 
@@ -225,7 +225,7 @@ test "404 and 405 run the middlewares of the routers the path is under" {
     const allocator = testing.allocator;
 
     guarded_requests.store(0, .monotonic);
-    var server = azig.Server(.{}).init(allocator, guarded_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, guarded_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -263,8 +263,8 @@ test "404 and 405 run router middlewares that take a header" {
     const allocator = testing.allocator;
     var server = azig.Server(.{}).init(allocator, .{
         .middlewares = .of(.{requireAna}),
-        .handlers = &.{.on(.GET, "/users", routedUsers, .{})},
-    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+        .routes = &.{.on(.GET, "/users", routedUsers, .{})},
+    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -321,7 +321,7 @@ fn injectedOffloaded(io: std.Io) ![]const u8 {
 }
 
 const injected_router: Router = .{
-    .handlers = &.{
+    .routes = &.{
         .on(.PUT, "/users/:id", injectedRename, .{ .middlewares = .of(.{injectedNotThirteen}) }),
         .on(.GET, "/users/:id", injectedGetUser, .{}),
         .on(.GET, "/me", injectedWhoAmI, .{}),
@@ -332,7 +332,7 @@ const injected_router: Router = .{
 
 test "injected handlers get the parameters they declare, validated" {
     const allocator = testing.allocator;
-    var server = azig.Server(.{}).init(allocator, injected_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, injected_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -394,8 +394,8 @@ test "handlers take injected values and the request context in any order" {
     var app: InjApp = .{ .greeting = "hi" };
     var server = azig.Server(.{ .Injected = struct { *InjApp }, .RequestContext = InjState }).init(allocator, .{
         .middlewares = .of(.{injectedSetUser}),
-        .handlers = &.{.on(.GET, "/", injectedGreet, .{})},
-    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } }, .inject = .{&app} });
+        .routes = &.{.on(.GET, "/", injectedGreet, .{})},
+    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } }, .inject = .{&app} });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -419,8 +419,8 @@ fn countRequest(state: *CountState, response: *Response) !void {
 test "every request starts with a fresh request context" {
     const allocator = testing.allocator;
     var server = azig.Server(.{ .RequestContext = CountState }).init(allocator, .{
-        .handlers = &.{.on(.GET, "/", countRequest, .{})},
-    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+        .routes = &.{.on(.GET, "/", countRequest, .{})},
+    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -444,21 +444,21 @@ fn negotiatedOwnHeader(_: std.Io, _: *Request, response: *Response) !void {
 
 const negotiated_router: Router = .{
     .produces = &.{ "application/json", "text/html" },
-    .handlers = &.{
+    .routes = &.{
         .on(.GET, "/doc", negotiatedDoc, .{}),
         .on(.GET, "/own", negotiatedOwnHeader, .{ .produces = &.{"application/json"} }),
     },
-    .routes = &.{.{
+    .routers = &.{.{
         .path = "/api",
         .middlewares = .of(.{requireUser}),
-        .handlers = &.{.on(.GET, "/doc", negotiatedDoc, .{})},
+        .routes = &.{.on(.GET, "/doc", negotiatedDoc, .{})},
     }},
 };
 
 test "produces negotiates the response type from Accept" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, negotiated_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, negotiated_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -524,15 +524,15 @@ fn consumedEcho(_: std.Io, request: *Request, response: *Response) !void {
 const consumes_router: Router = .{
     .consumes = &.{ "application/json", "image/*" },
     .produces = &.{"text/plain"},
-    .handlers = &.{
+    .routes = &.{
         .on(.GET, "/items", consumedEcho, .{}),
         .on(.POST, "/items", consumedEcho, .{}),
         .on(.PUT, "/items", consumedEcho, .{}),
         .on(.PATCH, "/items", consumedEcho, .{}),
     },
-    .routes = &.{
-        .{ .path = "/api", .middlewares = .of(.{requireUser}), .handlers = &.{.on(.POST, "/items", consumedEcho, .{})} },
-        .{ .path = "/raw", .consumes = &.{}, .handlers = &.{.on(.POST, "", consumedEcho, .{})} },
+    .routers = &.{
+        .{ .path = "/api", .middlewares = .of(.{requireUser}), .routes = &.{.on(.POST, "/items", consumedEcho, .{})} },
+        .{ .path = "/raw", .consumes = &.{}, .routes = &.{.on(.POST, "", consumedEcho, .{})} },
     },
 };
 
@@ -547,7 +547,7 @@ fn bodyRequest(allocator: mem.Allocator, port: u16, comptime request_line: []con
 test "consumes checks the Content-Type of request bodies" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, consumes_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, consumes_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -615,21 +615,21 @@ fn crashing() !void {
 
 const formatted_router: Router = .{
     .on_error = plainError,
-    .handlers = &.{
+    .routes = &.{
         .on(.GET, "/conflict", conflicting, .{}),
         .on(.GET, "/crash", crashing, .{}),
         .on(.GET, "/default", conflicting, .{ .on_error = azig.problemJson }),
     },
-    .routes = &.{
-        .{ .path = "/api", .on_error = azig.problemJson, .handlers = &.{.on(.GET, "/conflict", conflicting, .{})} },
-        .{ .path = "/broken", .on_error = brokenError, .handlers = &.{.on(.GET, "/conflict", conflicting, .{})} },
+    .routers = &.{
+        .{ .path = "/api", .on_error = azig.problemJson, .routes = &.{.on(.GET, "/conflict", conflicting, .{})} },
+        .{ .path = "/broken", .on_error = brokenError, .routes = &.{.on(.GET, "/conflict", conflicting, .{})} },
     },
 };
 
 test "on_error formats the errors of the routes below it, misses and malformed requests included" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, formatted_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, formatted_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();

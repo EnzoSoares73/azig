@@ -78,7 +78,7 @@ pub fn Worker(comptime internals: anytype) type {
             var lio: Libuv = undefined;
             lio.init(allocator, &loop, .{
                 .stack_size = config.handlers.stack_size,
-                .stall_threshold_ns = (config.handlers.stall_threshold orelse 0) * std.time.ns_per_ms,
+                .stall_threshold_ns = util.milliseconds(config.handlers.stall_threshold orelse .zero) *| std.time.ns_per_ms,
                 .on_stall = internals.onStall,
                 .offload_pool = self.offload_pool,
             }) catch |err| {
@@ -130,12 +130,14 @@ pub fn Worker(comptime internals: anytype) type {
                 .injected = &server.injected,
                 .routes = server.routes,
                 .lio = undefined,
-                .timeout = config.limits.timeout,
+                .idle_timeout = util.milliseconds(config.limits.idle_timeout),
+                .handler_timeout = util.milliseconds(config.limits.handler_timeout),
                 .max_connections = config.limits.max_connections,
                 .connections = 0,
                 .deadline_timer = undefined,
                 .deadline_timer_due = null,
-                .timeout_list = .{},
+                .idle_list = .{},
+                .handler_list = .{},
                 .linger_list = .{},
                 .max_payload_size = config.limits.max_payload_size,
                 .allowed_methods = config.limits.allowed_methods,
@@ -171,10 +173,10 @@ pub fn Worker(comptime internals: anytype) type {
             if (worker.index != 0) return;
             const self = worker.server;
             const interrupt = &handles.interrupt_signal;
-            worker.terminate_signal = switch (source) {
-                .socket => try internals.watchStopSignals(self, loop, interrupt, null, internals.onInterrupt),
-                .supervisor => try internals.watchStopSignals(self, loop, interrupt, &handles.terminate_signal, internals.onTerminate),
-            };
+            worker.terminate_signal = try internals.watchStopSignals(self, loop, interrupt, &handles.terminate_signal, switch (source) {
+                .socket => internals.onInterrupt,
+                .supervisor => internals.onTerminate,
+            });
             worker.interrupt_signal = interrupt;
         }
 
@@ -212,7 +214,7 @@ pub fn Worker(comptime internals: anytype) type {
             if (worker.listener) |listener| uv.uv_close(@ptrCast(listener), null);
             if (worker.pending_listener) |pending| uv.uv_close(@ptrCast(pending), null);
             if (worker.channel) |channel| util.closeIfOpen(@ptrCast(channel), null);
-            // Also restores default SIGINT handling once nothing else in the process watches it.
+            // Also restores default signal handling once nothing else in the process watches it.
             if (worker.interrupt_signal) |signal| util.closeIfOpen(@ptrCast(signal), null);
             if (worker.terminate_signal) |signal| util.closeIfOpen(@ptrCast(signal), null);
 

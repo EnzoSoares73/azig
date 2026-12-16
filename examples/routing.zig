@@ -12,11 +12,11 @@ const PostId = sv.Schema(.{ .id = sv.Number(u32, .{}), .post = sv.Number(u32, .{
 
 const router: azig.Router = .{
     .middlewares = .of(.{logRequest}),
-    .handlers = &.{.on(.GET, "/", home, .{})},
-    .routes = &.{.{
+    .routes = &.{.on(.GET, "/", home, .{})},
+    .routers = &.{.{
         .path = "/api/v1",
         .middlewares = .of(.{authenticate}),
-        .handlers = &.{
+        .routes = &.{
             .on(.GET, "/users", listUsers, .{}),
             .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .status = .created }),
             .on(.GET, "/users/:id", getUser, .{}),

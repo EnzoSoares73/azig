@@ -38,13 +38,13 @@ test "start returns an error when the port is already in use" {
         fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
     }.onResponse;
 
-    var first = TestServer.init(allocator, .{ .handlers = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = .{ .listen = .{ .port = 0, .reuse_port = false }, .workers = .{ .processes = 0 } } });
+    var first = TestServer.init(allocator, .{ .routes = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = .{ .listen = .{ .port = 0, .reuse_port = false }, .workers = .{ .threads = 1 } } });
     defer first.deinit();
     var running = try startServer(&first);
     defer running.stop();
     const port = running.port;
 
-    var second = TestServer.init(allocator, .{ .handlers = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = .{ .listen = .{ .reuse_port = false }, .workers = .{ .processes = 0 } } });
+    var second = TestServer.init(allocator, .{ .routes = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = .{ .listen = .{ .reuse_port = false }, .workers = .{ .threads = 1 } } });
     defer second.deinit();
     second.config.listen.port = port;
     if (second.start()) |_| {
@@ -63,7 +63,7 @@ test "stop called before start makes start return" {
         fn onResponse(_: std.Io, _: *Request, _: *Response) !void {}
     }.onResponse;
 
-    var server = TestServer.init(allocator, .{ .handlers = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = TestServer.init(allocator, .{ .routes = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     server.stop();
     // Would block forever if the early stop request were lost.
@@ -101,7 +101,7 @@ test "testing server" {
         }
     }.onResponse;
 
-    var server = TestServer.init(allocator, .{ .handlers = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = TestServer.init(allocator, .{ .routes = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -266,10 +266,10 @@ test "should handle mid-request timeout gracefully" {
         }
     }.onResponse;
 
-    var server = TestServer.init(allocator, .{ .handlers = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = Config{
+    var server = TestServer.init(allocator, .{ .routes = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = Config{
         .listen = .{ .port = 0 },
-        .workers = .{ .processes = 0 },
-        .limits = .{ .timeout = 100 },
+        .workers = .{ .threads = 1 },
+        .limits = .{ .handler_timeout = .fromMilliseconds(100) },
     } });
     defer server.deinit();
     var running = try startServer(&server);
@@ -302,9 +302,9 @@ test "should handle mid-request timeout gracefully, where afterProcess is called
         }
     }.onResponse;
 
-    var server = TestServer.init(allocator, .{ .handlers = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = Config{
-        .workers = .{ .processes = 0 },
-        .limits = .{ .timeout = 100 },
+    var server = TestServer.init(allocator, .{ .routes = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = Config{
+        .workers = .{ .threads = 1 },
+        .limits = .{ .handler_timeout = .fromMilliseconds(100) },
     } });
     defer server.deinit();
     var running = try startServer(&server);
@@ -332,8 +332,8 @@ test "should enforce max_payload_size limit" {
     }.onResponse;
 
     const max_payload_size: u64 = comptime std.math.pow(u64, 2, 17);
-    var server = TestServer.init(allocator, .{ .handlers = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = Config{
-        .workers = .{ .processes = 0 },
+    var server = TestServer.init(allocator, .{ .routes = &.{.on(.ANY, "", onResponse, .{})} }, .{ .config = Config{
+        .workers = .{ .threads = 1 },
         .limits = .{ .max_payload_size = max_payload_size },
     } });
     defer server.deinit();
@@ -360,7 +360,7 @@ test "should enforce max_payload_size limit" {
 test "pipelined requests sent in a single write are answered in order" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -390,7 +390,7 @@ test "pipelined requests sent in a single write are answered in order" {
 test "pipelined requests split across reads, including a large body, are answered in order" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -434,7 +434,7 @@ test "pipelined requests split across reads, including a large body, are answere
 test "bytes sent after an inactivity timeout are ignored and the server keeps serving" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 }, .limits = .{ .timeout = 100 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .idle_timeout = .fromMilliseconds(100) } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -480,7 +480,7 @@ fn headerPerPath(arena: std.mem.Allocator, request: *Request, response: *Respons
 test "a reused request and response carry nothing over to the next request" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", headerPerPath, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0, .pool_size = 1 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", headerPerPath, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1, .pool_size = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -500,7 +500,7 @@ test "a reused request and response carry nothing over to the next request" {
 test "connections past max_connections get a 503 and the slot is reused once freed" {
     const allocator = testing.allocator;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 }, .limits = .{ .max_connections = 1 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .max_connections = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -544,7 +544,7 @@ test "connections past max_connections get a 503 and the slot is reused once fre
 
 test "an oversized request head gets a 431, whether it is complete or not" {
     const allocator = testing.allocator;
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -568,7 +568,7 @@ test "an oversized request head gets a 431, whether it is complete or not" {
 
 test "a chunked body larger than max_payload_size gets a 413, whether it is complete or not" {
     const allocator = testing.allocator;
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 }, .limits = .{ .max_payload_size = 16 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .max_payload_size = 16 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -597,7 +597,7 @@ test "a chunked body larger than max_payload_size gets a 413, whether it is comp
 
 test "a rejected request's body is drained, so the error response is not lost to a reset" {
     const allocator = testing.allocator;
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 }, .limits = .{ .max_payload_size = 1024 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .max_payload_size = 1024 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -618,11 +618,11 @@ test "a rejected request's body is drained, so the error response is not lost to
 }
 
 const limited_router: Router = .{
-    .handlers = &.{.on(.ANY, "/", echoPathAndBody, .{})},
-    .routes = &.{.{
+    .routes = &.{.on(.ANY, "/", echoPathAndBody, .{})},
+    .routers = &.{.{
         .path = "/uploads",
         .max_payload_size = 64,
-        .handlers = &.{
+        .routes = &.{
             .on(.ANY, "/big", echoPathAndBody, .{}),
             .on(.ANY, "/tiny", echoPathAndBody, .{ .max_payload_size = 4 }),
         },
@@ -647,7 +647,7 @@ fn chunkedPost(comptime path: []const u8, comptime body: []const u8) []const u8 
 }
 
 test "a route's max_payload_size replaces the server's, larger or smaller" {
-    var server = azig.Server(.{}).init(testing.allocator, limited_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 }, .limits = .{ .max_payload_size = 16 } } });
+    var server = azig.Server(.{}).init(testing.allocator, limited_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .max_payload_size = 16 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -677,7 +677,7 @@ test "a route's max_payload_size replaces the server's, larger or smaller" {
 const continue_response = "HTTP/1.1 100 Continue\r\n\r\n";
 
 test "Expect: 100-continue gets a 100 before the body is sent" {
-    var server = azig.Server(.{}).init(testing.allocator, limited_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 }, .limits = .{ .max_payload_size = 16 } } });
+    var server = azig.Server(.{}).init(testing.allocator, limited_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .max_payload_size = 16 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -699,7 +699,7 @@ test "Expect: 100-continue gets a 100 before the body is sent" {
 }
 
 test "Expect: 100-continue gets no 100 when the body is too large or already sent" {
-    var server = azig.Server(.{}).init(testing.allocator, limited_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 }, .limits = .{ .max_payload_size = 16 } } });
+    var server = azig.Server(.{}).init(testing.allocator, limited_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .max_payload_size = 16 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -726,7 +726,7 @@ test "Expect: 100-continue gets no 100 when the body is too large or already sen
 }
 
 test "an Expect other than 100-continue is a 417" {
-    var server = azig.Server(.{}).init(testing.allocator, limited_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(testing.allocator, limited_router, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();

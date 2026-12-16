@@ -15,13 +15,11 @@ const Server = azig.Server(.{ .Injected = struct { *Stats } });
 pub fn main(init: std.process.Init) !void {
     var stats: Stats = .{};
 
-    try Server.run(init.gpa, .{ .handlers = &.{.on(.GET, "/", show, .{})} }, .{
-        // One process, so the counter is shared by every request.
-        .config = .{ .workers = .{ .processes = 0 } },
+    try Server.run(init.gpa, .{ .routes = &.{.on(.GET, "/", show, .{})} }, .{
         .inject = .{&stats},
         .jobs = &.{
-            .every("request rate", std.time.ms_per_min, measure, .{}),
-            .every("heartbeat", 10 * std.time.ms_per_s, heartbeat, .{ .scope = .per_process }),
+            .every("request rate", .fromSeconds(60), measure, .{}),
+            .every("heartbeat", .fromSeconds(10), heartbeat, .{ .scope = .per_process }),
         },
     });
 }

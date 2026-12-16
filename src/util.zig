@@ -18,6 +18,22 @@ pub fn shrinkOrClear(list: anytype, allocator: std.mem.Allocator, max_capacity: 
     }
 }
 
+/// `d` in whole milliseconds, for libuv. Rounds up, so a short duration never becomes 0; negative
+/// ones are 0. Capped so that adding it to a loop's time cannot overflow.
+pub fn milliseconds(d: std.Io.Duration) u64 {
+    return wholeUnits(d, std.time.ns_per_ms, std.math.maxInt(i64));
+}
+
+/// Like `milliseconds`, for `Max-Age` attributes and headers.
+pub fn seconds(d: std.Io.Duration) u32 {
+    return @intCast(wholeUnits(d, std.time.ns_per_s, std.math.maxInt(u32)));
+}
+
+fn wholeUnits(d: std.Io.Duration, unit: i96, max: i96) u64 {
+    if (d.nanoseconds <= 0) return 0;
+    return @intCast(@min(@divFloor(d.nanoseconds - 1, unit) + 1, max));
+}
+
 /// Logs a failed libuv call (as a warning: the caller decides how serious it is), returns `err`.
 pub fn uvCheck(result: c_int, comptime action: []const u8, err: anytype) @TypeOf(err)!void {
     if (result < 0) {
@@ -55,6 +71,16 @@ test "comptimeJoin" {
     try testing.expectEqualStrings("a", comptimeJoin(&[_][]const u8{"a"}, ", "));
     try testing.expectEqualStrings("a, , b", comptimeJoin(&[_][]const u8{ "a", "", "b" }, ", "));
     try testing.expectEqualStrings("GET|HEAD", comptimeJoin(@typeInfo(enum { GET, HEAD }).@"enum".field_names, "|"));
+}
+
+test "durations convert to whole units, rounded up and capped" {
+    try testing.expectEqual(@as(u64, 1500), milliseconds(.fromMilliseconds(1500)));
+    try testing.expectEqual(@as(u64, 1), milliseconds(.fromNanoseconds(1)));
+    try testing.expectEqual(@as(u64, 0), milliseconds(.zero));
+    try testing.expectEqual(@as(u64, 0), milliseconds(.fromSeconds(-1)));
+    try testing.expectEqual(@as(u64, std.math.maxInt(i64)), milliseconds(.max));
+    try testing.expectEqual(@as(u32, 2), seconds(.fromMilliseconds(1001)));
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), seconds(.max));
 }
 
 test "shrinkOrClear keeps a small capacity and frees a large one" {

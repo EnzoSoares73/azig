@@ -55,7 +55,7 @@ pub const Response = struct {
     /// `opts` must have the `path` and `domain` the cookie was set with.
     pub fn clearCookie(self: *Response, name: []const u8, opts: cookie.Options) CookieError!void {
         var expired = opts;
-        expired.max_age = 0;
+        expired.max_age = .zero;
         try self.setCookie(name, "", expired);
     }
 

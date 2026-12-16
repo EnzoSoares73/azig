@@ -7,13 +7,13 @@ const azig = @import("azig");
 
 const Server = azig.Server(.{ .Injected = struct { azig.CookieSigner } });
 
-const session_cookie: azig.CookieOptions = .{ .http_only = true, .same_site = .strict, .max_age = 3600 };
+const session_cookie: azig.CookieOptions = .{ .http_only = true, .same_site = .strict, .max_age = .fromSeconds(3600) };
 
 pub fn main(init: std.process.Init) !void {
     // Load the key from a secret store in a real application.
     const signer: azig.CookieSigner = try .init("an example key of at least 32 bytes");
 
-    try Server.run(init.gpa, .{ .handlers = &.{
+    try Server.run(init.gpa, .{ .routes = &.{
         .on(.POST, "/login", login, .{}),
         .on(.POST, "/logout", logout, .{}),
         .on(.GET, "/me", me, .{}),

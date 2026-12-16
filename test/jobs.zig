@@ -61,14 +61,14 @@ test "jobs run on the event loops their scope names, and stop with the server" {
     var canceled: std.atomic.Value(bool) = .init(false);
     const each: Each = .{ .loop = &loop_runs, .process = &process_runs, .server = &server_runs, .canceled = &canceled };
 
-    var server = Server.init(testing.allocator, .{ .handlers = &.{.on(.GET, "/", ok, .{})} }, .{
-        .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0, .threads = 2 } },
+    var server = Server.init(testing.allocator, .{ .routes = &.{.on(.GET, "/", ok, .{})} }, .{
+        .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 2 } },
         .inject = .{each},
         .jobs = &.{
-            .every("each loop", 10, eachLoop, .{ .scope = .per_loop }),
-            .every("each process", 10, eachProcess, .{ .scope = .per_process }),
-            .every("once", 10, onceEach, .{}),
-            .every("forever", 10, forever, .{}),
+            .every("each loop", .fromMilliseconds(10), eachLoop, .{ .scope = .per_loop }),
+            .every("each process", .fromMilliseconds(10), eachProcess, .{ .scope = .per_process }),
+            .every("once", .fromMilliseconds(10), onceEach, .{}),
+            .every("forever", .fromMilliseconds(10), forever, .{}),
         },
     });
     defer server.deinit();
@@ -89,9 +89,9 @@ test "a job with an interval of 0 keeps the server from starting" {
     testing.log_level = .err;
     defer testing.log_level = log_level;
 
-    var server = azig.Server(.{}).init(testing.allocator, .{ .handlers = &.{.on(.GET, "/", ok, .{})} }, .{
-        .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } },
-        .jobs = &.{.every("never", 0, struct {
+    var server = azig.Server(.{}).init(testing.allocator, .{ .routes = &.{.on(.GET, "/", ok, .{})} }, .{
+        .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } },
+        .jobs = &.{.every("never", .zero, struct {
             fn run() void {}
         }.run, .{})},
     });

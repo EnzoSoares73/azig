@@ -13,13 +13,13 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 5) return error.InvalidArguments;
 
-    const router: azig.Router = comptime .{ .handlers = &.{.on(.GET, "", whoAmI, .{})} };
+    const router: azig.Router = comptime .{ .routes = &.{.on(.GET, "", whoAmI, .{})} };
     var server = azig.Server(.{ .Injected = struct { JobsDir } }).init(std.heap.smp_allocator, router, .{
         .config = .{ .listen = .{ .address = "127.0.0.1" }, .workers = .{ .processes = 2, .threads = 2 } },
         .inject = .{JobsDir{ .path = args[4] }},
         .jobs = &.{
-            .every("mark once", 20, markOnce, .{}),
-            .every("mark per process", 20, markPerProcess, .{ .scope = .per_process }),
+            .every("mark once", .fromMilliseconds(20), markOnce, .{}),
+            .every("mark per process", .fromMilliseconds(20), markPerProcess, .{ .scope = .per_process }),
         },
     });
     defer server.deinit();

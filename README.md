@@ -45,7 +45,7 @@ const std = @import("std");
 const azig = @import("azig");
 
 pub fn main(init: std.process.Init) !void {
-    try azig.Server(.{}).run(init.gpa, .{ .handlers = &.{.on(.GET, "/", hello, .{})} }, .{});
+    try azig.Server(.{}).run(init.gpa, .{ .routes = &.{.on(.GET, "/", hello, .{})} }, .{});
 }
 
 fn hello() []const u8 {
@@ -88,9 +88,8 @@ resources. Their types are listed in `.Injected`, a tuple type like `struct { *D
 their values passed to `run` or `init` in the `.inject` option. Handlers, middlewares and
 [custom extractors](#custom-extractors) take any of them by its exact type: inject `&db` and take
 `*Db`, inject a `Config` and take a `Config` (a copy). Each type may appear once; to inject two
-values of the same type, wrap one in its own struct. Anything a handler changes must be thread-safe
-when the server runs several threads, or [offloads](#offloading-blocking-and-cpu-heavy-work)
-handlers.
+values of the same type, wrap one in its own struct. Anything a handler changes must be thread-safe,
+as requests are served by [several threads](#threads-and-processes).
 
 The **request context** belongs to one request, and its type is `.RequestContext`. Middlewares usually fill it in (the current user, a request ID, ...), and handlers take it
 as `*RequestContext`. It must be a struct whose fields all
@@ -109,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
 
     try Server.run(init.gpa, .{
         .middlewares = .of(.{authenticate}),
-        .handlers = &.{.on(.GET, "/", greet, .{})},
+        .routes = &.{.on(.GET, "/", greet, .{})},
     }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } } });
 }
 
@@ -188,8 +187,8 @@ looked for (a malformed request, a body too large, a timeout, ...); the request 
 ```zig
 const router: azig.Router = .{
     .on_error = htmlError,
-    .routes = &.{.{ .path = "/api", .on_error = azig.problemJson, .handlers = &.{...} }},
-    .handlers = &.{...},
+    .routers = &.{.{ .path = "/api", .on_error = azig.problemJson, .routes = &.{...} }},
+    .routes = &.{...},
 };
 
 fn htmlError(failure: azig.Failure, _: ?*const azig.Request, response: *azig.Response) !void {
@@ -218,7 +217,7 @@ was set with. `azig.CookieOptions` holds the attributes:
 |---------------|---------|----------------------------------------------------------|
 | `path`        | `"/"`   | `Path`                                                   |
 | `domain`      | none    | `Domain`                                                 |
-| `max_age`     | none    | `Max-Age`, in seconds; without it, a session cookie      |
+| `max_age`     | none    | `Max-Age`, a `std.Io.Duration`; without it, a session cookie |
 | `http_only`   | `false` | `HttpOnly`                                               |
 | `secure`      | `false` | `Secure`                                                 |
 | `same_site`   | `.lax`  | `SameSite` (`.strict`, `.lax` or `.none`)                |
@@ -238,7 +237,7 @@ its expiry. Inject the `azig.CookieSigner`, built from a key of at least 32 byte
 const Server = azig.Server(.{ .Injected = struct { azig.CookieSigner } });
 
 fn login(io: std.Io, signer: azig.CookieSigner, response: *azig.Response) !void {
-    try response.setSignedCookie(io, signer, "session", "user:42", .{ .http_only = true, .max_age = 3600 });
+    try response.setSignedCookie(io, signer, "session", "user:42", .{ .http_only = true, .max_age = .fromSeconds(3600) });
 }
 ```
 
@@ -262,10 +261,10 @@ fn me(session: ?azig.SignedCookie("session"), response: *azig.Response) !void {
 ## Routing
 
 Routes are declared as a tree of comptime `azig.Router` values. A router has a `path`,
-`middlewares`, its `handlers` and nested routers in `routes`. Handlers are built with
+`middlewares`, its `routes` and nested routers in `routers`. Routes are built with
 `.on(method, path, handler, options)`: the method is one of `std.http.Method`'s (`.GET`, `.POST`,
 ...) or `.ANY` for every method, the path is relative to its router, and the options hold the
-handler's own `middlewares` and [route settings](#route-settings), `.{}` for none:
+route's own `middlewares` and [route settings](#route-settings), `.{}` for none:
 
 ```zig
 const std = @import("std");
@@ -273,11 +272,11 @@ const azig = @import("azig");
 
 const router: azig.Router = .{
     .middlewares = .of(.{logRequest}),
-    .handlers = &.{.on(.GET, "/", home, .{})},
-    .routes = &.{.{
+    .routes = &.{.on(.GET, "/", home, .{})},
+    .routers = &.{.{
         .path = "/api/v1",
         .middlewares = .of(.{authenticate}),
-        .handlers = &.{
+        .routes = &.{
             .on(.GET, "/users", listUsers, .{}),
             .on(.POST, "/users", createUser, .{ .middlewares = .of(.{requireAdmin}), .status = .created }),
             .on(.GET, "/users/me", getMe, .{}),
@@ -295,19 +294,19 @@ pub fn main(init: std.process.Init) !void {
 
 * Segments starting with `:` are path params, read with [`azig.Path`](#validation) or `request.path_params.get(name)`.
 * A static segment wins over a param one: `/users/me` above never reaches `/users/:id`.
-* A root router without `routes`, whose handlers have no path (`.on(.ANY, "", onRequest, .{})`), handles every path.
+* A root router without `routers`, whose routes have no path (`.on(.ANY, "", onRequest, .{})`), handles every path.
 * The router must be known at compile time.
 
 ### Route settings
 
-Routers, and handlers through `on`, take these optional fields. A router's value covers every
-route below it; for each field, the value set closest to the handler wins:
+Routers, and routes through `on`, take these optional fields. A router's value covers every
+route below it; for each field, the value set closest to the route wins:
 
 ```zig
-const router: azig.Router = .{ .routes = &.{.{
+const router: azig.Router = .{ .routers = &.{.{
     .path = "/jobs",
     .status = .accepted,
-    .handlers = &.{
+    .routes = &.{
         .on(.POST, "", enqueueJob, .{}), // 202
         .on(.PUT, "/:id", replaceJob, .{ .status = .ok }), // 200
     },
@@ -321,6 +320,7 @@ const router: azig.Router = .{ .routes = &.{.{
 | `consumes`         | none     | Media ranges a request body may have. See [Content negotiation](#content-negotiation).                                  |
 | `offload`          | `false`  | Runs the handler on the offload pool instead of the event loop. See [Offloading](#offloading-blocking-and-cpu-heavy-work). |
 | `max_payload_size` | server's | Largest accepted request body, in bytes, replacing the server's `limits.max_payload_size` (larger or smaller). See [Body size](#body-size). |
+| `handler_timeout`  | server's | How long the handler and its middlewares may run, replacing the server's `limits.handler_timeout`. `.max` for no limit. |
 | `on_error`         | `azig.problemJson` | Turns the errors requests end with into responses. See [Error responses](#error-responses). |
 
 ### Content negotiation
@@ -342,7 +342,7 @@ routes below a router, and `&.{}` turns them off for a subtree.
 ```zig
 const router: azig.Router = .{
     .produces = &.{ "application/json", "text/html" },
-    .handlers = &.{.on(.GET, "/report", report, .{})},
+    .routes = &.{.on(.GET, "/report", report, .{})},
 };
 
 fn report(response: *azig.Response) void {
@@ -362,11 +362,11 @@ below it:
 
 ```zig
 const router: azig.Router = .{
-    .handlers = &.{.on(.POST, "/comments", addComment, .{})}, // 1 MiB
-    .routes = &.{.{
+    .routes = &.{.on(.POST, "/comments", addComment, .{})}, // 1 MiB
+    .routers = &.{.{
         .path = "/uploads",
         .max_payload_size = 100 << 20, // 100 MiB
-        .handlers = &.{ .on(.POST, "/videos", addVideo, .{}), .on(.POST, "/avatars", setAvatar, .{}) },
+        .routes = &.{ .on(.POST, "/videos", addVideo, .{}), .on(.POST, "/avatars", setAvatar, .{}) },
     }},
 };
 ```
@@ -398,7 +398,7 @@ Middlewares are listed with `.of(.{ ... })`, on a router or in a handler's `on` 
 ```zig
 const router: azig.Router = .{
     .middlewares = .of(.{ logRequest, authenticate }),
-    .handlers = &.{
+    .routes = &.{
         .on(.PUT, "/users/:id", renameUser, .{ .middlewares = .of(.{ownAccountOnly}) }),
     },
 };
@@ -417,7 +417,7 @@ Register it first on the root router:
 ```zig
 const router: azig.Router = .{
     .middlewares = .of(.{azig.cors(.{ .origins = &.{"https://app.example.com"}, .credentials = true })}),
-    .handlers = &.{...},
+    .routes = &.{...},
 };
 ```
 
@@ -427,7 +427,7 @@ const router: azig.Router = .{
 | `credentials`    | `false` | Sends `Access-Control-Allow-Credentials`. Needs listed origins. |
 | `allow_headers`  | echoed  | Request headers a preflight allows; by default, the ones asked. |
 | `expose_headers` | none    | Response headers the browser may read.                          |
-| `max_age`        | none    | Seconds a preflight may be cached.                              |
+| `max_age`        | none    | How long a preflight may be cached, a `std.Io.Duration`.        |
 
 ## Validation
 
@@ -453,7 +453,7 @@ const UserId = sv.Schema(.{ .id = sv.Number(u32, .{ .min = 1 }) }, .{});
 const Notify = sv.Schema(.{ .notify = sv.Boolean(.{ .required = false }) }, .{});
 const NewName = sv.Schema(.{ .name = sv.String(.{ .min = 1, .max = 50 }) }, .{});
 
-const router: azig.Router = .{ .handlers = &.{.on(.PUT, "/users/:id", renameUser, .{})} };
+const router: azig.Router = .{ .routes = &.{.on(.PUT, "/users/:id", renameUser, .{})} };
 
 fn renameUser(path: azig.Path(UserId), query: azig.Query(Notify), body: azig.Body(NewName), response: *azig.Response) !void {
     const notify = query.notify orelse false;
@@ -602,7 +602,7 @@ You must:
 
 A computation that stays on the loop can let it breathe: `azig.yield(io)` lets the loop handle
 pending I/O and the other requests before going on, and returns `error.Canceled` once the
-handler has been canceled (for example when `limits.timeout` expires), which a plain loop never
+handler has been canceled (for example when its `handler_timeout` expires), which a plain loop never
 notices. Calling it every few milliseconds of work is enough:
 
 ```zig
@@ -645,14 +645,14 @@ blocking calls are fine there. Validation and middlewares still run on the loop 
 
 Offloaded code runs in parallel with the loop and with other offloaded code:
 
-* **Anything it shares must be thread-safe**, like injected values (as with `workers.threads > 1`).
+* **Anything it shares must be thread-safe**, like injected values.
   The request, response and arena are its own until it returns.
 
 ## Jobs
 
 Jobs are functions the server runs at fixed intervals, passed in the `.jobs` option of `run` or
-`init`. `.every(name, interval, f, .{})` runs `f` every `interval` milliseconds, the first time one
-interval after the server starts:
+`init`. `.every(name, interval, f, .{})` runs `f` every `interval` (a `std.Io.Duration`), the first
+time one interval after the server starts:
 
 ```zig
 const Server = azig.Server(.{ .Injected = struct { *Db } });
@@ -660,8 +660,8 @@ const Server = azig.Server(.{ .Injected = struct { *Db } });
 try Server.run(init.gpa, router, .{
     .inject = .{&db},
     .jobs = &.{
-        .every("purge sessions", 5 * std.time.ms_per_min, purgeSessions, .{}),
-        .every("refresh cache", std.time.ms_per_min, refreshCache, .{ .scope = .per_process }),
+        .every("purge sessions", .fromSeconds(5 * 60), purgeSessions, .{}),
+        .every("refresh cache", .fromSeconds(60), refreshCache, .{ .scope = .per_process }),
     },
 });
 
@@ -684,25 +684,27 @@ its `io`, and `yield` or `offload` long computations.
 | `.per_loop`            | Every event loop                           | State of each event loop                                    |
 
 `.once` means once per server, not per deployment: several servers, on one machine or many, each run
-it. Use a lock (in your database, for instance) when that matters. The job keeps running when the
-worker process that runs it crashes: the replacement process takes it over.
+it. Use a lock (in your database, for instance) when that matters. With
+[worker processes](#threads-and-processes), the job keeps running when the one that runs it crashes:
+the replacement process takes it over.
 
 * **Runs of a job never overlap.** A run still going when its next one is due delays it, and the
   runs it overlapped are skipped with a warning.
 * **A failed run is logged**, and the job keeps its schedule.
 * **Stopping the server cancels running jobs**, like handlers: their `io` returns `error.Canceled`.
-* **An interval of 0** keeps the server from starting (`error.InvalidJobInterval`).
+* **An interval that is not positive** keeps the server from starting (`error.InvalidJobInterval`).
 
 The jobs list, like the rest of the options, must outlive the server.
 
 ## Configuration
 
-The `.config` option of `Server.run` and `Server.init` takes a `Config`. Every field has a default:
+The `.config` option of `Server.run` and `Server.init` takes a `Config`. Every field has a default,
+and durations are `std.Io.Duration`s:
 
 ```zig
 try azig.Server(.{}).run(init.gpa, router, .{ .config = .{
     .listen = .{ .address = "127.0.0.1", .port = 8080 },
-    .limits = .{ .timeout = 5_000 },
+    .limits = .{ .handler_timeout = .fromSeconds(5) },
 } });
 ```
 
@@ -715,12 +717,12 @@ try azig.Server(.{}).run(init.gpa, router, .{ .config = .{
 | `backlog`    | `256`       | Maximum number of pending connections.                                          |
 | `reuse_port` | `true`      | Linux only: each event loop gets its own listener on the port (`SO_REUSEPORT`). |
 
-**`workers`**: the processes and threads that serve requests.
+**`workers`**: the threads and processes that serve requests. See [Threads and processes](#threads-and-processes).
 
 | Field             | Default   | Description                                                                                                           |
 |-------------------|-----------|-----------------------------------------------------------------------------------------------------------------------|
-| `processes`       | CPU cores | Worker processes, restarted when they crash. `0` runs the event loops in-process (tests, debugging).                  |
-| `threads`         | `1`       | Event loops (threads) per worker process. `null` is the number of CPU cores.                                          |
+| `processes`       | `0`       | Worker processes, restarted when they crash. `0` serves from the process that called `run`; `null` is the number of CPU cores. |
+| `threads`         | CPU cores | Event loops (threads) per process. By default, the CPU cores divided among the processes.                             |
 | `offload_threads` | CPU cores | Threads per process that run [offloaded](#offloading-blocking-and-cpu-heavy-work) work. They start as work arrives.   |
 | `pool_size`       | `256`     | Objects (buffers, requests, responses, ...) preallocated per pool of each event loop. The pools grow as needed and shrink back to this size once idle. |
 
@@ -728,7 +730,8 @@ try azig.Server(.{}).run(init.gpa, router, .{ .config = .{
 
 | Field              | Default                                                    | Description                                                                                                                  |
 |--------------------|------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------|
-| `timeout`          | `15000`                                                    | Milliseconds a connection may stay idle, or a handler may run, before the client gets a `408` (and the handler is canceled). |
+| `idle_timeout`     | 15 s                                                       | How long a connection may go without sending anything, between requests or during one, before it gets a `408` and is closed.  |
+| `handler_timeout`  | 15 s                                                       | How long a handler and its middlewares may run before the client gets a `408` and the handler is canceled. `.max` for no limit. Routes can override it. |
 | `max_connections`  | `1024`                                                     | Open connections per event loop.                                                                                             |
 | `max_payload_size` | `1048576`                                                  | Largest accepted request body, in bytes. Larger bodies get a `413`. Routes can override it.                                  |
 | `allowed_methods`  | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS` | Requests with any other method get a `405`.                                                                                  |
@@ -738,11 +741,32 @@ try azig.Server(.{}).run(init.gpa, router, .{ .config = .{
 | Field             | Default  | Description                                                                                                                                                       |
 |-------------------|----------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `stack_size`      | `262144` | Stack size of each handler task, in bytes. On Linux and macOS it is only committed as it is used.                                                                 |
-| `stall_threshold` | `100`    | Milliseconds a handler may run without waiting through its `io` before a warning names its route (see [Handlers and std.Io](#handlers-and-stdio)). `null` turns it off. |
+| `stall_threshold` | 100 ms   | How long a handler may run without waiting through its `io` before a warning names its route (see [Handlers and std.Io](#handlers-and-stdio)). `null` turns it off. |
+
+### Threads and processes
+
+By default, one process serves every request, with one event loop (a thread) per CPU core. Injected
+values are shared by all of them, so anything handlers change must be thread-safe. A crash, like a
+panic in a handler, stops the whole server.
+
+Set `workers.processes` to isolate crashes: the process that calls `run` then only supervises that
+many worker processes, and replaces those that die. In exchange:
+
+* **Each worker process runs your program again, from `main`.** What `main` does before `run` happens
+  once in the supervisor and once in every worker, and again in each replacement. Run things like
+  database migrations elsewhere.
+* **Processes share no memory.** Each has its own copy of the injected values, so counters, caches
+  and sessions kept in them differ from one process to another. Keep shared state outside the
+  server, in a database for instance.
+
+```zig
+.config = .{ .workers = .{ .processes = 4 } }, // the CPU cores are divided among the four
+```
 
 ## Stopping the server
 
-`Server.run` is `init`, `start` and `deinit`; call them yourself to be able to stop the server.
+`Ctrl+C` and, except on Windows, `SIGTERM` stop the server. `Server.run` is `init`, `start` and
+`deinit`; call them yourself to be able to stop the server.
 `init` takes the same options as `run`. `stop()` can be called from any thread. It returns
 immediately; `start()` returns once open connections have been closed.
 
@@ -752,7 +776,7 @@ const azig = @import("azig");
 
 pub fn main(init: std.process.Init) !void {
     const Server = azig.Server(.{});
-    var server = Server.init(init.gpa, .{ .handlers = &.{.on(.GET, "/", hello, .{})} }, .{});
+    var server = Server.init(init.gpa, .{ .routes = &.{.on(.GET, "/", hello, .{})} }, .{});
     defer server.deinit();
     const thread = try std.Thread.spawn(.{}, Server.start, .{&server});
 

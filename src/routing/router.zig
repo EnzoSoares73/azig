@@ -4,7 +4,8 @@ const failure = @import("../http/failure.zig");
 const Formatter = failure.Formatter;
 const Next = next_mod.Next;
 const inject = @import("inject.zig");
-const comptimeJoin = @import("../util.zig").comptimeJoin;
+const util = @import("../util.zig");
+const comptimeJoin = util.comptimeJoin;
 const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
 const negotiation = @import("../http/negotiation.zig");
@@ -46,6 +47,7 @@ pub const RouteConfig = struct {
     consumes: ?[]const []const u8 = null,
     offload: ?bool = null,
     max_payload_size: ?u64 = null,
+    handler_timeout: ?std.Io.Duration = null,
     on_error: ?Formatter = null,
 
     fn of(comptime x: anytype) RouteConfig {
@@ -74,6 +76,8 @@ pub const ResolvedRouteConfig = struct {
     offload: bool = false,
     /// Null when the server's `max_payload_size` applies.
     max_payload_size: ?u64 = null,
+    /// Milliseconds. Null when the server's `handler_timeout` applies.
+    handler_timeout: ?u64 = null,
     on_error: Formatter = failure.problemJson,
 
     pub const default: ResolvedRouteConfig = .{};
@@ -95,6 +99,9 @@ pub const ResolvedRouteConfig = struct {
                 @compileError("route " ++ route ++ ": \"" ++ range ++ "\" in consumes is not a type/subtype, type/* or */* without parameters");
         }
         checkDuplicates(consumes, route, "consumes");
+        if (o.handler_timeout) |timeout| {
+            if (timeout.nanoseconds <= 0) @compileError("route " ++ route ++ ": handler_timeout must be positive; use .max for no limit");
+        }
         return .{
             .status = status,
             .produces = produces,
@@ -102,6 +109,7 @@ pub const ResolvedRouteConfig = struct {
             .consumes_header = comptimeJoin(consumes, ", "),
             .offload = o.offload orelse false,
             .max_payload_size = o.max_payload_size,
+            .handler_timeout = if (o.handler_timeout) |timeout| util.milliseconds(timeout) else null,
             .on_error = o.on_error orelse failure.problemJson,
         };
     }
@@ -119,14 +127,15 @@ pub const ResolvedRouteConfig = struct {
 const MiddlewareFn = Next.Fn;
 const EndpointFn = Next.Fn;
 
-/// A comptime tree of routes. Its handlers are only compiled by the server, which knows the
+/// A comptime tree of routes. Their handlers are only compiled by the server, which knows the
 /// context types they take.
 pub const Router = struct {
     path: []const u8 = "",
     /// Run for every route below this router, before the route's parameters are validated.
     middlewares: Middlewares = .{},
-    handlers: []const Handler = &.{},
-    routes: []const Router = &.{},
+    routes: []const Route = &.{},
+    /// Nested routers, under this one's path.
+    routers: []const Router = &.{},
 
     /// The status a response starts with, before middlewares and the handler run. Defaults to 200.
     status: ?std.http.Status = null,
@@ -139,6 +148,9 @@ pub const Router = struct {
     offload: ?bool = null,
     /// Largest accepted request body, in bytes, replacing `Config.limits.max_payload_size`.
     max_payload_size: ?u64 = null,
+    /// How long the handler and its middlewares may run before the client gets a 408, replacing
+    /// `Config.limits.handler_timeout`; `.max` for no limit.
+    handler_timeout: ?std.Io.Duration = null,
     /// Turns the errors requests end with into responses: `fn (azig.Failure, ?*const azig.Request,
     /// *azig.Response) !void`. Defaults to `azig.problemJson`. The root's also answers errors found
     /// before routing, like malformed requests.
@@ -168,7 +180,7 @@ pub const Router = struct {
     };
 
     /// `.on(.GET, "/users/:id", getUser, .{})`, or with options: `.on(.POST, "/users", createUser, .{ .status = .created })`.
-    pub const Handler = struct {
+    pub const Route = struct {
         /// Relative to the router's path; "" is the router's path itself. Segments starting
         /// with ':' are params: "/users/:id".
         path: []const u8,
@@ -179,7 +191,7 @@ pub const Router = struct {
         middlewares: Middlewares,
         config: RouteConfig,
 
-        /// The route settings override the routers' for this handler only; see `Router`.
+        /// The route settings override the routers' for this route only; see `Router`.
         pub const Options = struct {
             /// Run after the route's parameters, theirs included, are validated.
             middlewares: Middlewares = .{},
@@ -188,10 +200,11 @@ pub const Router = struct {
             consumes: ?[]const []const u8 = null,
             offload: ?bool = null,
             max_payload_size: ?u64 = null,
+            handler_timeout: ?std.Io.Duration = null,
             on_error: ?Formatter = null,
         };
 
-        pub fn on(comptime method: Method, comptime path: []const u8, comptime f: anytype, comptime opts: Options) Handler {
+        pub fn on(comptime method: Method, comptime path: []const u8, comptime f: anytype, comptime opts: Options) Route {
             return .{
                 .path = path,
                 .method = if (method == .ANY) null else @field(std.http.Method, @tagName(method)),
@@ -201,7 +214,7 @@ pub const Router = struct {
             };
         }
 
-        fn function(comptime self: Handler) @FieldType(self.func, "0") {
+        fn function(comptime self: Route) @FieldType(self.func, "0") {
             const t: self.func = .{};
             return t[0];
         }
@@ -298,7 +311,7 @@ fn failEndpoint(comptime err: MatchError) EndpointFn {
 /// So that this never causes a false 404, any static segment that sits beside a `:param`
 /// must provide every route the param branch provides below it; otherwise compilation fails.
 ///
-/// A root router without `routes` whose handlers all have an empty path handles every path.
+/// A root router without `routers` whose routes all have an empty path handles every path.
 pub fn Compiled(comptime Injected: type, comptime RequestContext: type, comptime root: Router) type {
     return struct {
         const nodes: []const CNode = build(inject.Injector(Injected, RequestContext), root);
@@ -373,16 +386,16 @@ fn listRoutes(comptime root: Router) []const RouteInfo {
 fn collectRoutes(comptime router: Router, comptime prefix: []const u8) []const RouteInfo {
     const base = normalize(prefix ++ "/" ++ router.path);
     var out: []const RouteInfo = &.{};
-    for (router.handlers) |h| {
+    for (router.routes) |h| {
         out = out ++ &[_]RouteInfo{.{ .method = h.method, .path = normalize(base ++ "/" ++ h.path) }};
     }
-    for (router.routes) |r| out = out ++ collectRoutes(r, base);
+    for (router.routers) |r| out = out ++ collectRoutes(r, base);
     return out;
 }
 
 fn isCatchAll(comptime root: Router) bool {
-    if (root.routes.len != 0 or root.handlers.len == 0 or root.path.len != 0) return false;
-    for (root.handlers) |h| {
+    if (root.routers.len != 0 or root.routes.len == 0 or root.path.len != 0) return false;
+    for (root.routes) |h| {
         if (h.path.len != 0) return false;
     }
     return true;
@@ -523,7 +536,7 @@ fn insert(
     const cfg = inherited_config.merge(.of(router));
     mount(&nodes[at], miss_mws, cfg.on_error orelse failure.problemJson, inherited_config.on_error orelse failure.problemJson);
 
-    for (router.handlers) |h| {
+    for (router.routes) |h| {
         const n = &nodes[descend(nodes, count, at, h.path)];
         for (n.handlers()) |e| {
             if (e.method == null or h.method == null)
@@ -544,9 +557,9 @@ fn insert(
         n.entries_len += 1;
     }
 
-    for (router.routes, 0..) |r, i| {
-        // Routers without a path only group handlers; any number of them may sit side by side.
-        for (router.routes[0..i]) |prev| {
+    for (router.routers, 0..) |r, i| {
+        // Routers without a path only group routes; any number of them may sit side by side.
+        for (router.routers[0..i]) |prev| {
             if (r.path.len != 0 and prev.path.len != 0 and std.mem.eql(u8, normalize(prev.path), normalize(r.path)))
                 @compileError("routers with the same path under " ++ nodes[at].path ++ ": \"" ++
                     prev.path ++ "\" and \"" ++ r.path ++ "\"; merge them into one");
@@ -556,7 +569,7 @@ fn insert(
 }
 
 /// Every `Path` of a route must find its params in the route's path, or each request would fail.
-fn checkPathParams(comptime h: Router.Handler, comptime sources: []const Router.Middlewares, comptime path: []const u8) void {
+fn checkPathParams(comptime h: Router.Route, comptime sources: []const Router.Middlewares, comptime path: []const u8) void {
     const where = whereOf(h.method, path);
     if (inject.missingPathParam(h.function(), path)) |name|
         @compileError(where ++ ": the handler's Path needs a param :" ++ name ++ ", which the route does not have");
@@ -704,11 +717,11 @@ fn testMiddleware2(action: TestAction) anyerror!void {
 
 const test_root: TestRouter = .{
     .middlewares = .of(.{testMiddleware}),
-    .handlers = &.{ .on(.GET, "/", cb(0), .{}), .on(.GET, "/health", cb(1), .{}) },
-    .routes = &.{.{
+    .routes = &.{ .on(.GET, "/", cb(0), .{}), .on(.GET, "/health", cb(1), .{}) },
+    .routers = &.{.{
         .path = "/api/v1",
         .middlewares = .of(.{testMiddleware2}),
-        .handlers = &.{
+        .routes = &.{
             .on(.GET, "/users", cb(2), .{}),
             .on(.GET, "/users/me", cb(3), .{}),
             .on(.GET, "/users/:id", cb(4), .{}),
@@ -810,13 +823,13 @@ test "router: failWith ends the chain with the lookup error" {
 }
 
 test "router: a root with only path-less handlers handles every path" {
-    const Catch = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.on(.GET, "", cb(7), .{})} });
+    const Catch = Compiled(@Tuple(&.{}), void, .{ .routes = &.{.on(.GET, "", cb(7), .{})} });
     var params: Params = .{};
     try testing.expectEqual(@as(u8, 7), try tagOf((try Catch.match(.GET, "/", &params))));
     try testing.expectEqual(@as(u8, 7), try tagOf((try Catch.match(.GET, "/any/thing", &params))));
 
     // "/" is an ordinary path.
-    const Root = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.on(.GET, "/", cb(7), .{})} });
+    const Root = Compiled(@Tuple(&.{}), void, .{ .routes = &.{.on(.GET, "/", cb(7), .{})} });
     try testing.expectEqual(@as(u8, 7), try tagOf((try Root.match(.GET, "/", &params))));
     try testing.expectError(error.NotFound, Root.match(.GET, "/any/thing", &params));
 }
@@ -824,9 +837,9 @@ test "router: a root with only path-less handlers handles every path" {
 test "router: handler paths are relative to their router" {
     const Nested = Compiled(@Tuple(&.{}), void, .{
         .path = "/api",
-        .routes = &.{.{
+        .routers = &.{.{
             .path = "/users",
-            .handlers = &.{ .on(.GET, "", cb(1), .{}), .on(.GET, "/:id", cb(2), .{}), .on(.POST, "/", cb(3), .{}) },
+            .routes = &.{ .on(.GET, "", cb(1), .{}), .on(.GET, "/:id", cb(2), .{}), .on(.POST, "/", cb(3), .{}) },
         }},
     });
     var params: Params = .{};
@@ -846,7 +859,7 @@ fn countingMiddleware(action: TestAction) !void {
 test "router: a handler's own middlewares run in its endpoint, and only for that handler" {
     const Admin = Compiled(@Tuple(&.{}), void, .{
         .middlewares = .of(.{testMiddleware}),
-        .handlers = &.{
+        .routes = &.{
             .on(.GET, "/admin", cb(1), .{}),
             .on(.DELETE, "/admin", cb(2), .{ .middlewares = .of(.{countingMiddleware}) }),
         },
@@ -868,8 +881,8 @@ test "router: a handler's own middlewares run in its endpoint, and only for that
 test "router: a router without a path groups handlers under extra middlewares" {
     const Grouped = Compiled(@Tuple(&.{}), void, .{
         .middlewares = .of(.{testMiddleware}),
-        .handlers = &.{.on(.GET, "/public", cb(1), .{})},
-        .routes = &.{.{ .middlewares = .of(.{testMiddleware2}), .handlers = &.{.on(.GET, "/secret", cb(2), .{})} }},
+        .routes = &.{.on(.GET, "/public", cb(1), .{})},
+        .routers = &.{.{ .middlewares = .of(.{testMiddleware2}), .routes = &.{.on(.GET, "/secret", cb(2), .{})} }},
     });
     var params: Params = .{};
     try testing.expectEqual(@as(usize, 1), (try Grouped.match(.GET, "/public", &params)).middlewares.len);
@@ -878,7 +891,7 @@ test "router: a router without a path groups handlers under extra middlewares" {
     try testing.expectEqual(@as(usize, 1), Grouped.miss("/nope").middlewares.len);
 }
 
-const method_root: TestRouter = .{ .middlewares = .of(.{testMiddleware}), .handlers = &.{
+const method_root: TestRouter = .{ .middlewares = .of(.{testMiddleware}), .routes = &.{
     .on(.GET, "/users", cb(1), .{}),
     .on(.POST, "/users", cb(2), .{}),
     .on(.DELETE, "/users/:id", cb(3), .{}),
@@ -903,7 +916,7 @@ fn expectNotAllowed(method: ?std.http.Method, path: []const u8, allow: []const u
 }
 
 test "router: the constructors set the method" {
-    const constructors = comptime [_]struct { TestRouter.Handler, ?std.http.Method }{
+    const constructors = comptime [_]struct { TestRouter.Route, ?std.http.Method }{
         .{ .on(.GET, "/x", cb(0), .{}), .GET },         .{ .on(.POST, "/x", cb(0), .{}), .POST },
         .{ .on(.PUT, "/x", cb(0), .{}), .PUT },         .{ .on(.PATCH, "/x", cb(0), .{}), .PATCH },
         .{ .on(.DELETE, "/x", cb(0), .{}), .DELETE },   .{ .on(.HEAD, "/x", cb(0), .{}), .HEAD },
@@ -947,13 +960,13 @@ test "router: unknown paths are not found whatever the method" {
 }
 
 test "router: a catch-all root answers only its methods" {
-    const PostOnly = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.on(.POST, "", cb(8), .{})} });
+    const PostOnly = Compiled(@Tuple(&.{}), void, .{ .routes = &.{.on(.POST, "", cb(8), .{})} });
     var params: Params = .{};
     try testing.expectEqual(@as(u8, 8), try tagOf((try PostOnly.match(.POST, "/some/path", &params))));
     try testing.expectError(error.MethodNotAllowed, PostOnly.match(.GET, "/some/path", &params));
     try testing.expectEqualStrings("POST", PostOnly.miss("/some/path").allow);
 
-    const Guarded = Compiled(@Tuple(&.{}), void, .{ .middlewares = .of(.{testMiddleware}), .handlers = &.{.on(.POST, "", cb(9), .{})} });
+    const Guarded = Compiled(@Tuple(&.{}), void, .{ .middlewares = .of(.{testMiddleware}), .routes = &.{.on(.POST, "", cb(9), .{})} });
     try testing.expectEqual(@as(usize, 1), Guarded.miss("/some/path").middlewares.len);
 }
 
@@ -975,13 +988,13 @@ test "router: lists every route in declaration order" {
 
     const Nested = Compiled(@Tuple(&.{}), void, .{
         .path = "api",
-        .routes = &.{.{ .path = "/users/", .handlers = &.{ .on(.GET, "", cb(1), .{}), .on(.ANY, "/:id", cb(2), .{}) } }},
+        .routers = &.{.{ .path = "/users/", .routes = &.{ .on(.GET, "", cb(1), .{}), .on(.ANY, "/:id", cb(2), .{}) } }},
     });
     try testing.expectEqualStrings("/api/users", Nested.list[0].path);
     try testing.expectEqualStrings("/api/users/:id", Nested.list[1].path);
     try testing.expectEqual(@as(?std.http.Method, null), Nested.list[1].method);
 
-    const Catch = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{ .on(.GET, "", cb(1), .{}), .on(.POST, "", cb(2), .{}) } });
+    const Catch = Compiled(@Tuple(&.{}), void, .{ .routes = &.{ .on(.GET, "", cb(1), .{}), .on(.POST, "", cb(2), .{}) } });
     try testing.expectEqual(@as(usize, 2), Catch.list.len);
     try testing.expectEqualStrings("*", Catch.list[1].path);
     try testing.expectEqual(@as(?std.http.Method, .POST), Catch.list[1].method);
@@ -989,17 +1002,17 @@ test "router: lists every route in declaration order" {
 
 test "router: config is inherited and the closest one wins" {
     const Cfg = Compiled(@Tuple(&.{}), void, .{
-        .handlers = &.{.on(.GET, "/plain", cb(1), .{})},
-        .routes = &.{.{
+        .routes = &.{.on(.GET, "/plain", cb(1), .{})},
+        .routers = &.{.{
             .path = "/api",
             .status = .accepted,
-            .handlers = &.{
+            .routes = &.{
                 .on(.GET, "/inherit", cb(2), .{}),
                 .on(.POST, "/own", cb(3), .{ .status = .created }),
             },
-            .routes = &.{
-                .{ .path = "/deeper", .handlers = &.{.on(.GET, "", cb(4), .{})} },
-                .{ .path = "/reset", .status = .ok, .handlers = &.{.on(.GET, "", cb(5), .{})} },
+            .routers = &.{
+                .{ .path = "/deeper", .routes = &.{.on(.GET, "", cb(4), .{})} },
+                .{ .path = "/reset", .status = .ok, .routes = &.{.on(.GET, "", cb(5), .{})} },
             },
         }},
     });
@@ -1023,7 +1036,7 @@ test "router: RouteConfig.merge replaces only the fields that are set" {
 test "router: produces is inherited, and an empty list turns it off" {
     const Cfg = Compiled(@Tuple(&.{}), void, .{
         .produces = &.{ "application/json", "text/html" },
-        .handlers = &.{
+        .routes = &.{
             .on(.GET, "/a", cb(1), .{}),
             .on(.GET, "/b", cb(2), .{ .produces = &.{} }),
             .on(.GET, "/c", cb(3), .{ .status = .created }),
@@ -1040,7 +1053,7 @@ test "router: produces is inherited, and an empty list turns it off" {
 test "router: consumes is inherited, allows wildcards, and an empty list turns it off" {
     const Cfg = Compiled(@Tuple(&.{}), void, .{
         .consumes = &.{ "application/json", "image/*" },
-        .handlers = &.{
+        .routes = &.{
             .on(.POST, "/a", cb(1), .{}),
             .on(.POST, "/b", cb(2), .{ .consumes = &.{} }),
             .on(.POST, "/c", cb(3), .{ .consumes = &.{"*/*"} }),
@@ -1056,11 +1069,11 @@ test "router: consumes is inherited, allows wildcards, and an empty list turns i
 
 test "router: max_payload_size is inherited, and the table knows whether any route sets it" {
     const Cfg = Compiled(@Tuple(&.{}), void, .{
-        .handlers = &.{.on(.POST, "/plain", cb(1), .{})},
-        .routes = &.{.{
+        .routes = &.{.on(.POST, "/plain", cb(1), .{})},
+        .routers = &.{.{
             .path = "/uploads",
             .max_payload_size = 1 << 20,
-            .handlers = &.{
+            .routes = &.{
                 .on(.POST, "/big", cb(2), .{}),
                 .on(.POST, "/small", cb(3), .{ .max_payload_size = 10 }),
             },
@@ -1071,7 +1084,25 @@ test "router: max_payload_size is inherited, and the table knows whether any rou
     try testing.expectEqual(@as(?u64, 1 << 20), (try Cfg.match(.POST, "/uploads/big", &params)).config.max_payload_size);
     try testing.expectEqual(@as(?u64, 10), (try Cfg.match(.POST, "/uploads/small", &params)).config.max_payload_size);
     try testing.expect(Cfg.table.has_payload_limits);
-    try testing.expect(!Compiled(@Tuple(&.{}), void, .{ .handlers = &.{.on(.POST, "/plain", cb(1), .{})} }).table.has_payload_limits);
+    try testing.expect(!Compiled(@Tuple(&.{}), void, .{ .routes = &.{.on(.POST, "/plain", cb(1), .{})} }).table.has_payload_limits);
+}
+
+test "router: handler_timeout is inherited, in milliseconds" {
+    const Cfg = Compiled(@Tuple(&.{}), void, .{
+        .routes = &.{.on(.GET, "/plain", cb(1), .{})},
+        .routers = &.{.{
+            .path = "/reports",
+            .handler_timeout = .fromSeconds(60),
+            .routes = &.{
+                .on(.GET, "/big", cb(2), .{}),
+                .on(.GET, "/small", cb(3), .{ .handler_timeout = .fromMilliseconds(500) }),
+            },
+        }},
+    });
+    var params: Params = .{};
+    try testing.expectEqual(@as(?u64, null), (try Cfg.match(.GET, "/plain", &params)).config.handler_timeout);
+    try testing.expectEqual(@as(?u64, 60_000), (try Cfg.match(.GET, "/reports/big", &params)).config.handler_timeout);
+    try testing.expectEqual(@as(?u64, 500), (try Cfg.match(.GET, "/reports/small", &params)).config.handler_timeout);
 }
 
 fn pathMiddleware(_: inject.Path(@import("schema_validator").Schema(.{ .id = @import("schema_validator").Number(u32, .{}) }, .{})), action: TestAction) anyerror!void {
@@ -1091,7 +1122,7 @@ test "router: on 404 and 405, only middlewares that take the path params or the 
     };
     const Routes = Compiled(@Tuple(&.{}), void, .{
         .middlewares = .of(.{ headerMiddleware, pathMiddleware, S.body }),
-        .handlers = &.{.on(.GET, "/u/:id", cb(1), .{})},
+        .routes = &.{.on(.GET, "/u/:id", cb(1), .{})},
     });
     var params: Params = .{};
     try testing.expectEqual(@as(usize, 3), (try Routes.match(.GET, "/u/1", &params)).middlewares.len);
@@ -1123,7 +1154,7 @@ test "router: consumes and produces are checked before the parameters" {
     const S = struct {
         fn handler(_: inject.Body(Name)) void {}
     };
-    const Routes = Compiled(@Tuple(&.{}), void, .{ .handlers = &.{
+    const Routes = Compiled(@Tuple(&.{}), void, .{ .routes = &.{
         .on(.PUT, "/x", S.handler, .{ .produces = &.{"application/json"} }),
     } });
     var params: Params = .{};

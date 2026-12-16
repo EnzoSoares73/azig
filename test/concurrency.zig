@@ -31,7 +31,7 @@ test "slow handlers do not stall the server" {
         }
     }.handler;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -93,11 +93,11 @@ test "offloaded handlers block a pool thread, not the event loop" {
 
     var server = azig.Server(.{}).init(allocator, .{
         .middlewares = .of(.{handlers.middleware}),
-        .handlers = &.{
+        .routes = &.{
             .on(.GET, "/busy", handlers.busy, .{ .offload = true }),
             .on(.GET, "/fast", handlers.fast, .{}),
         },
-    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -145,7 +145,7 @@ test "handlers can run io.async tasks concurrently" {
         }
     }.handler;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -178,7 +178,7 @@ test "a handler that exceeds the timeout is canceled" {
         }
     }.handler;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 }, .limits = .{ .timeout = 100 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .handler_timeout = .fromMilliseconds(100) } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -196,6 +196,51 @@ test "a handler that exceeds the timeout is canceled" {
     try testing.expect(timed_out_handler_canceled.load(.acquire));
 }
 
+test "handlers have their own timeout, which routes override, whatever the idle one" {
+    const allocator = testing.allocator;
+
+    const S = struct {
+        fn handler(io: std.Io, _: *Request, response: *Response) !void {
+            try sleepMs(io, 400);
+            response.body = "done";
+        }
+        fn forever(io: std.Io) !void {
+            try sleepMs(io, 60_000);
+        }
+    };
+
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{
+        .on(.GET, "/default", S.handler, .{}),
+        .on(.GET, "/unlimited", S.handler, .{ .handler_timeout = .max }),
+        .on(.GET, "/short", S.forever, .{ .handler_timeout = .fromMilliseconds(100) }),
+    } }, .{ .config = .{
+        .listen = .{ .port = 0 },
+        .workers = .{ .threads = 1 },
+        .limits = .{ .idle_timeout = .fromMilliseconds(200), .handler_timeout = .fromSeconds(30) },
+    } });
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    // All at once, so the short deadline is armed behind longer ones and must overtake them.
+    const paths = [_][]const u8{ "/unlimited", "/default", "/short" };
+    const expected = [_][]const u8{ "HTTP/1.1 200 ", "HTTP/1.1 200 ", "HTTP/1.1 408 " };
+    var streams: [paths.len]std.Io.net.Stream = undefined;
+    var opened: usize = 0;
+    defer for (streams[0..opened]) |stream| stream.close(raw_client.io);
+    for (paths, &streams) |path, *stream| {
+        stream.* = try raw_client.connect(running.port);
+        opened += 1;
+        var buf: [128]u8 = undefined;
+        try raw_client.send(stream.*, try std.fmt.bufPrint(&buf, "GET {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{path}));
+    }
+    for (streams, expected) |stream, status| {
+        const received = try raw_client.receiveAll(stream, allocator);
+        defer allocator.free(received);
+        try testing.expectStringStartsWith(received, status);
+    }
+}
+
 test "stop cancels the handlers still running" {
     const allocator = testing.allocator;
 
@@ -205,7 +250,7 @@ test "stop cancels the handlers still running" {
         }
     }.handler;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -276,7 +321,7 @@ test "handlers query a TCP backend concurrently through io" {
         }
     }.handler;
 
-    var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .processes = 0 } } });
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", handler, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -333,14 +378,14 @@ const WorkerTestApp = struct {
 test "reuse_port spreads connections across threads" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // The kernel hashes connections across listeners: 64 landing on one of 4 is vanishingly unlikely.
-    try expectSpreadAcrossWorkers(.{ .listen = .{ .port = 0, .reuse_port = true }, .workers = .{ .processes = 0, .threads = 4 } });
+    try expectSpreadAcrossWorkers(.{ .listen = .{ .port = 0, .reuse_port = true }, .workers = .{ .threads = 4 } });
 }
 
 test "stop called before start makes start return with several threads" {
     const allocator = testing.allocator;
 
     inline for (.{ true, false }) |reuse_port| {
-        var server = azig.Server(.{}).init(allocator, .{ .handlers = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0, .reuse_port = reuse_port }, .workers = .{ .processes = 0, .threads = 3 } } });
+        var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0, .reuse_port = reuse_port }, .workers = .{ .threads = 3 } } });
         defer server.deinit();
         server.stop();
         // Would block forever if any worker missed the early stop request.
@@ -353,7 +398,7 @@ fn expectSpreadAcrossWorkers(comptime config: Config) !void {
 
     var app: WorkerTestApp = .{};
     const TestServer = azig_lib.Server(.{ .Injected = struct { *WorkerTestApp } });
-    var server = TestServer.init(allocator, .{ .handlers = &.{.on(.ANY, "", WorkerTestApp.handle, .{})} }, .{ .config = config, .inject = .{&app} });
+    var server = TestServer.init(allocator, .{ .routes = &.{.on(.ANY, "", WorkerTestApp.handle, .{})} }, .{ .config = config, .inject = .{&app} });
     defer server.deinit();
     var running = try startServer(&server);
     defer running.stop();
@@ -382,5 +427,5 @@ fn expectSpreadAcrossWorkers(comptime config: Config) !void {
 }
 
 test "threads sharing a socket all accept connections" {
-    try expectSpreadAcrossWorkers(.{ .listen = .{ .port = 0, .reuse_port = false }, .workers = .{ .processes = 0, .threads = 4 } });
+    try expectSpreadAcrossWorkers(.{ .listen = .{ .port = 0, .reuse_port = false }, .workers = .{ .threads = 4 } });
 }

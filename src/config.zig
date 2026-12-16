@@ -16,13 +16,15 @@ pub const Config = struct {
     };
 
     pub const Workers = struct {
-        /// Supervised (restarted on crash) by the process calling `start()`. null is the number of
-        /// CPU cores; 0 runs the event loops in-process, unsupervised (tests, debugging).
-        /// Linux, Windows, macOS and FreeBSD only; elsewhere workers are threads.
-        processes: ?u16 = null,
-        /// Event loops per process. A crash in one takes down the others. null is the number of
-        /// CPU cores.
-        threads: ?u16 = 1,
+        /// 0 runs the event loops in the process calling `start()`. Otherwise that process only
+        /// supervises this many worker processes, restarting those that crash. Each re-runs the
+        /// program from `main`, so they share no memory, injected values included. null is the
+        /// number of CPU cores. Linux, Windows, macOS and FreeBSD only; elsewhere workers are
+        /// threads.
+        processes: ?u16 = 0,
+        /// Event loops per process. A crash in one takes down the others. null divides the CPU
+        /// cores among the processes.
+        threads: ?u16 = null,
         /// Per process, for offloaded handlers and `offload` calls, started as work arrives. null
         /// is the number of CPU cores.
         offload_threads: ?u16 = null,
@@ -32,8 +34,11 @@ pub const Config = struct {
     };
 
     pub const Limits = struct {
-        /// Milliseconds a connection may stay idle, or a handler may run.
-        timeout: u64 = constants.default_inactivity_timeout,
+        /// How long a connection may go without sending anything, between requests or during one.
+        idle_timeout: std.Io.Duration = constants.default_idle_timeout,
+        /// How long a handler and its middlewares may run; routes can override it. `.max` for no
+        /// limit.
+        handler_timeout: std.Io.Duration = constants.default_handler_timeout,
         /// Per event loop.
         max_connections: u32 = constants.default_max_connections,
         max_payload_size: u64 = constants.default_max_payload_size,
@@ -42,8 +47,8 @@ pub const Config = struct {
 
     pub const Handlers = struct {
         stack_size: usize = constants.default_task_stack_size,
-        /// Milliseconds a handler may run without waiting through its Io before a warning names
-        /// it. null disables the check.
-        stall_threshold: ?u64 = constants.default_stall_threshold,
+        /// How long a handler may run without waiting through its Io before a warning names it.
+        /// null disables the check.
+        stall_threshold: ?std.Io.Duration = constants.default_stall_threshold,
     };
 };

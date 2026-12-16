@@ -76,8 +76,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
     const DeadlineKind = enum {
         none,
-        /// `Context.timeout`: inactivity while reading, or a handler taking too long.
-        timeout,
+        /// `Context.idle_timeout`: nothing received while reading.
+        idle,
+        /// `Context.handler_timeout`, or the route's: a handler taking too long.
+        handler,
         /// `linger_timeout_ms`.
         linger,
     };
@@ -164,18 +166,22 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             injected: *const Injected,
             routes: routing.Table,
             lio: *Libuv,
-            timeout: u64,
+            /// Milliseconds.
+            idle_timeout: u64,
+            /// Milliseconds.
+            handler_timeout: u64,
             max_connections: u32,
             /// Connections whose state has not been freed yet, rejected ones included.
             connections: u32,
-            /// Drives every connection's deadline. One list per duration; re-arming moves a
-            /// connection to the tail, so lists stay sorted, re-arming is O(1) without libuv, and the
-            /// timer only tracks the earliest head. See armDeadline and onDeadlineTimer.
+            /// Drives every connection's deadline. One sorted list per kind; re-arming moves a
+            /// connection to the tail, which is O(1) without libuv (except past handlers with a
+            /// longer timeout), and the timer only tracks the earliest head. See armDeadline and onDeadlineTimer.
             deadline_timer: uv.uv_timer_t,
             /// Loop time `deadline_timer` is due, null if stopped. May precede every deadline (its
             /// connection was disarmed); it then just reschedules.
             deadline_timer_due: ?u64,
-            timeout_list: std.DoublyLinkedList,
+            idle_list: std.DoublyLinkedList,
+            handler_list: std.DoublyLinkedList,
             linger_list: std.DoublyLinkedList,
             max_payload_size: u64,
             allowed_methods: []const std.http.Method,
@@ -283,8 +289,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             if (plan.mode != .worker_process) logger.info("Starting server", .{});
 
             for (self.jobs) |job| {
-                if (job.interval == 0) {
-                    logger.warn("Job '{s}' has an interval of 0", .{job.name});
+                if (job.interval.nanoseconds <= 0) {
+                    logger.warn("Job '{s}' has an interval of {f}; it must be positive", .{ job.name, job.interval });
                     return error.InvalidJobInterval;
                 }
             }
@@ -385,8 +391,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         }
 
         fn planFor(config: Config) Plan {
-            const threads = @max(1, config.workers.threads orelse cpuCount());
             const processes = config.workers.processes orelse cpuCount();
+            const threads = @max(1, config.workers.threads orelse cpuCount() / @max(1, processes));
             if (processes == 0) return .{ .mode = .threads, .processes = 0, .threads = threads };
             if (!supervisor.supported) {
                 logger.warn("Worker processes are not supported on this platform, running every worker as a thread", .{});
@@ -411,14 +417,12 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             self.bound_port = port;
         }
 
-        /// Watches SIGINT, plus SIGTERM if `terminate` is given (not on Windows). Returns the
-        /// SIGTERM watcher, if any.
-        fn watchStopSignals(self: *Self, loop: *uv.uv_loop_t, interrupt: *uv.uv_signal_t, terminate: ?*uv.uv_signal_t, callback: uv.uv_signal_cb) StartError!?*uv.uv_signal_t {
+        /// Watches SIGINT and, except on Windows, SIGTERM. Returns the SIGTERM watcher, if any.
+        fn watchStopSignals(self: *Self, loop: *uv.uv_loop_t, interrupt: *uv.uv_signal_t, terminate: *uv.uv_signal_t, callback: uv.uv_signal_cb) StartError!?*uv.uv_signal_t {
             try watchSignal(self, loop, interrupt, uv.SIGINT, callback);
             if (builtin.os.tag == .windows) return null;
-            const signal = terminate orelse return null;
-            try watchSignal(self, loop, signal, uv.SIGTERM, callback);
-            return signal;
+            try watchSignal(self, loop, terminate, uv.SIGTERM, callback);
+            return terminate;
         }
 
         /// Makes `signal` reachable from stop() through `slot`. If stop() already ran, sends it
@@ -571,7 +575,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 logger.debug("Connection accepted", .{});
                 // Responses are written in one go, so there is nothing to gain from Nagle's algorithm.
                 _ = uv.uv_tcp_nodelay(client, 1);
-                armDeadline(state, .timeout);
+                armDeadline(state, .idle);
                 startReading(state);
             }
             return true;
@@ -679,7 +683,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             logger.debug("{t} {s}", .{ request.method, request.path });
 
             if (RequestContext != void) state.request_context = .{};
-            handleCallback(ctx, request, &state.request_context, response);
+            handleCallback(state, request, response);
         }
 
         fn onStall(owner: ?*anyopaque, duration_ns: u64) void {
@@ -718,7 +722,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             }
         }
 
-        fn handleCallback(ctx: *Context, request: *Request, request_context: *RequestContext, response: *Response) void {
+        fn handleCallback(connection: *State, request: *Request, response: *Response) void {
+            const ctx = connection.context;
             const routes = ctx.routes;
             var state: next_mod.State = .{
                 .io = ctx.lio.io(),
@@ -726,7 +731,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 .response = response,
                 .chain = .{
                     .injected = ctx.injected,
-                    .request_context = if (RequestContext == void) undefined else request_context,
+                    .request_context = if (RequestContext == void) undefined else &connection.request_context,
                     .middleware_list = undefined,
                     .endpoint = undefined,
                 },
@@ -743,6 +748,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 response.status = entry.config.status;
                 state.chain.config = &entry.config;
                 on_error = entry.config.on_error;
+                // Any other phase means the request has already timed out or been dropped.
+                if (connection.phase == .processing) {
+                    if (entry.config.handler_timeout) |timeout| armDeadlineIn(connection, .handler, timeout);
+                }
             } else |err| {
                 // The middlewares still run.
                 const miss = routes.miss(request.path);
@@ -828,7 +837,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 return;
             }
 
-            armDeadline(state, .timeout);
+            armDeadline(state, .idle);
 
             // libuv read into read_buf's spare capacity (see allocBuffer).
             const new_read: usize = @intCast(nread);
@@ -975,8 +984,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const ctx = state.context;
 
             // The task now owns the request: no reading until the response is written
-            // (onWriteComplete). The deadline restarts so the handler gets the full timeout
-            // (see onTimeout).
+            // (onWriteComplete).
             stopReading(state);
 
             state.task = ctx.lio.spawnDetached(process, afterProcess, state, &state.task_owner) catch {
@@ -986,7 +994,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 return .failed;
             };
             state.phase = .processing;
-            armDeadline(state, .timeout);
+            // The route's own timeout, if it has one, replaces it (see handleCallback).
+            armDeadline(state, .handler);
 
             // Run the handler now, not in the next idle phase: deferring cost ~25% throughput
             // under load. afterProcess may free `state` here, so callers must not touch it after.
@@ -1029,7 +1038,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             // A keep-alive response is only sent after the handler finished.
             std.debug.assert(state.task == null);
             state.phase = .reading;
-            armDeadline(state, .timeout);
+            armDeadline(state, .idle);
 
             // A fully buffered pipelined request gets no read event: handle it now.
             if (state.read_buf.items.len > 0) {
@@ -1134,7 +1143,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
         fn listFor(ctx: *Context, kind: DeadlineKind) *std.DoublyLinkedList {
             return switch (kind) {
-                .timeout => &ctx.timeout_list,
+                .idle => &ctx.idle_list,
+                .handler => &ctx.handler_list,
                 .linger => &ctx.linger_list,
                 .none => unreachable,
             };
@@ -1143,22 +1153,32 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         /// Sets the deadline to now + the kind's duration, replacing any previous one. Hot path
         /// (every read): libuv is called only when the timer is idle or due later.
         fn armDeadline(state: *State, kind: DeadlineKind) void {
-            std.debug.assert(kind != .none);
+            const ctx = state.context;
+            armDeadlineIn(state, kind, switch (kind) {
+                .idle => ctx.idle_timeout,
+                .handler => ctx.handler_timeout,
+                .linger => linger_timeout_ms,
+                .none => unreachable,
+            });
+        }
+
+        fn armDeadlineIn(state: *State, kind: DeadlineKind, duration: u64) void {
             const ctx = state.context;
 
             disarmDeadline(state);
 
             const now = uv.uv_now(ctx.deadline_timer.loop);
-            const duration = switch (kind) {
-                .timeout => ctx.timeout,
-                .linger => linger_timeout_ms,
-                .none => unreachable,
-            };
             state.deadline = now + duration;
             state.deadline_kind = kind;
-            // Every entry of a list has the same duration and uv_now never goes back, so
-            // appending keeps the list sorted by deadline.
-            listFor(ctx, kind).append(&state.deadline_node);
+            // Keeps the list sorted by deadline. uv_now never goes back, so only routes with their
+            // own handler_timeout can make this look past the tail.
+            const list = listFor(ctx, kind);
+            var previous = list.last;
+            while (previous) |node| : (previous = node.prev) {
+                const other: *State = @fieldParentPtr("deadline_node", node);
+                if (other.deadline <= state.deadline) break;
+            }
+            if (previous) |node| list.insertAfter(node, &state.deadline_node) else list.prepend(&state.deadline_node);
 
             if (ctx.deadline_timer_due == null or state.deadline < ctx.deadline_timer_due.?) {
                 scheduleDeadlineTimer(ctx, now, state.deadline);
@@ -1174,7 +1194,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             state.deadline_node = .{};
 
             // Don't let a timer with nothing to do keep the loop alive (e.g. during shutdown).
-            if (ctx.timeout_list.first == null and ctx.linger_list.first == null and ctx.deadline_timer_due != null) {
+            if (ctx.idle_list.first == null and ctx.handler_list.first == null and ctx.linger_list.first == null and ctx.deadline_timer_due != null) {
                 _ = uv.uv_timer_stop(&ctx.deadline_timer);
                 ctx.deadline_timer_due = null;
             }
@@ -1190,12 +1210,13 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             ctx.deadline_timer_due = null;
             const now = uv.uv_now(timer.*.loop);
 
-            expireDeadlines(ctx, .timeout, now);
+            expireDeadlines(ctx, .idle, now);
+            expireDeadlines(ctx, .handler, now);
             expireDeadlines(ctx, .linger, now);
 
             // The handlers above may have armed deadlines, never earlier than the remaining heads.
             var next: ?u64 = null;
-            for ([_]DeadlineKind{ .timeout, .linger }) |kind| {
+            for ([_]DeadlineKind{ .idle, .handler, .linger }) |kind| {
                 if (listFor(ctx, kind).first) |node| {
                     const state: *State = @fieldParentPtr("deadline_node", node);
                     if (next == null or state.deadline < next.?) next = state.deadline;
@@ -1217,26 +1238,27 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 // Removed before the handler runs: it may close the connection.
                 disarmDeadline(state);
                 switch (kind) {
-                    .timeout => onTimeout(state),
+                    .idle => onIdleTimeout(state),
+                    .handler => onHandlerTimeout(state),
                     .linger => closeConnection(state),
                     .none => unreachable,
                 }
             }
         }
 
-        // Armed while reading or processing, disarmed while writing, so it never races a write.
-        fn onTimeout(state: *State) void {
-            if (state.phase == .processing) {
-                // Answer 408 and cancel the handler (its current or next cancelation point
-                // returns error.Canceled). The task still owns the request; the phase becomes
-                // `.writing`, so afterProcess drops its response and only releases the request.
-                logger.debug("Request handler exceeded the timeout", .{});
-                const ctx = state.context;
-                ctx.lio.cancelTask(state.task.?);
-                setResponseAndSend(state, HttpError.RequestTimeout, .close);
-                return;
-            }
+        // Both deadlines are disarmed while writing, so neither races a write.
 
+        /// Answers 408 and cancels the handler (its current or next cancelation point returns
+        /// error.Canceled). The task still owns the request; the phase becomes `.writing`, so
+        /// afterProcess drops its response and only releases the request.
+        fn onHandlerTimeout(state: *State) void {
+            std.debug.assert(state.phase == .processing);
+            logger.debug("Request handler exceeded the timeout", .{});
+            state.context.lio.cancelTask(state.task.?);
+            setResponseAndSend(state, HttpError.RequestTimeout, .close);
+        }
+
+        fn onIdleTimeout(state: *State) void {
             std.debug.assert(state.phase == .reading);
             logger.debug("Connection closing due to inactivity", .{});
             stopReading(state);
@@ -1315,7 +1337,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             for (jobs[internal.len..], job_runs) |*job, *job_run| job.* = .{
                 .name = job_run.job.name,
                 .scope = job_run.job.scope,
-                .interval = job_run.job.interval,
+                .interval = util.milliseconds(job_run.job.interval),
                 .run = runUserJob,
                 .arg = job_run,
                 .owner = &job_run.owner,
@@ -1417,14 +1439,14 @@ fn routeListHandler(_: std.Io, _: *Request, _: *Response) !void {}
 
 test "routes are formatted as one message, without a trailing newline" {
     const router: Router = comptime .{
-        .handlers = &.{
+        .routes = &.{
             .on(.GET, "/users", routeListHandler, .{}),
             .on(.POST, "/users", routeListHandler, .{}),
             .on(.GET, "/users/:id", routeListHandler, .{}),
         },
-        .routes = &.{.{
+        .routers = &.{.{
             .path = "/jobs",
-            .handlers = &.{ .on(.POST, "", routeListHandler, .{}), .on(.PUT, "", routeListHandler, .{}) },
+            .routes = &.{ .on(.POST, "", routeListHandler, .{}), .on(.PUT, "", routeListHandler, .{}) },
         }},
     };
     var buf: std.ArrayList(u8) = .empty;
@@ -1442,11 +1464,12 @@ test "workers.processes and workers.threads select the mode" {
     const TestServer = Server(@Tuple(&.{}), void);
     const Plan = TestServer.Plan;
     const cpus = try std.Thread.getCpuCount();
-    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .workers = .{ .processes = 0 } }));
+    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .workers = .{ .threads = 1 } }));
     try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = 1 }, TestServer.planFor(.{ .workers = .{ .processes = 0, .threads = 0 } }));
-    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = cpus }, TestServer.planFor(.{ .workers = .{ .processes = 0, .threads = null } }));
+    try testing.expectEqual(Plan{ .mode = .threads, .processes = 0, .threads = cpus }, TestServer.planFor(.{}));
     try testing.expectEqual(Plan{ .mode = .processes, .processes = 4, .threads = 2 }, TestServer.planFor(.{ .workers = .{ .processes = 4, .threads = 2 } }));
-    try testing.expectEqual(Plan{ .mode = .processes, .processes = cpus, .threads = 1 }, TestServer.planFor(.{}));
+    try testing.expectEqual(Plan{ .mode = .processes, .processes = cpus, .threads = 1 }, TestServer.planFor(.{ .workers = .{ .processes = null } }));
+    try testing.expectEqual(Plan{ .mode = .processes, .processes = 2, .threads = @max(1, cpus / 2) }, TestServer.planFor(.{ .workers = .{ .processes = 2 } }));
 }
 
 test "prunePools trims every pool down to the window's peak, never below pool_size" {
