@@ -71,6 +71,8 @@ pub const Slot = struct {
     headers: Fields,
     query_params: Fields,
     path_params: Params = .{},
+    /// How far `bodyLength` has read a chunked body.
+    chunks: ChunkReader = .{},
 };
 
 pub fn slotOf(self: *Request) *Slot {
@@ -88,6 +90,7 @@ pub fn reset(slot: *Slot) void {
     slot.headers.reset();
     slot.query_params.reset();
     slot.path_params = .{};
+    slot.chunks = .{};
     slot.request = .{ .method = undefined, .path = undefined, .version = undefined };
 }
 
@@ -122,10 +125,10 @@ pub fn parseChunkedBody(self: *Request) !void {
     const body = self.body orelse return;
     const out = @constCast(body);
 
-    var pos: usize = 0;
+    var chunks: ChunkReader = .{};
     var cursor: usize = 0;
     while (true) {
-        const chunk = (try nextChunk(body, pos)) orelse return HttpError.BadRequest;
+        const chunk = (try chunks.next(body)) orelse return HttpError.BadRequest;
         if (chunk.len == 0) {
             if (chunk.next != body.len) {
                 return HttpError.BadRequest;
@@ -136,14 +139,14 @@ pub fn parseChunkedBody(self: *Request) !void {
         // cursor <= chunk.start, so the copy never overwrites framing that is still unread.
         std.mem.copyForwards(u8, out[cursor..], body[chunk.start..][0..chunk.len]);
         cursor += chunk.len;
-        pos = chunk.next;
     }
     self.body = body[0..cursor];
 }
 
 /// Returns how many of the bytes following the request head belong to this request's
 /// body (for a chunked body, including its framing), or null if `data` does not hold the
-/// whole body yet. Bytes after that belong to the next (pipelined) request.
+/// whole body yet. Bytes after that belong to the next (pipelined) request. After null, call it
+/// again with more of the same body; a chunked one continues where it stopped.
 pub fn bodyLength(self: *Request, data: []const u8) !?usize {
     const content_length_header = self.headers.get("Content-Length");
     const transfer_encoding_header = self.headers.get("Transfer-Encoding");
@@ -157,12 +160,10 @@ pub fn bodyLength(self: *Request, data: []const u8) !?usize {
             return HttpError.BadRequest;
         }
 
-        var pos: usize = 0;
-        while (try nextChunk(data, pos)) |chunk| {
+        while (try slotOf(self).chunks.next(data)) |chunk| {
             if (chunk.len == 0) {
                 return chunk.next;
             }
-            pos = chunk.next;
         }
         return null;
     }
@@ -189,11 +190,57 @@ const Chunk = struct {
     next: usize,
 };
 
-/// Parses the chunk starting at `pos`. Returns null if `data` doesn't hold all of it yet.
-fn nextChunk(data: []const u8, pos: usize) !?Chunk {
-    const line_end = mem.indexOfPos(u8, data, pos, "\r\n") orelse return null;
+/// Walks the chunks of a body that may still be arriving. `next` can be called again with more of
+/// the same body: it continues where it stopped, so slow or tiny chunks are not parsed repeatedly.
+const ChunkReader = struct {
+    /// Offset of the chunk being read.
+    pos: usize = 0,
+    /// Its size line, once complete.
+    line: ?struct { size: usize, end: usize } = null,
+    /// The line or trailer section being read has no end before this offset.
+    searched: usize = 0,
 
-    var size_str = data[pos..line_end];
+    /// The next chunk, or null if `data` doesn't hold all of it yet. Not to be called after the
+    /// last chunk.
+    fn next(self: *ChunkReader, data: []const u8) !?Chunk {
+        if (self.line == null) {
+            // The "\r" may have been the last byte searched.
+            const line_end = mem.indexOfPos(u8, data, @max(self.pos, self.searched -| 1), "\r\n") orelse {
+                self.searched = data.len;
+                return null;
+            };
+            self.line = .{ .size = try parseChunkSize(data[self.pos..line_end]), .end = line_end + 2 };
+            self.searched = line_end + 2;
+        }
+        const size = self.line.?.size;
+        const start = self.line.?.end;
+
+        if (size == 0) {
+            // Last chunk: an optional trailer section, then an empty line.
+            if (data.len < start + 2) return null;
+            if (mem.eql(u8, data[start .. start + 2], "\r\n")) {
+                return .{ .start = start, .len = 0, .next = start + 2 };
+            }
+            const trailer_end = mem.indexOfPos(u8, data, @max(start, self.searched -| 3), "\r\n\r\n") orelse {
+                self.searched = data.len;
+                return null;
+            };
+            return .{ .start = start, .len = 0, .next = trailer_end + 4 };
+        }
+
+        // Written to avoid overflowing on huge chunk sizes.
+        const available = data.len - start;
+        if (size > available or available - size < 2) return null;
+        if (!mem.eql(u8, data[start + size ..][0..2], "\r\n")) {
+            return HttpError.BadRequest;
+        }
+        self.* = .{ .pos = start + size + 2 };
+        return .{ .start = start, .len = size, .next = self.pos };
+    }
+};
+
+fn parseChunkSize(line: []const u8) !usize {
+    var size_str = line;
     // Chunk extensions (";name=value") are allowed and ignored.
     if (mem.indexOfScalar(u8, size_str, ';')) |extension_start| {
         size_str = mem.trim(u8, size_str[0..extension_start], " \t");
@@ -203,33 +250,18 @@ fn nextChunk(data: []const u8, pos: usize) !?Chunk {
     for (size_str) |c| {
         if (!ascii.isHex(c)) return error.InvalidCharacter;
     }
-    const size = try std.fmt.parseInt(usize, size_str, 16);
-
-    const start = line_end + 2;
-
-    if (size == 0) {
-        // Last chunk: an optional trailer section, then an empty line.
-        if (data.len < start + 2) return null;
-        if (mem.eql(u8, data[start .. start + 2], "\r\n")) {
-            return .{ .start = start, .len = 0, .next = start + 2 };
-        }
-        const trailer_end = mem.indexOfPos(u8, data, start, "\r\n\r\n") orelse return null;
-        return .{ .start = start, .len = 0, .next = trailer_end + 4 };
-    }
-
-    // Written to avoid overflowing on huge chunk sizes.
-    const available = data.len - start;
-    if (size > available or available - size < 2) return null;
-    if (!mem.eql(u8, data[start + size ..][0..2], "\r\n")) {
-        return HttpError.BadRequest;
-    }
-    return .{ .start = start, .len = size, .next = start + size + 2 };
+    return std.fmt.parseInt(usize, size_str, 16);
 }
 
 /// Returns the length of the request head (request line + headers + the empty line),
 /// or null if the head is not complete yet.
 pub fn headLength(data: []const u8) ?usize {
-    var pos: usize = 3;
+    return headLengthFrom(data, 0);
+}
+
+/// Like `headLength`, when the first `searched` bytes are known not to hold a complete head.
+pub fn headLengthFrom(data: []const u8, searched: usize) ?usize {
+    var pos: usize = @max(3, searched);
     while (mem.indexOfScalarPos(u8, data, pos, '\n')) |lf| {
         if (data[lf - 1] == '\r' and data[lf - 2] == '\n' and data[lf - 3] == '\r') {
             return lf + 1;

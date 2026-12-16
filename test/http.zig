@@ -674,6 +674,50 @@ test "a chunked body larger than max_payload_size gets a 413, whether it is comp
     try testing.expectEqualStrings(expected, received);
 }
 
+test "a chunked body and the head after it, arriving in pieces, are read whole" {
+    const allocator = testing.allocator;
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(allocator);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try request.appendSlice(allocator, "POST /a HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n");
+    for (0..2000) |i| {
+        var chunk: [100]u8 = undefined;
+        for (&chunk, 0..) |*c, j| c.* = 'a' + @as(u8, @intCast((i + j) % 26));
+        try request.print(allocator, "64\r\n{s}\r\n", .{&chunk});
+        try body.appendSlice(allocator, &chunk);
+    }
+    try request.appendSlice(allocator, "0\r\n\r\nGET /b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    // The last pieces split the last chunk and the next request's head.
+    const len = request.items.len;
+    var sent: usize = 0;
+    for ([_]usize{ 30, 100, 70_001, 150_000, len - 62, len - 59, len - 30, len - 1, len }) |end| {
+        try raw_client.send(stream, request.items[sent..end]);
+        sent = end;
+        raw_client.sleep(20);
+    }
+
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    const first_body = try mem.concat(allocator, u8, &.{ "/a:", body.items });
+    defer allocator.free(first_body);
+    const first = try raw_client.okResponse(allocator, first_body);
+    defer allocator.free(first);
+    const second = try raw_client.okResponse(allocator, "/b:");
+    defer allocator.free(second);
+    const expected = try mem.concat(allocator, u8, &.{ first, second });
+    defer allocator.free(expected);
+    try testing.expectEqualStrings(expected, received);
+}
+
 test "a rejected request's body is drained, so the error response is not lost to a reset" {
     const allocator = testing.allocator;
     var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "", echoPathAndBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 }, .limits = .{ .max_payload_size = 1024 } } });

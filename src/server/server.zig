@@ -45,6 +45,9 @@ const max_retained_buffer_size: usize = suggested_buffer_size;
 /// Handlers' bodies from this size on are written from their own memory instead of being copied
 /// after the head. Below it, not copying gains nothing measurable and holds them for longer.
 const min_borrowed_body_size: usize = 16 * 1024;
+/// Most buffer space reserved ahead for a body whose `Content-Length` is known, so that declaring a
+/// large body does not cost the server more than this until the body arrives.
+const max_body_reserve: usize = 1024 * 1024;
 /// How long a connection rejected mid-request keeps draining input (see lingeringClose).
 const linger_timeout_ms: u64 = 2000;
 /// Pooled objects a traffic peak left behind are freed one to two intervals after it.
@@ -123,6 +126,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             after_write: AfterWrite,
             /// Length of the current request's head; valid while `request` is set.
             head_len: usize,
+            /// Bytes of `read_buf` already searched for the end of a head, while there is none.
+            head_searched: usize,
+            /// Head + declared body length while reading a request with a `Content-Length`, else 0.
+            expected_len: usize,
             /// Head + body length of the request being processed.
             request_len: usize,
             request: ?*Request,
@@ -541,6 +548,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 .phase = .reading,
                 .after_write = .close,
                 .head_len = 0,
+                .head_searched = 0,
+                .expected_len = 0,
                 .request_len = 0,
                 .request = null,
                 .request_context = undefined,
@@ -876,8 +885,11 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const ctx = state.context;
             const data = state.read_buf.items;
 
-            const head_len = http_request.headLength(data) orelse
+            const head_len = http_request.headLengthFrom(data, state.head_searched) orelse {
+                state.head_searched = data.len;
                 return if (data.len > max_head_size) HttpError.RequestHeaderFieldsTooLarge else error.NeedMore;
+            };
+            state.head_searched = 0;
             if (head_len > max_head_size) return HttpError.RequestHeaderFieldsTooLarge;
 
             const request = &(ctx.request_allocator.acquire() catch |err| {
@@ -899,6 +911,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             if (request.headers.get("Content-Length")) |header| {
                 const content_length = std.fmt.parseInt(usize, header, 10) catch 0;
                 if (content_length > state.max_payload_size) return HttpError.PayloadTooLarge;
+                state.expected_len = head_len +| content_length;
             }
 
             if (request.headers.get("Expect")) |expect| {
@@ -1052,6 +1065,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 state.request = null;
             }
             state.head_len = 0;
+            state.expected_len = 0;
         }
 
         /// Drops the bytes of the request that was just processed, keeping anything after it
@@ -1074,6 +1088,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
             releaseRequest(state);
             state.read_buf.clearAndFree(ctx.allocator);
+            state.head_searched = 0;
             state.request_len = 0;
         }
 
@@ -1294,7 +1309,9 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const ctx = state.context;
 
             const old_items = state.read_buf.items;
-            state.read_buf.ensureUnusedCapacity(ctx.allocator, read_chunk_size) catch |err| {
+            const missing = state.expected_len -| old_items.len;
+            const wanted = if (missing > 0) @min(missing, max_body_reserve) else read_chunk_size;
+            state.read_buf.ensureUnusedCapacity(ctx.allocator, wanted) catch |err| {
                 logger.err("Error growing the read buffer: {}", .{err});
                 buf.* = uv.uv_buf_init(null, 0);
                 return;
@@ -1352,7 +1369,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         const prune_pools_owner: TaskOwner = .{ .job = "prune pools" };
 
         fn runPrunePools(_: std.Io, arg: ?*anyopaque) anyerror!void {
-            prunePools(@ptrCast(@alignCast(arg.?)));
+            const ctx: *Context = @ptrCast(@alignCast(arg.?));
+            prunePools(ctx);
+            const freed = ctx.lio.pruneIdle(ctx.pool_size);
+            if (freed > 0) logger.debug("Freed {d} idle task stacks", .{freed});
         }
 
         /// Frees the pooled objects the loop's busiest moment since the last call didn't need.
@@ -1463,7 +1483,7 @@ test "prunePools trims every pool down to the window's peak, never below pool_si
     try testing.expectEqual(@as(usize, 2), ctx.request_allocator.all.len());
 }
 
-test "the loop's prune job trims the pools" {
+test "the loop's prune job trims the pools and the idle task stacks" {
     const TestServer = Server(@Tuple(&.{}), void);
     var ctx: TestServer.Context = undefined;
     ctx.pool_size = 1;
@@ -1474,7 +1494,22 @@ test "the loop's prune job trims the pools" {
     for (&clients) |*client| client.* = try ctx.client_allocator.acquire();
     for (clients) |client| ctx.client_allocator.release(client);
 
+    var loop: uv.uv_loop_t = undefined;
+    try util.initLoop(&loop);
+    defer util.closeLoop(&loop);
+    var lio: Libuv = undefined;
+    try lio.init(testing.allocator, &loop, .{ .stack_size = 256 * 1024 });
+    defer lio.deinit();
+    ctx.lio = &lio;
+    const noop = struct {
+        fn f(_: *anyopaque) void {}
+    }.f;
+    for (0..3) |_| _ = try lio.spawnDetached(noop, noop, &ctx, null);
+    _ = uv.uv_run(&loop, uv.UV_RUN_DEFAULT);
+    try testing.expectEqual(3, lio.idle_count);
+
     const jobs = TestServer.internalJobs(&ctx);
     for (0..2) |_| try jobs[0].run(testing.io, jobs[0].arg);
     try testing.expectEqual(@as(usize, 1), ctx.client_allocator.all.len());
+    try testing.expectEqual(1, lio.idle_count);
 }

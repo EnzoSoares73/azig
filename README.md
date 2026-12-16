@@ -773,7 +773,7 @@ try azig.Server(.{}).run(init.gpa, router, .{ .config = .{
 | `processes`       | `0`       | Worker processes, restarted when they crash. `0` serves from the process that called `run`; `null` is the number of CPU cores. |
 | `threads`         | CPU cores | Event loops (threads) per process. By default, the CPU cores divided among the processes.                             |
 | `offload_threads` | CPU cores | Threads per process that run [offloaded](#offloading-blocking-and-cpu-heavy-work) work. They start as work arrives.   |
-| `pool_size`       | `256`     | Objects (buffers, requests, responses, ...) preallocated per pool of each event loop. The pools grow as needed and shrink back to this size once idle. |
+| `pool_size`       | `256`     | Objects (buffers, requests, responses, ...) preallocated per pool of each event loop. The pools grow as needed and shrink back to this size once idle. So do the handlers' stacks, which are not preallocated. |
 
 **`limits`**: what a client may do.
 

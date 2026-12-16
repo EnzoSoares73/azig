@@ -104,6 +104,37 @@ const StallLog = struct {
     }
 };
 
+test "idle fibers are kept until a window goes by that didn't need them" {
+    try runOnLoop(struct {
+        fn run(io: Io) anyerror!void {
+            const lio: *Libuv = @ptrCast(@alignCast(io.userdata));
+            const task_count = 300;
+            for (0..2) |_| {
+                var group: Io.Group = .init;
+                for (0..task_count) |_| group.async(io, nap, .{io});
+                try group.await(io);
+                // The second round reuses the first one's fibers.
+                try testing.expectEqual(task_count, lio.idle_count);
+            }
+
+            // Nothing goes in the window that saw the peak, which counts this task too.
+            try testing.expectEqual(0, lio.pruneIdle(10));
+            try testing.expectEqual(task_count - 9, lio.pruneIdle(10));
+            try testing.expectEqual(9, lio.idle_count);
+
+            // The fibers left still work.
+            var group: Io.Group = .init;
+            for (0..20) |_| group.async(io, nap, .{io});
+            try group.await(io);
+            try testing.expectEqual(20, lio.idle_count);
+        }
+
+        fn nap(io: Io) Io.Cancelable!void {
+            try sleepMs(io, 1);
+        }
+    }.run);
+}
+
 test "a task that runs too long without waiting is reported, with its owner" {
     StallLog.reset();
     try runOnLoopWith(.{ .stall_threshold_ns = 20 * std.time.ns_per_ms, .on_stall = StallLog.record }, struct {

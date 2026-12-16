@@ -71,8 +71,6 @@ pub const Options = struct {
     /// Stack size of each task. On POSIX it is reserved up front and committed as used; on
     /// Windows it is the fiber's reserved size.
     stack_size: usize,
-    /// Finished tasks keep their stack for reuse, up to this many.
-    max_idle_tasks: usize = 256,
     /// A task running this long without waiting (blocking every other task) triggers
     /// `on_stall`. 0 disables the check.
     stall_threshold_ns: u64 = 0,
@@ -211,8 +209,13 @@ pub const Libuv = struct {
     check: uv.uv_check_t = undefined,
     check_active: bool = false,
 
+    /// Fibers of finished tasks, kept with their stacks for reuse (see `pruneIdle`), the most
+    /// recently used first.
     idle_fibers: std.DoublyLinkedList = .{},
     idle_count: usize = 0,
+    busy_count: usize = 0,
+    /// The most busy fibers at once since the last `pruneIdle`.
+    busy_peak: usize = 0,
     futex_buckets: [futex_bucket_count]WaitList = @splat(.{}),
     /// TCP sockets managed by libuv, by OS handle.
     sockets: std.AutoHashMapUnmanaged(usize, *TcpSocket) = .empty,
@@ -351,11 +354,13 @@ pub const Libuv = struct {
     }
 
     fn acquireFiber(lio: *Libuv) error{OutOfMemory}!*Fiber {
-        if (Fiber.fromQueueNode(lio.idle_fibers.popFirst())) |fiber| {
+        const fiber = if (Fiber.fromQueueNode(lio.idle_fibers.popFirst())) |idle| blk: {
             lio.idle_count -= 1;
-            return fiber;
-        }
-        return Fiber.create(lio);
+            break :blk idle;
+        } else try Fiber.create(lio);
+        lio.busy_count += 1;
+        lio.busy_peak = @max(lio.busy_peak, lio.busy_count);
+        return fiber;
     }
 
     fn releaseFiber(lio: *Libuv, fiber: *Fiber) void {
@@ -365,12 +370,21 @@ pub const Libuv = struct {
         fiber.detached_finish = null;
         fiber.detached_arg = null;
         fiber.owner = null;
-        if (lio.idle_count < lio.options.max_idle_tasks) {
-            lio.idle_fibers.prepend(&fiber.queue_node);
-            lio.idle_count += 1;
-        } else {
-            fiber.destroy();
-        }
+        lio.idle_fibers.prepend(&fiber.queue_node);
+        lio.idle_count += 1;
+        lio.busy_count -= 1;
+    }
+
+    /// Frees the idle fibers the busiest moment since the last call didn't need, keeping at least
+    /// `floor` fibers in all. Returns how many were freed. Same policy as `ReusePool.prune`.
+    pub fn pruneIdle(lio: *Libuv, floor: usize) usize {
+        lio.assertLoopThread();
+        const keep = @max(floor, lio.busy_peak) -| lio.busy_count;
+        lio.busy_peak = lio.busy_count;
+        const freed = lio.idle_count -| keep;
+        for (0..freed) |_| Fiber.fromQueueNode(lio.idle_fibers.pop()).?.destroy();
+        lio.idle_count -= freed;
+        return freed;
     }
 
     fn liveInc(lio: *Libuv) void {

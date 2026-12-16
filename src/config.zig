@@ -29,7 +29,7 @@ pub const Config = struct {
         /// is the number of CPU cores.
         offload_threads: ?u16 = null,
         /// Objects preallocated per pool of each event loop; the pools grow as needed and
-        /// shrink back to this size once idle.
+        /// shrink back to this size once idle. So do handler stacks, which are not preallocated.
         pool_size: u16 = constants.default_pool_size,
     };
 

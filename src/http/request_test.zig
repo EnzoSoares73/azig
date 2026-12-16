@@ -574,6 +574,40 @@ test "bodyLength with chunk extensions and trailers" {
     try testing.expectEqual(@as(?usize, body.len), try testBodyLength(chunked_head, body));
 }
 
+test "bodyLength finds a chunked body's end however its bytes arrive" {
+    const bodies = [_][]const u8{
+        "5\r\nHello\r\n0\r\n\r\n",
+        "5\r\n0\r\n\r\n\r\n0\r\n\r\n",
+        "5;name=value\r\nHello\r\n1\r\n\r\r\n0;last\r\nX-Trailer: 1\r\nX-Other: 2\r\n\r\n",
+    };
+    for (bodies) |body| {
+        const received = try mem.concat(testing.allocator, u8, &.{ body, next_request });
+        defer testing.allocator.free(received);
+        for (1..body.len + 2) |step| {
+            var slot = http_request.init(testing.allocator);
+            defer http_request.deinit(&slot);
+            var head = chunked_head.*;
+            try http_request.parseRequest(&slot.request, &head);
+
+            var len: usize = 0;
+            while (len < body.len) : (len = @min(len + step, received.len)) {
+                try testing.expectEqual(null, try http_request.bodyLength(&slot.request, received[0..len]));
+            }
+            try testing.expectEqual(body.len, try http_request.bodyLength(&slot.request, received[0..len]));
+        }
+    }
+}
+
+test "bodyLength rejects a malformed chunk after valid ones" {
+    var slot = http_request.init(testing.allocator);
+    defer http_request.deinit(&slot);
+    var head = chunked_head.*;
+    try http_request.parseRequest(&slot.request, &head);
+
+    try testing.expectEqual(null, try http_request.bodyLength(&slot.request, "5\r\nHello\r\n2\r\nab"));
+    try testing.expectError(HttpError.BadRequest, http_request.bodyLength(&slot.request, "5\r\nHello\r\n2\r\nabc\r\n"));
+}
+
 test "bodyLength with both Content-Length and Transfer-Encoding chunked" {
     const head =
         "POST / HTTP/1.1\r\n" ++
@@ -620,6 +654,7 @@ test "headLength edge cases" {
     for (0..long_head.len + 1) |n| {
         const expected = if (mem.indexOf(u8, long_head[0..n], "\r\n\r\n")) |e| e + 4 else null;
         try testing.expectEqual(expected, http_request.headLength(long_head[0..n]));
+        if (n > 0) try testing.expectEqual(expected, http_request.headLengthFrom(long_head[0..n], n - 1));
     }
 }
 
