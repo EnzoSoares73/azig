@@ -17,12 +17,18 @@ const min_lifetime_ms: u64 = 1000;
 const clean_exit_delay_ms: u64 = 1000;
 const max_backoff_ms: u64 = 10_000;
 
-pub fn isWorkerProcess() bool {
-    var buf: [8]u8 = undefined;
+/// This process's slot when a supervisor started it, null otherwise. Clears the flag, so the
+/// process's own children don't inherit it.
+pub fn workerSlot() ?usize {
+    var buf: [24]u8 = undefined;
     var len: usize = buf.len;
-    if (uv.uv_os_getenv(env_name, &buf, &len) != 0) return false;
+    if (uv.uv_os_getenv(env_name, &buf, &len) != 0) return null;
     _ = uv.uv_os_unsetenv(env_name);
-    return true;
+    return std.fmt.parseInt(usize, buf[0..len], 10) catch {
+        // Still a worker: falling back to supervising would spawn processes without end.
+        logger.warn("Invalid {s} value '{s}': this worker process runs no .once job", .{ env_name, buf[0..len] });
+        return std.math.maxInt(usize);
+    };
 }
 
 /// Process isolation: re-runs the executable (same arguments) once per worker process and
@@ -47,6 +53,8 @@ pub fn Supervisor(comptime internals: anytype) type {
             spawned_at: u64 = 0,
             failures: u6 = 0,
             next_delay: u64 = 0,
+            /// `AZIG_WORKER=<slot index>`, put in `env` before each spawn.
+            env_entry: [*:0]u8,
         };
 
         server: *Server,
@@ -55,6 +63,8 @@ pub fn Supervisor(comptime internals: anytype) type {
         loop: uv.uv_loop_t = undefined,
         slots: []Slot = &.{},
         options: uv.uv_process_options_t = .{},
+        /// `options.env`; its last entry is set per slot.
+        env: [:null]?[*:0]u8 = undefined,
         stdio: []uv.uv_stdio_container_t = &.{},
         interrupt_signal: uv.uv_signal_t = undefined,
         terminate_signal: uv.uv_signal_t = undefined,
@@ -97,6 +107,7 @@ pub fn Supervisor(comptime internals: anytype) type {
                     .listeners = try arena.alloc(*uv.uv_tcp_t, sup.threads),
                     .channels = try arena.alloc(uv.uv_pipe_t, sup.threads),
                     .write_reqs = try arena.alloc(uv.uv_write_t, sup.threads),
+                    .env_entry = try std.fmt.allocPrintSentinel(arena, env_name ++ "={d}", .{i}, 0),
                 };
                 for (slot.listeners, 0..) |*listener, t| listener.* = &handles[if (reuse_port) i * sup.threads + t else 0];
                 try util.uvCheck(uv.uv_timer_init(loop, &slot.timer), "initialize a timer", error.LoopInitFailed);
@@ -134,7 +145,7 @@ pub fn Supervisor(comptime internals: anytype) type {
             for (items[0..@intCast(item_count)], env[0..@intCast(item_count)]) |item, *entry| {
                 entry.* = try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ std.mem.span(item.name), std.mem.span(item.value) }, 0);
             }
-            env[@intCast(item_count)] = @constCast(env_name ++ "=1");
+            sup.env = env;
 
             sup.stdio = try arena.alloc(uv.uv_stdio_container_t, first_channel_fd + sup.threads);
             for (sup.stdio[0..first_channel_fd], 0..) |*io, fd| io.* = .{ .flags = uv.UV_INHERIT_FD, .data = .{ .fd = @intCast(fd) } };
@@ -164,6 +175,8 @@ pub fn Supervisor(comptime internals: anytype) type {
                 channel.data = slot;
                 io.* = .{ .flags = uv.UV_CREATE_PIPE | uv.UV_READABLE_PIPE | uv.UV_WRITABLE_PIPE, .data = .{ .stream = @ptrCast(channel) } };
             }
+            // uv_spawn copies the environment before returning.
+            sup.env[sup.env.len - 1] = slot.env_entry;
             const result = uv.uv_spawn(&sup.loop, &slot.process, &sup.options);
             slot.process.data = slot;
             slot.closing = slot.channels.len + 1;
@@ -404,9 +417,14 @@ test "readFile reads a whole file through libuv" {
     try testing.expectError(error.WorkerSpawnFailed, readFile(arena_state.allocator(), &loop, "/nonexistent/azig"));
 }
 
-test "isWorkerProcess reads and clears the worker flag" {
-    try testing.expect(!isWorkerProcess());
-    try testing.expectEqual(@as(c_int, 0), uv.uv_os_setenv(env_name, "1"));
-    try testing.expect(isWorkerProcess());
-    try testing.expect(!isWorkerProcess());
+test "workerSlot reads and clears the worker flag" {
+    try testing.expectEqual(null, workerSlot());
+    try testing.expectEqual(@as(c_int, 0), uv.uv_os_setenv(env_name, "3"));
+    try testing.expectEqual(@as(?usize, 3), workerSlot());
+    try testing.expectEqual(null, workerSlot());
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
+    try testing.expectEqual(@as(c_int, 0), uv.uv_os_setenv(env_name, "x"));
+    try testing.expectEqual(@as(?usize, std.math.maxInt(usize)), workerSlot());
 }

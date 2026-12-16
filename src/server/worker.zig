@@ -4,6 +4,7 @@ const util = @import("../util.zig");
 const sockets = @import("sockets.zig");
 const Libuv = @import("../io/libuv.zig").Libuv;
 const Scheduler = @import("../jobs/scheduler.zig").Scheduler;
+const Role = @import("../jobs/scheduler.zig").Role;
 const logger = std.log.scoped(.server);
 
 /// One event loop with its own Io, pools and handles, accepting on one listening socket. The
@@ -22,6 +23,8 @@ pub fn Worker(comptime internals: anytype) type {
 
         server: *Server,
         index: usize,
+        /// The supervisor's slot of this worker's process; 0 without a supervisor.
+        slot: usize,
         thread: ?std.Thread = null,
         /// Read only after the worker has finished.
         start_error: ?internals.Error = null,
@@ -86,9 +89,11 @@ pub fn Worker(comptime internals: anytype) type {
             ctx.lio = &lio;
 
             // Lives on this stack like the loop's other handles; stopped before the Io's deinit.
-            var jobs = internals.loopJobs(ctx);
+            var jobs = internals.serverJobs(ctx);
             var scheduler: Scheduler = undefined;
-            scheduler.start(&loop, &lio, &jobs) catch return error.LoopInitFailed;
+            // Worker 0 exists in every mode and is restarted with its process, in the same slot.
+            const role: Role = if (worker.index != 0) .loop else if (worker.slot != 0) .process_first else .server_first;
+            scheduler.start(&loop, &lio, &jobs, role) catch return error.LoopInitFailed;
             defer scheduler.stop();
             worker.scheduler = &scheduler;
 

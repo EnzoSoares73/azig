@@ -196,7 +196,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             .Context = Context,
             .Error = WorkerError,
             .initPools = initPools,
-            .loopJobs = loopJobs,
+            .serverJobs = serverJobs,
             .watchStopSignals = watchStopSignals,
             .publishStopSignal = publishStopSignal,
             .unpublishStopSignal = unpublishStopSignal,
@@ -216,7 +216,13 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         const Source = Worker.Source;
 
         const Mode = enum { threads, processes, worker_process };
-        const Plan = struct { mode: Mode, processes: usize, threads: usize };
+        const Plan = struct {
+            mode: Mode,
+            processes: usize,
+            threads: usize,
+            /// The supervisor's slot of this worker process; 0 without a supervisor.
+            slot: usize = 0,
+        };
 
         pub const Options = if (@typeInfo(Injected).@"struct".field_types.len == 0) struct {
             config: Config = .{},
@@ -258,7 +264,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             // The supervisor's workers are processes.
             const workers = try self.allocator.alloc(Worker, if (plan.mode == .processes) 0 else plan.threads);
             defer self.allocator.free(workers);
-            for (workers, 0..) |*worker, index| worker.* = .{ .server = self, .index = index };
+            for (workers, 0..) |*worker, index| worker.* = .{ .server = self, .index = index, .slot = plan.slot };
 
             var process_supervisor: Supervisor = .{ .server = self, .processes = plan.processes, .threads = plan.threads };
             {
@@ -353,7 +359,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 logger.warn("Worker processes are not supported on this platform, running every worker as a thread", .{});
                 return .{ .mode = .threads, .processes = 0, .threads = processes * threads };
             }
-            if (supervisor.isWorkerProcess()) return .{ .mode = .worker_process, .processes = 1, .threads = threads };
+            if (supervisor.workerSlot()) |slot| return .{ .mode = .worker_process, .processes = 1, .threads = threads, .slot = slot };
             return .{ .mode = .processes, .processes = processes, .threads = threads };
         }
 
@@ -1267,11 +1273,13 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             buf.* = uv.uv_buf_init(spare.ptr, len);
         }
 
-        /// The jobs every event loop runs. Each job's `owner` must point to a `TaskOwner`.
-        fn loopJobs(ctx: *Context) [1]Job {
+        /// The jobs of every event loop, `.per_process` ones running only on each process's first
+        /// (see `Scheduler.start`). Each job's `owner` must point to a `TaskOwner`.
+        fn serverJobs(ctx: *Context) [1]Job {
             return .{
                 .{
                     .name = prune_pools_owner.job,
+                    .scope = .per_loop,
                     .interval = pool_prune_interval_ms,
                     .run = runPrunePools,
                     .arg = ctx,
@@ -1416,7 +1424,7 @@ test "the loop's prune job trims the pools" {
     for (&clients) |*client| client.* = try ctx.client_allocator.acquire();
     for (clients) |client| ctx.client_allocator.release(client);
 
-    const jobs = TestServer.loopJobs(&ctx);
+    const jobs = TestServer.serverJobs(&ctx);
     for (0..2) |_| try jobs[0].run(testing.io, jobs[0].arg);
     try testing.expectEqual(@as(usize, 1), ctx.client_allocator.all.len());
 }

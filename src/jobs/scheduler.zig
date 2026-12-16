@@ -9,8 +9,39 @@ const Libuv = libuv.Libuv;
 const Task = libuv.Task;
 const logger = std.log.scoped(.jobs);
 
+/// Which event loops run a job.
+pub const Scope = enum {
+    /// Every event loop, for its own state (its pools, its connections).
+    per_loop,
+    /// The first event loop of each process that serves requests, for state its threads share.
+    /// Not the supervisor's: with `workers.processes` > 0 that is one per worker process.
+    per_process,
+    /// One event loop of the whole server: the first of the first worker process. Once per
+    /// server, not per deployment: several servers each run it.
+    once,
+};
+
+/// Which scopes an event loop runs.
+pub const Role = enum {
+    /// `.per_loop` jobs only.
+    loop,
+    /// `.per_loop` and `.per_process` jobs.
+    process_first,
+    /// Every job.
+    server_first,
+
+    fn runs(role: Role, scope: Scope) bool {
+        return switch (scope) {
+            .per_loop => true,
+            .per_process => role != .loop,
+            .once => role == .server_first,
+        };
+    }
+};
+
 pub const Job = struct {
     name: []const u8,
+    scope: Scope = .once,
     /// Milliseconds between the starts of two runs; the first starts one interval in.
     interval: u64,
     run: *const fn (io: Io, arg: ?*anyopaque) anyerror!void,
@@ -19,6 +50,8 @@ pub const Job = struct {
     owner: ?*anyopaque = null,
 
     scheduler: *Scheduler = undefined,
+    /// False when its scope excludes this loop.
+    active: bool = false,
     /// Loop time (uv_now) of the next run.
     due: u64 = 0,
     task: ?Task = null,
@@ -33,9 +66,15 @@ pub const Scheduler = struct {
     timer: uv.uv_timer_t,
     stopped: bool,
 
-    /// `jobs` must outlive the scheduler. Must be called on the loop thread.
-    pub fn start(s: *Scheduler, loop: *uv.uv_loop_t, lio: *Libuv, jobs: []Job) error{TimerInitFailed}!void {
-        s.* = .{ .lio = lio, .jobs = jobs, .timer = undefined, .stopped = jobs.len == 0 };
+    /// Runs the jobs of `jobs` that `role` covers. `jobs` must outlive the scheduler. Must be
+    /// called on the loop thread.
+    pub fn start(s: *Scheduler, loop: *uv.uv_loop_t, lio: *Libuv, jobs: []Job, role: Role) error{TimerInitFailed}!void {
+        var any_active = false;
+        for (jobs) |*job| {
+            job.active = role.runs(job.scope);
+            any_active = any_active or job.active;
+        }
+        s.* = .{ .lio = lio, .jobs = jobs, .timer = undefined, .stopped = !any_active };
         if (s.stopped) return;
 
         try util.uvCheck(uv.uv_timer_init(loop, &s.timer), "initialize the job timer", error.TimerInitFailed);
@@ -74,7 +113,7 @@ pub const Scheduler = struct {
     fn arm(s: *Scheduler, now: u64) void {
         var due: ?u64 = null;
         for (s.jobs) |job| {
-            if (job.task == null and (due == null or job.due < due.?)) due = job.due;
+            if (job.active and job.task == null and (due == null or job.due < due.?)) due = job.due;
         }
         if (due) |d| {
             _ = uv.uv_timer_start(&s.timer, onTimer, d -| now, 0);
@@ -87,7 +126,7 @@ pub const Scheduler = struct {
         const s: *Scheduler = @ptrCast(@alignCast(handle.*.data));
         const now = uv.uv_now(handle.*.loop);
         for (s.jobs) |*job| {
-            if (job.task != null or job.due > now) continue;
+            if (!job.active or job.task != null or job.due > now) continue;
             // A late wake-up (a busy loop, a coarse timer) passes over slots silently: the stall
             // check reports busy loops.
             _ = advance(job, now);
@@ -132,7 +171,7 @@ const testing = std.testing;
 
 /// Runs `jobs` on a fresh loop until `stop_after_ms`, then stops the scheduler and drains the
 /// loop.
-fn runJobs(jobs: []Job, stop_after_ms: u64) !void {
+fn runJobs(jobs: []Job, role: Role, stop_after_ms: u64) !void {
     var loop: uv.uv_loop_t = undefined;
     try util.initLoop(&loop);
     defer util.closeLoop(&loop);
@@ -142,7 +181,7 @@ fn runJobs(jobs: []Job, stop_after_ms: u64) !void {
     defer lio.deinit();
 
     var scheduler: Scheduler = undefined;
-    try scheduler.start(&loop, &lio, jobs);
+    try scheduler.start(&loop, &lio, jobs, role);
 
     var stopper: uv.uv_timer_t = undefined;
     _ = uv.uv_timer_init(&loop, &stopper);
@@ -191,7 +230,7 @@ test "jobs run every interval, each on its own schedule" {
         .{ .name = "fast", .interval = 10, .run = Counter.count, .arg = &fast },
         .{ .name = "slow", .interval = 40, .run = Counter.count, .arg = &slow },
     };
-    try runJobs(&jobs, 105);
+    try runJobs(&jobs, .server_first, 105);
     try testing.expect(fast.runs >= 2 and fast.runs <= 10);
     try testing.expect(slow.runs >= 1 and slow.runs <= 2);
 }
@@ -202,7 +241,7 @@ test "a failing job keeps its schedule" {
     defer testing.log_level = log_level;
     var counter: Counter = .{};
     var jobs = [_]Job{.{ .name = "failing", .interval = 10, .run = Counter.fail, .arg = &counter }};
-    try runJobs(&jobs, 55);
+    try runJobs(&jobs, .server_first, 55);
     try testing.expect(counter.runs >= 3);
 }
 
@@ -210,7 +249,7 @@ test "runs of a job never overlap, and stop cancels the running one" {
     var counter: Counter = .{};
     var jobs = [_]Job{.{ .name = "slow", .interval = 10, .run = Counter.countSlowly, .arg = &counter }};
     // The first run is still sleeping when the stop comes.
-    try runJobs(&jobs, 60);
+    try runJobs(&jobs, .server_first, 60);
     try testing.expectEqual(@as(usize, 1), counter.runs);
     try testing.expect(counter.canceled);
 }
@@ -227,12 +266,48 @@ test "the scheduler doesn't keep the loop alive" {
     var counter: Counter = .{};
     var jobs = [_]Job{.{ .name = "never", .interval = 60_000, .run = Counter.count, .arg = &counter }};
     var scheduler: Scheduler = undefined;
-    try scheduler.start(&loop, &lio, &jobs);
+    try scheduler.start(&loop, &lio, &jobs, .server_first);
     defer scheduler.stop();
 
     // Returns right away: nothing but the scheduler's timer is active.
     _ = uv.uv_run(&loop, uv.UV_RUN_DEFAULT);
     try testing.expectEqual(@as(usize, 0), counter.runs);
+}
+
+test "each role runs the scopes it covers" {
+    var counters: [3]Counter = undefined;
+    var jobs = [_]Job{
+        .{ .name = "loop", .scope = .per_loop, .interval = 10, .run = Counter.count, .arg = &counters[0] },
+        .{ .name = "process", .scope = .per_process, .interval = 10, .run = Counter.count, .arg = &counters[1] },
+        .{ .name = "server", .interval = 10, .run = Counter.count, .arg = &counters[2] },
+    };
+    const expected: [3][3]bool = .{
+        .{ true, false, false },
+        .{ true, true, false },
+        .{ true, true, true },
+    };
+    for ([_]Role{ .loop, .process_first, .server_first }, expected) |role, ran| {
+        counters = @splat(.{});
+        try runJobs(&jobs, role, 45);
+        for (counters, ran) |counter, should_run| try testing.expectEqual(should_run, counter.runs > 0);
+    }
+}
+
+test "a loop with no job in its scope starts no timer" {
+    var loop: uv.uv_loop_t = undefined;
+    try util.initLoop(&loop);
+    defer util.closeLoop(&loop);
+
+    var lio: Libuv = undefined;
+    try lio.init(testing.allocator, &loop, .{ .stack_size = 256 * 1024 });
+    defer lio.deinit();
+
+    var counter: Counter = .{};
+    var jobs = [_]Job{.{ .name = "process", .scope = .per_process, .interval = 10, .run = Counter.count, .arg = &counter }};
+    var scheduler: Scheduler = undefined;
+    try scheduler.start(&loop, &lio, &jobs, .loop);
+    defer scheduler.stop();
+    try testing.expect(scheduler.stopped);
 }
 
 test "advance moves past every slot up to now" {
