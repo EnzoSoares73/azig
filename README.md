@@ -141,6 +141,11 @@ fn echoPath(arena: std.mem.Allocator, request: *azig.Request, response: *azig.Re
 }
 ```
 
+The body must stay valid and unchanged until it has been sent, which may be after other requests
+have run: large bodies are not copied. The request, its arena and constants qualify. Copy a body
+that comes from memory other requests may change or free, like a cache, into the arena
+(`arena.dupe(u8, cached)`).
+
 A handler can also return its body: a `[]const u8` is sent as is, and an `azig.Json(S)` as
 [typed JSON](#typed-responses). Either can be optional; `null` sends no body.
 Middlewares return `void`.

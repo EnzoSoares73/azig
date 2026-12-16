@@ -431,6 +431,85 @@ test "pipelined requests split across reads, including a large body, are answere
     try testing.expectEqualStrings(expected.items, received);
 }
 
+const large_body_size = 4 * 1024 * 1024;
+
+/// "/echo" answers with the request's own bytes, anything else with the arena's.
+fn largeBody(arena: mem.Allocator, request: *Request, response: *Response) !void {
+    if (mem.eql(u8, request.path, "/echo")) {
+        response.body = request.body;
+        return;
+    }
+    const body = try arena.alloc(u8, large_body_size);
+    for (body, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% i / 251 +% request.path.len);
+    response.body = body;
+}
+
+test "large bodies are sent intact to a slow reader, with pipelined requests after them" {
+    const allocator = testing.allocator;
+
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{ .on(.ANY, "/echo", largeBody, .{}), .on(.ANY, "/:name", largeBody, .{}) } }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const echoed = try allocator.alloc(u8, 512 * 1024);
+    defer allocator.free(echoed);
+    for (echoed, 0..) |*byte, i| byte.* = @truncate(i *% 7 +% i / 253);
+
+    var requests: std.ArrayList(u8) = .empty;
+    defer requests.deinit(allocator);
+    try requests.print(allocator, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{echoed.len});
+    try requests.appendSlice(allocator, echoed);
+    try requests.appendSlice(allocator, "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n" ++
+        "HEAD /a HTTP/1.1\r\nHost: localhost\r\n\r\n" ++
+        "GET /abc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(allocator);
+    const head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\n\r\n";
+    try expected.print(allocator, head, .{echoed.len});
+    try expected.appendSlice(allocator, echoed);
+    for ([_]struct { usize, bool }{ .{ 2, true }, .{ 2, false }, .{ 4, true } }) |case| {
+        const path_len, const has_body = case;
+        try expected.print(allocator, head, .{large_body_size});
+        if (has_body) for (0..large_body_size) |i| try expected.append(allocator, @truncate(i *% 31 +% i / 251 +% path_len));
+    }
+
+    const stream = try raw_client.connect(running.port);
+    defer stream.close(raw_client.io);
+    try raw_client.send(stream, requests.items);
+    // Lets the socket buffers fill up, so writes stay in flight.
+    raw_client.sleep(100);
+
+    const received = try raw_client.receiveAll(stream, allocator);
+    defer allocator.free(received);
+    try testing.expectEqual(expected.items.len, received.len);
+    try testing.expect(mem.eql(u8, expected.items, received));
+}
+
+test "a connection closed while a large body is being written releases everything" {
+    const allocator = testing.allocator;
+
+    var server = azig.Server(.{}).init(allocator, .{ .routes = &.{.on(.ANY, "/:name", largeBody, .{})} }, .{ .config = .{ .listen = .{ .port = 0 }, .workers = .{ .threads = 1 } } });
+    defer server.deinit();
+    var running = try startServer(&server);
+    defer running.stop();
+
+    const request = "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    {
+        const gone = try raw_client.connect(running.port);
+        defer gone.close(raw_client.io);
+        try raw_client.send(gone, request);
+        raw_client.sleep(100);
+    }
+    // This one never reads: the server stops with its write in flight.
+    const stuck = try raw_client.connect(running.port);
+    defer stuck.close(raw_client.io);
+    try raw_client.send(stuck, request);
+    raw_client.sleep(100);
+    running.stop();
+}
+
 test "bytes sent after an inactivity timeout are ignored and the server keeps serving" {
     const allocator = testing.allocator;
 

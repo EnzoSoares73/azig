@@ -10,6 +10,8 @@ const cookie = @import("cookie.zig");
 
 pub const Response = struct {
     status: std.http.Status = .ok,
+    /// Must stay valid and unchanged until the response has been sent, which may be after other
+    /// requests have run: large bodies are sent without being copied.
     body: ?[]const u8 = null,
     /// Read-only: set them with `addHeader` and `setHeader`. Names are matched
     /// case-insensitively.

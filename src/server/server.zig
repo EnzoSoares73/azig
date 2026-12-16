@@ -42,6 +42,9 @@ const max_head_size: usize = suggested_buffer_size;
 /// Read/write buffers that grew past this are freed once empty, so one large message does not
 /// pin memory for the whole connection.
 const max_retained_buffer_size: usize = suggested_buffer_size;
+/// Handlers' bodies from this size on are written from their own memory instead of being copied
+/// after the head. Below it, not copying gains nothing measurable and holds them for longer.
+const min_borrowed_body_size: usize = 16 * 1024;
 /// How long a connection rejected mid-request keeps draining input (see lingeringClose).
 const linger_timeout_ms: u64 = 2000;
 /// Pooled objects a traffic peak left behind are freed one to two intervals after it.
@@ -135,6 +138,9 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             /// True from uv_write until onWriteComplete. Not implied by the phase: a write can
             /// still be in flight once the connection is `.closing`.
             write_in_flight: bool,
+            /// The response whose body the write in flight reads. It and `request`, which the body
+            /// may point into, are released once the write completes.
+            borrowed_response: ?*Response,
             /// The current request's body limit: its route's `max_payload_size`, or the server's.
             max_payload_size: u64,
             /// A `100 Continue` is being written; the state must outlive it.
@@ -542,6 +548,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 .task = null,
                 .write_buf = .empty,
                 .write_in_flight = false,
+                .borrowed_response = null,
                 .max_payload_size = ctx.max_payload_size,
                 .continue_in_flight = false,
                 .continue_req = undefined,
@@ -589,21 +596,33 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             _ = uv.uv_read_stop(state.stream);
         }
 
+        const BodyMode = enum {
+            none,
+            copy,
+            borrow,
+        };
+
         /// Serializes the response into the connection's write buffer and starts writing it.
-        /// The response itself can be destroyed as soon as this returns.
-        fn sendResponse(state: *State, response: *Response, send_body: bool) void {
+        /// Unless its body was borrowed, the response can be destroyed as soon as this returns.
+        fn sendResponse(state: *State, response: *Response, mode: BodyMode) void {
             const ctx = state.context;
             const allocator = ctx.allocator;
             const write_req_pool = ctx.write_req_allocator;
 
             std.debug.assert(!state.write_in_flight);
 
-            http_response.serializeInto(response, allocator, &state.write_buf, send_body) catch |err| {
+            var borrowed: ?[]const u8 = if (mode == .borrow) response.body else null;
+            if (borrowed) |body| {
+                if (body.len < min_borrowed_body_size) borrowed = null;
+            }
+
+            http_response.serializeInto(response, allocator, &state.write_buf, mode != .none and borrowed == null) catch |err| {
                 // Out of memory: send a plain 500 instead, which is smaller.
                 logger.warn("Failed to serialize response: {}", .{err});
                 http_response.clearHeaders(response);
                 http_response.setResponseError(response, 500);
-                http_response.serializeInto(response, allocator, &state.write_buf, send_body) catch {
+                borrowed = null;
+                http_response.serializeInto(response, allocator, &state.write_buf, mode != .none) catch {
                     closeConnection(state);
                     return;
                 };
@@ -615,9 +634,13 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 return;
             };
 
-            const data = state.write_buf.items;
-            var buf_resp = uv.uv_buf_init(data.ptr, @intCast(data.len));
-            const result = uv.uv_write(write_req, state.stream, &buf_resp, 1, onWriteComplete);
+            const head = state.write_buf.items;
+            const body = borrowed orelse "";
+            const bufs = [_]uv.uv_buf_t{
+                uv.uv_buf_init(head.ptr, @intCast(head.len)),
+                uv.uv_buf_init(@constCast(body.ptr), @intCast(body.len)),
+            };
+            const result = uv.uv_write(write_req, state.stream, &bufs, if (borrowed == null) 1 else 2, onWriteComplete);
             if (result != 0) {
                 logger.err("Write error: {s}", .{uv.uv_strerror(result)});
                 write_req_pool.release(write_req);
@@ -625,6 +648,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 return;
             }
             state.write_in_flight = true;
+            if (borrowed != null) state.borrowed_response = response;
             state.phase = .writing;
         }
 
@@ -635,8 +659,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         /// Runs on the loop's own context once the handler task has finished.
         fn afterProcess(arg: *anyopaque) void {
             const state: *State = @ptrCast(@alignCast(arg));
-            const ctx = state.context;
-
             state.task = null;
             const response = state.response;
             state.response = null;
@@ -648,20 +670,25 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 disarmDeadline(state);
                 if (response) |r| {
                     // HEAD: the GET response's headers (Content-Length included), no body.
-                    sendResponse(state, r, state.request.?.method != .HEAD);
+                    sendResponse(state, r, if (state.request.?.method == .HEAD) .none else .borrow);
+                    if (state.borrowed_response != null) return;
                 } else {
                     setResponseAndSend(state, HttpError.InternalServerError, .close);
                 }
             }
 
-            // The response is serialized, so request and response can be released.
-            if (response) |r| destroyResponse(ctx, r);
-            releaseRequest(state);
-            consumeRequestBytes(state);
+            finishRequest(state, response);
 
             if (state.phase == .closing) {
                 tryFreeState(state);
             }
+        }
+
+        /// Releases the request and its response once nothing reads them anymore.
+        fn finishRequest(state: *State, response: ?*Response) void {
+            if (response) |r| destroyResponse(state.context, r);
+            releaseRequest(state);
+            consumeRequestBytes(state);
         }
 
         /// The handler task. Runs as a fiber on the loop thread, so it can wait (through the Io
@@ -964,6 +991,10 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
 
             state.write_in_flight = false;
             resetWriteBuf(state);
+            if (state.borrowed_response) |response| {
+                state.borrowed_response = null;
+                finishRequest(state, response);
+            }
 
             if (state.phase == .closing) {
                 tryFreeState(state);
@@ -1064,7 +1095,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             defer destroyResponse(ctx, response);
 
             failure.respond(ctx.routes.on_error, .{ .status = failure.statusOf(http_error), .err = http_error }, null, response);
-            sendResponse(state, response, true);
+            sendResponse(state, response, .copy);
         }
 
         /// Rejects the request being read. The client may still be sending it (e.g. the body
