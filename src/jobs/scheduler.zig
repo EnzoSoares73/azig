@@ -1,5 +1,3 @@
-//! Runs jobs at fixed intervals on one event loop, each run as a task of the loop's Io.
-
 const std = @import("std");
 const uv = @import("uv");
 const Io = std.Io;
@@ -9,19 +7,15 @@ const Libuv = libuv.Libuv;
 const Task = libuv.Task;
 const logger = std.log.scoped(.jobs);
 
-/// Which event loops run a job.
 pub const Scope = enum {
-    /// Every event loop, for its own state (its pools, its connections).
+    /// Every event loop.
     per_loop,
-    /// The first event loop of each process that serves requests, for state its threads share.
-    /// Not the supervisor's: with `workers.processes` > 0 that is one per worker process.
+    /// The first event loop of each process that serves requests.
     per_process,
-    /// One event loop of the whole server: the first of the first worker process. Once per
-    /// server, not per deployment: several servers each run it.
+    /// The first event loop of the first worker process. Once per server, not per deployment.
     once,
 };
 
-/// Which scopes an event loop runs.
 pub const Role = enum {
     /// `.per_loop` jobs only.
     loop,
@@ -42,32 +36,27 @@ pub const Role = enum {
 pub const Job = struct {
     name: []const u8,
     scope: Scope = .once,
-    /// Milliseconds between the starts of two runs; the first starts one interval in.
+    /// Milliseconds.
     interval: u64,
     run: *const fn (io: Io, arg: ?*anyopaque) anyerror!void,
     arg: ?*anyopaque = null,
-    /// What `on_stall` reports for the job's tasks.
     owner: ?*anyopaque = null,
 
     scheduler: *Scheduler = undefined,
-    /// False when its scope excludes this loop.
     active: bool = false,
-    /// Loop time (uv_now) of the next run.
+    /// Loop time (uv_now).
     due: u64 = 0,
     task: ?Task = null,
 };
 
-/// Never keeps the loop alive: once nothing else does, the loop ends with the jobs not due yet.
-/// A run still going when its next one is due delays it: runs of a job never overlap, and the
-/// runs it overran are skipped, not caught up.
+/// Never keeps the loop alive. Runs of a job never overlap; overrun ones are skipped.
 pub const Scheduler = struct {
     lio: *Libuv,
     jobs: []Job,
     timer: uv.uv_timer_t,
     stopped: bool,
 
-    /// Runs the jobs of `jobs` that `role` covers. `jobs` must outlive the scheduler. Must be
-    /// called on the loop thread.
+    /// `jobs` must outlive the scheduler. Loop thread only.
     pub fn start(s: *Scheduler, lio: *Libuv, jobs: []Job, role: Role) error{TimerInitFailed}!void {
         var any_active = false;
         for (jobs) |*job| {
@@ -91,8 +80,7 @@ pub const Scheduler = struct {
         s.arm(now);
     }
 
-    /// Runs no more jobs and cancels the running ones; the loop ends once they have returned.
-    /// Must be called on the loop thread.
+    /// Also cancels the running jobs. Loop thread only.
     pub fn stop(s: *Scheduler) void {
         if (s.stopped) return;
         s.stopped = true;
@@ -102,8 +90,6 @@ pub const Scheduler = struct {
         }
     }
 
-    /// Wakes up for the earliest job that isn't running; a running one is rescheduled when it
-    /// finishes.
     fn arm(s: *Scheduler, now: u64) void {
         var due: ?u64 = null;
         for (s.jobs) |job| {
@@ -121,8 +107,6 @@ pub const Scheduler = struct {
         const now = uv.uv_now(handle.*.loop);
         for (s.jobs) |*job| {
             if (!job.active or job.task != null or job.due > now) continue;
-            // A late wake-up (a busy loop, a coarse timer) passes over slots silently: the stall
-            // check reports busy loops.
             _ = advance(job, now);
             job.task = s.lio.spawnDetached(runJob, finishJob, job, job.owner) catch {
                 logger.err("Failed to start job '{s}': out of memory", .{job.name});
@@ -152,7 +136,7 @@ pub const Scheduler = struct {
         s.arm(now);
     }
 
-    /// Moves `job.due` to its first slot after `now`. Returns how many slots that passes over.
+    /// Moves `job.due` to its first slot after `now`. Returns how many slots that skips.
     fn advance(job: *Job, now: u64) u64 {
         if (job.due > now) return 0;
         const passed = (now - job.due) / job.interval + 1;
@@ -163,8 +147,6 @@ pub const Scheduler = struct {
 
 const testing = std.testing;
 
-/// Runs `jobs` on a fresh loop until `stop_after_ms`, then stops the scheduler and drains the
-/// loop.
 fn runJobs(jobs: []Job, role: Role, stop_after_ms: u64) !void {
     var loop: uv.uv_loop_t = undefined;
     try util.initLoop(&loop);
@@ -242,7 +224,6 @@ test "a failing job keeps its schedule" {
 test "runs of a job never overlap, and stop cancels the running one" {
     var counter: Counter = .{};
     var jobs = [_]Job{.{ .name = "slow", .interval = 10, .run = Counter.countSlowly, .arg = &counter }};
-    // The first run is still sleeping when the stop comes.
     try runJobs(&jobs, .server_first, 60);
     try testing.expectEqual(@as(usize, 1), counter.runs);
     try testing.expect(counter.canceled);

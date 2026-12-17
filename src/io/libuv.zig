@@ -1,35 +1,10 @@
 //! An `std.Io` whose tasks run as fibers on a libuv event loop.
 //!
-//! Every task (`io.async`, `io.concurrent`, `Group.async`, ...) has its own stack and runs on
-//! the loop thread. Waiting (`await`, `sleep`, the futex behind `Io.Mutex`, `Io.Condition`,
-//! `Io.Queue`, ...) switches back to the loop, so waiting tasks cost memory, not threads.
+//! TCP and DNS use libuv, files use std's implementation on libuv's thread pool, and everything
+//! else falls back to `Io.Threaded`.
 //!
-//! Where operations run:
-//! - Tasks, groups, cancelation, futexes, sleeping: on the loop.
-//! - TCP (listen, accept, connect, read, write, close): on the loop, with `uv_tcp_t`.
-//! - DNS (`HostName.lookup`, so also `HostName.connect`): `uv_getaddrinfo`.
-//! - Files and directories: std's own (`Io.Threaded`) implementation, run on libuv's thread
-//!   pool. `uv_fs_*` is unusable: it takes C runtime descriptors on Windows and has no
-//!   directory-relative operations.
-//! - Everything else (UDP, Unix sockets, child processes, pipes, terminals, ...): on
-//!   `Io.Threaded`'s growable pool, so operations that may block indefinitely cannot exhaust
-//!   libuv's small pool. Quick ones (clocks, random, closing files) run inline.
-//! The task is suspended until the operation completes; the loop thread never blocks.
-//!
-//! Rules:
-//! - Use the `Io` only from its own tasks (all on the loop thread).
-//! - Code that blocks without going through the `Io` (a C library calling `recv`,
-//!   `std.Thread.sleep`, a long CPU-bound loop) blocks the whole loop. `Options.on_stall`
-//!   reports it; `offload` moves it to other threads.
-//! - Cancelation does not interrupt an operation already running on a thread pool (a queued
-//!   one is dequeued); it takes effect at the task's next cancelation point. TCP reads,
-//!   accepts, connects, unstarted DNS lookups, sleeps and waits are interrupted immediately;
-//!   TCP writes are not (libuv uses the caller's buffers until they complete).
-//! - libuv's pool, shared by file operations and DNS, has 4 threads unless
-//!   `UV_THREADPOOL_SIZE` says otherwise (read when the pool starts; at most 1024).
-//!
-//! Fibers use `std.Io.fiber` context switches on POSIX and Win32 fibers on Windows, where
-//! switching stacks also requires updating the thread information block.
+//! Use the `Io` only from its own tasks. Code that blocks without going through it blocks the whole
+//! loop: move it to other threads with `offload`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -64,25 +39,18 @@ comptime {
     }
 }
 
-/// Largest alignment supported for task arguments and results.
 pub const max_task_align: Alignment = .@"64";
 const futex_bucket_count = 64;
 
 pub const Options = struct {
-    /// Stack size of each task. On POSIX it is reserved up front and committed as used; on
-    /// Windows it is the fiber's reserved size.
     stack_size: usize,
-    /// A task running this long without waiting (blocking every other task) triggers
-    /// `on_stall`. 0 disables the check.
+    /// 0 disables the check.
     stall_threshold_ns: u64 = 0,
-    /// Called on the loop's own context after the stalling run, before the task's finish
-    /// callback, with the task's owner (see `spawnDetached`) and the run's duration.
+    /// Called on the loop's own context, with the task's owner (see `spawnDetached`).
     on_stall: ?*const fn (owner: ?*anyopaque, duration_ns: u64) void = null,
-    /// Where `offload` runs its functions. Without one they run on the calling task.
     offload_pool: ?*OffloadPool = null,
 };
 
-/// Lets the loop handle pending I/O and run other tasks before the calling task continues.
 pub fn yield(io: Io) Io.Cancelable!void {
     const lio = Libuv.fromIo(io) orelse return io.checkCancel();
     const fiber = lio.current orelse return;
@@ -100,14 +68,12 @@ pub fn yield(io: Io) Io.Cancelable!void {
     if (lio.suspendCurrent(.yield, true) == .canceled) return error.Canceled;
 }
 
-/// An `Io` that works from any thread, for code `offload` runs: the instance's own
-/// `std.Io.Threaded` when `io` is this module's, `io` itself otherwise.
+/// An `Io` that works from any thread, for code `offload` runs.
 pub fn threadedIo(io: Io) Io {
     const lio = Libuv.fromIo(io) orelse return io;
     return lio.fallback.io();
 }
 
-/// What `offload(io, func, args)` returns: `func`'s result, or `error.Canceled`.
 pub fn Offloaded(comptime Func: type) type {
     const R = @typeInfo(Func).@"fn".return_type.?;
     return switch (@typeInfo(R)) {
@@ -116,14 +82,8 @@ pub fn Offloaded(comptime Func: type) type {
     };
 }
 
-/// Runs `func(args)` on the offload pool, suspending only the calling task until it returns.
-/// For CPU-heavy work and code that blocks without going through the `Io`.
-///
-/// `func` runs in parallel with the loop: it must not use `io`, and anything it shares must be
-/// thread-safe. Cancelation takes back a `func` no thread has started (`error.Canceled`); a
-/// started one runs to completion and the cancel applies at the next cancelation point.
-///
-/// When `io` is not this module's `Io` or no pool is configured, `func` runs in place.
+/// Runs `func(args)` on the offload pool, suspending only the calling task. `func` must be
+/// thread-safe and must not use `io`. Once started, it can't be canceled.
 pub fn offload(io: Io, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) Offloaded(@TypeOf(func)) {
     const lio = Libuv.fromIo(io) orelse return @call(.auto, func, args);
     const pool = lio.options.offload_pool orelse return @call(.auto, func, args);
@@ -142,7 +102,7 @@ pub fn offload(io: Io, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(
             const l = self.lio;
             const f = self.fiber;
             self.result = @call(.auto, func, self.args);
-            // `self` lives on the fiber's stack: it may be gone once the fiber resumes.
+            // `self` may be gone once the fiber resumes.
             l.postRemote(f);
             l.offloadDone();
         }
@@ -167,61 +127,46 @@ pub fn offload(io: Io, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(
 
 pub const InitError = error{IoInitFailed};
 
-/// A task started with `spawnDetached`. Only valid until its finish callback has run.
+/// Only valid until its finish callback has run.
 pub const Task = *Fiber;
 
 pub const Libuv = struct {
     allocator: Allocator,
     loop: *uv.uv_loop_t,
     options: Options,
-    /// Performs every operation that is not implemented natively.
     fallback: Io.Threaded,
-    /// Fallback tasks running operations on behalf of fibers.
     offload_group: Io.Group = .init,
     loop_thread: std.Thread.Id,
 
-    /// The loop's own context, which runs libuv callbacks and resumes fibers.
     main: MainContext,
-    /// Windows: whether `init` turned the loop thread into a fiber (and `deinit` must undo it).
     converted_thread: bool = false,
-    /// The fiber that is running, or null while the loop's own context runs.
     current: ?*Fiber = null,
 
     ready: std.DoublyLinkedList = .{},
     draining: bool = false,
-    /// Active while fibers are ready to run, so the loop does not block in its poll phase.
+    /// Active while fibers are ready, so the loop does not block in its poll phase.
     idle: uv.uv_idle_t = undefined,
     idle_active: bool = false,
-    /// Wakes the loop when another thread completes an operation for a fiber. Referenced
-    /// while tasks are alive, so the loop keeps running until every task has finished.
+    /// Referenced while tasks are alive, to keep the loop running.
     wake_signal: uv.uv_async_t = undefined,
-    /// Fibers whose offloaded operation has completed, pushed by worker threads.
     remote_head: ?*Fiber = null,
-    /// Started, unfinished tasks.
     live: usize = 0,
-    /// Offload jobs whose thread has not finished waking the loop yet. Atomic.
     offloads_in_flight: usize = 0,
-    /// Tasks that called `yield`. They resume in the loop's check phase, after it has polled
-    /// for I/O; `idle` stays active meanwhile, so that poll does not block.
+    /// Resumed in the check phase, after the loop has polled for I/O.
     yielded: WaitList = .{},
     check: uv.uv_check_t = undefined,
     check_active: bool = false,
 
-    /// Fibers of finished tasks, kept with their stacks for reuse (see `pruneIdle`), the most
-    /// recently used first.
     idle_fibers: std.DoublyLinkedList = .{},
     idle_count: usize = 0,
     busy_count: usize = 0,
-    /// The most busy fibers at once since the last `pruneIdle`.
     busy_peak: usize = 0,
     futex_buckets: [futex_bucket_count]WaitList = @splat(.{}),
-    /// TCP sockets managed by libuv, by OS handle.
     sockets: std.AutoHashMapUnmanaged(usize, *TcpSocket) = .empty,
 
     const MainContext = if (is_windows) *anyopaque else Io.fiber.Context;
 
-    /// Must be called on the thread that runs `loop`, and the instance must not move
-    /// afterwards. Call `deinit` once the loop has stopped running, before it is closed.
+    /// Must be called on the loop's thread. The instance must not move afterwards.
     pub fn init(lio: *Libuv, allocator: Allocator, loop: *uv.uv_loop_t, options: Options) InitError!void {
         lio.* = .{
             .allocator = allocator,
@@ -256,15 +201,13 @@ pub const Libuv = struct {
         }
     }
 
-    /// Closes the instance's libuv handles; the loop must run once more (and then be closed)
-    /// for them to finish closing. Every task must have finished.
+    /// Every task must have finished. The loop must run once more to close the handles.
     pub fn deinit(lio: *Libuv) void {
         if (lio.live != 0) {
             logger.err("{d} task(s) still running at shutdown; their memory is leaked", .{lio.live});
         }
 
-        // A worker's last step is waking the loop through `wake_signal`: keep it open until
-        // every worker is done.
+        // A worker's last step uses `wake_signal`: keep it open until all are done.
         lio.offload_group.await(lio.fallback.io()) catch {};
         // Same for offload pool threads, which may still be in `postRemote`.
         while (@atomicLoad(usize, &lio.offloads_in_flight, .acquire) != 0) std.Thread.yield() catch {};
@@ -273,7 +216,6 @@ pub const Libuv = struct {
         uv.uv_close(@ptrCast(&lio.check), null);
         uv.uv_close(@ptrCast(&lio.wake_signal), null);
 
-        // Sockets the application left open.
         var sockets = lio.sockets.valueIterator();
         while (sockets.next()) |s| {
             s.*.closing = true;
@@ -295,7 +237,6 @@ pub const Libuv = struct {
         return .{ .userdata = lio, .vtable = &vtable };
     }
 
-    /// The instance behind `io_`, or null when it is another `Io`.
     fn fromIo(io_: Io) ?*Libuv {
         return if (io_.vtable == &vtable) fromUserdata(io_.userdata) else null;
     }
@@ -304,11 +245,8 @@ pub const Libuv = struct {
         return @ptrCast(@alignCast(userdata));
     }
 
-    /// Starts `start(arg)` as a task. Once it returns, `finish(arg)` runs on the loop's own
-    /// context (not on the task's stack). Must be called on the loop thread.
-    ///
-    /// `owner` is what `on_stall` reports for this task and every task it starts (`io.async`,
-    /// groups, ...).
+    /// Runs `start(arg)` as a task, then `finish(arg)` on the loop's own context. Loop thread only.
+    /// `owner` is what `on_stall` reports for this task and its descendants.
     pub fn spawnDetached(
         lio: *Libuv,
         start: *const fn (arg: *anyopaque) void,
@@ -325,13 +263,10 @@ pub const Libuv = struct {
         return fiber;
     }
 
-    /// Requests cancelation of a task started with `spawnDetached`: its next cancelation
-    /// point (or the one it is waiting in) returns `error.Canceled`.
     pub fn cancelTask(lio: *Libuv, task: Task) void {
         lio.requestCancel(task);
     }
 
-    // ---------------------------------------------------------------------------------------
     // Scheduling
 
     fn spawn(
@@ -382,8 +317,7 @@ pub const Libuv = struct {
         lio.busy_count -= 1;
     }
 
-    /// Frees the idle fibers the busiest moment since the last call didn't need, keeping at least
-    /// `floor` fibers in all. Returns how many were freed. Same policy as `ReusePool.prune`.
+    /// Same policy as `ReusePool.prune`.
     pub fn pruneIdle(lio: *Libuv, floor: usize) usize {
         lio.assertLoopThread();
         const keep = @max(floor, lio.busy_peak) -| lio.busy_count;
@@ -413,9 +347,7 @@ pub const Libuv = struct {
         }
     }
 
-    /// Runs ready fibers until none is left; loop context only. Tasks started from a libuv
-    /// callback otherwise wait for the next iteration's idle phase, so hot paths (one task
-    /// per request) call this to run them now.
+    /// Runs ready fibers now instead of in the next idle phase. Loop context only.
     pub fn drain(lio: *Libuv) void {
         if (lio.draining) return;
         assert(lio.current == null);
@@ -429,8 +361,7 @@ pub const Libuv = struct {
             const started = if (check_stalls) uv.uv_hrtime() else 0;
             lio.switchTo(fiber);
             lio.current = null;
-            // Before onFinished, which releases the fiber (and whose finish callback may free
-            // the owner).
+            // Must precede onFinished, which may free the owner.
             if (check_stalls) {
                 const ran = uv.uv_hrtime() -| started;
                 if (ran >= lio.options.stall_threshold_ns) lio.options.on_stall.?(fiber.owner, ran);
@@ -438,14 +369,12 @@ pub const Libuv = struct {
             if (fiber.state == .finished) lio.onFinished(fiber);
         }
 
-        // Yielded tasks keep the poll from blocking until the check phase resumes them.
         if (lio.yielded.oldest() == null) {
             if (lio.idle_active) {
                 _ = uv.uv_idle_stop(&lio.idle);
                 lio.idle_active = false;
             }
-            // Nothing to resume (a yielded task may have been canceled): an active check
-            // handle would keep the loop blocked in its poll.
+            // An active check handle would keep the loop blocked in its poll.
             if (lio.check_active) {
                 _ = uv.uv_check_stop(&lio.check);
                 lio.check_active = false;
@@ -456,7 +385,6 @@ pub const Libuv = struct {
     fn onFinished(lio: *Libuv, fiber: *Fiber) void {
         lio.liveDec();
         switch (fiber.kind) {
-            // Kept (with its result) until it is awaited or canceled.
             .future => if (fiber.awaiter) |awaiter| lio.wake(awaiter, .normal),
             .group => {
                 lio.groupRemove(fiber);
@@ -498,7 +426,6 @@ pub const Libuv = struct {
         }
     }
 
-    /// Suspends the current fiber until `wake` is called for it.
     fn suspendCurrent(lio: *Libuv, wait: Fiber.Wait, cancelable: bool) Fiber.Woke {
         const fiber = lio.currentFiber();
         fiber.wait = wait;
@@ -534,8 +461,7 @@ pub const Libuv = struct {
         if (fiber.cancel != .none) return;
         fiber.cancel = .requested;
         if (fiber.state == .waiting and fiber.wait == .offload_pool and fiber.protection == .unblocked) {
-            // Only a job no thread has started can be abandoned; a started one wakes the fiber
-            // once it is done, and the cancelation stays pending until then.
+            // A started job can't be abandoned: the cancelation stays pending until it is done.
             if (lio.options.offload_pool.?.remove(fiber.offload_job.?)) lio.wake(fiber, .canceled);
             return;
         }
@@ -544,12 +470,10 @@ pub const Libuv = struct {
         }
     }
 
-    /// Called by an offload pool thread once it no longer touches the instance.
     fn offloadDone(lio: *Libuv) void {
         _ = @atomicRmw(usize, &lio.offloads_in_flight, .Sub, 1, .release);
     }
 
-    /// Called from worker threads once an offloaded operation has completed.
     fn postRemote(lio: *Libuv, fiber: *Fiber) void {
         var head = @atomicLoad(?*Fiber, &lio.remote_head, .monotonic);
         while (true) {
@@ -559,8 +483,6 @@ pub const Libuv = struct {
         _ = uv.uv_async_send(&lio.wake_signal);
     }
 
-    /// Runs after the loop has polled for I/O: resumes the tasks that yielded before it, in
-    /// order. Tasks that yield again while they run wait for the next iteration.
     fn onCheck(handle: [*c]uv.uv_check_t) callconv(.c) void {
         const lio: *Libuv = @ptrCast(@alignCast(handle.*.data));
         // `wake` only schedules: nothing runs (and yields again) until `drain`.
@@ -578,7 +500,7 @@ pub const Libuv = struct {
     fn onWake(handle: [*c]uv.uv_async_t) callconv(.c) void {
         const lio: *Libuv = @ptrCast(@alignCast(handle.*.data));
         var node = @atomicRmw(?*Fiber, &lio.remote_head, .Xchg, null, .acquire);
-        // The stack holds the most recent completion first; wake fibers in completion order.
+        // The stack is LIFO; wake fibers in completion order.
         var reversed: ?*Fiber = null;
         while (node) |fiber| {
             node = fiber.remote_next;
@@ -600,10 +522,8 @@ pub const Libuv = struct {
         fiber.lio.drain();
     }
 
-    // ---------------------------------------------------------------------------------------
-    // Groups. `Io.Group.state` holds the first member of an intrusive list of the group's
-    // running tasks. `Io.Group.token` is null when no task is running; otherwise it points
-    // to the fiber waiting in `groupAwait`/`groupCancel`, or to the instance if none is.
+    // Groups. `Io.Group.state` holds the first running task. `Io.Group.token` is null when none is
+    // running, otherwise the waiting fiber, or the instance if none waits.
 
     fn groupHead(g: *Io.Group) ?*Fiber {
         return @ptrFromInt(g.state);
@@ -640,7 +560,6 @@ pub const Libuv = struct {
         while (member) |fiber| : (member = fiber.group_next) lio.requestCancel(fiber);
     }
 
-    // ---------------------------------------------------------------------------------------
     // Futex
 
     fn futexBucket(lio: *Libuv, address: usize) *WaitList {
@@ -666,16 +585,13 @@ pub const Libuv = struct {
         }
     }
 
-    // ---------------------------------------------------------------------------------------
-    // TCP sockets, on `uv_tcp_t`. std refers to sockets by their OS handle; `sockets` maps the
-    // handles of the sockets created here to their libuv handle. Sockets that are not in the
-    // map (UDP, Unix domain sockets) are left to the fallback.
+    // TCP sockets. Those not in `sockets` (UDP, Unix) are left to the fallback.
 
     pub fn findSocket(lio: *Libuv, handle: net.Socket.Handle) ?*TcpSocket {
         return lio.sockets.get(socketKey(handle));
     }
 
-    /// `family` is `AF_UNSPEC` for a socket that will be filled in by `uv_accept`.
+    /// `family` is `AF_UNSPEC` for a socket `uv_accept` will fill in.
     fn tcpCreate(lio: *Libuv, comptime E: type, family: c_int) E!*TcpSocket {
         const s = lio.allocator.create(TcpSocket) catch return uvError(E, uv.UV_ENOMEM);
         errdefer lio.allocator.destroy(s);
@@ -686,7 +602,6 @@ pub const Libuv = struct {
         return s;
     }
 
-    /// Makes the socket known by its OS handle. Returns a libuv error code.
     fn tcpRegister(lio: *Libuv, s: *TcpSocket) c_int {
         var fd: uv.uv_os_fd_t = undefined;
         const r = uv.uv_fileno(@ptrCast(&s.tcp), &fd);
@@ -697,8 +612,7 @@ pub const Libuv = struct {
         return 0;
     }
 
-    /// Closes the socket. Fibers waiting on it wake up with `closed`; its memory is freed once
-    /// libuv has finished closing it.
+    /// Waiting fibers wake up with `closed`. Memory is freed once libuv has closed it.
     fn tcpClose(lio: *Libuv, s: *TcpSocket) void {
         if (s.closing) return;
         s.closing = true;
@@ -718,10 +632,8 @@ pub const Libuv = struct {
         const buffer = for (o.data) |b| {
             if (b.len > 0) break b;
         } else return .{ .data_len = 0 };
-        assert(s.read_op == null); // one read at a time per socket
+        assert(s.read_op == null);
 
-        // libuv asks for a buffer (onAlloc) only once data has arrived, on every platform, so
-        // the caller's buffer is never used after the read is stopped.
         var op: TcpSocket.ReadOp = .{ .fiber = fiber, .buffer = buffer };
         s.read_op = &op;
         const r = uv.uv_read_start(s.stream(), TcpSocket.onAlloc, TcpSocket.onRead);
@@ -756,7 +668,6 @@ pub const Libuv = struct {
         count: c_uint = 0,
         total: usize = 0,
 
-        /// Ignores `bytes` once `items` is full.
         fn add(b: *WriteBuffers, bytes: []const u8) void {
             if (bytes.len == 0 or b.count == b.items.len) return;
             const len: c_uint = @intCast(@min(bytes.len, std.math.maxInt(c_uint)));
@@ -773,7 +684,7 @@ pub const Libuv = struct {
         if (o.data.len > 0) {
             for (o.data[0 .. o.data.len - 1]) |bytes| bufs.add(bytes);
             const last = o.data[o.data.len - 1];
-            // Writing fewer bytes than asked is allowed: the caller writes the rest later.
+            // Short writes are allowed: the caller writes the rest later.
             if (last.len > 0) for (0..o.splat) |_| {
                 if (bufs.count == bufs.items.len) break;
                 bufs.add(last);
@@ -781,7 +692,6 @@ pub const Libuv = struct {
         }
         if (bufs.total == 0) return 0;
 
-        // Most writes complete right away, without suspending.
         const tried = uv.uv_try_write(s.stream(), &bufs.items, bufs.count);
         if (tried > 0) return @as(usize, @intCast(tried));
         if (tried < 0 and tried != uv.UV_EAGAIN and tried != uv.UV_ENOSYS) {
@@ -793,8 +703,7 @@ pub const Libuv = struct {
         op.req.data = &op;
         const r = uv.uv_write(&op.req, s.stream(), &bufs.items, bufs.count, TcpSocket.onWrite);
         if (r != 0) return @as(Result, uvError(Io.Operation.NetWrite.Error, r));
-        // A write cannot be aborted (libuv uses the buffers until it completes), so this wait is
-        // not a cancelation point. Closing the socket completes it with an error.
+        // libuv uses the buffers until the write completes, so it can't be canceled.
         while (op.status == null) _ = lio.suspendCurrent(.socket, false);
         if (op.status.? != 0) return @as(Result, uvError(Io.Operation.NetWrite.Error, op.status.?));
         return bufs.total;
@@ -872,8 +781,7 @@ pub const Libuv = struct {
         };
     }
 
-    // ---------------------------------------------------------------------------------------
-    // Natively implemented `Io.VTable` functions.
+    // Natively implemented `Io.VTable` functions
 
     pub const native = struct {
         pub fn async(
@@ -1004,7 +912,7 @@ pub const Libuv = struct {
         pub fn recancel(userdata: ?*anyopaque) void {
             const lio = fromUserdata(userdata);
             const fiber = lio.currentFiber();
-            assert(fiber.cancel == .acknowledged); // called `recancel` but was not canceled
+            assert(fiber.cancel == .acknowledged);
             fiber.cancel = .requested;
         }
 
@@ -1052,7 +960,7 @@ pub const Libuv = struct {
         pub fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
             const lio = fromUserdata(userdata);
             const fiber = lio.current orelse {
-                // Not in a task (e.g. setup code on the loop thread): block the thread.
+                // Not in a task: block the thread.
                 return lio.fallback.io().vtable.sleep(lio.fallback.io().userdata, timeout);
             };
             try fiber.checkCancel();
@@ -1091,7 +999,7 @@ pub const Libuv = struct {
 
             const s = try lio.tcpCreate(net.IpAddress.ListenError, addressFamily(address));
             var storage: Io.Threaded.PosixAddress = undefined;
-            // libuv always sets SO_REUSEADDR on POSIX systems; SO_REUSEPORT needs a flag.
+            // libuv always sets SO_REUSEADDR; SO_REUSEPORT needs a flag.
             const flags: c_uint = if (options.reuse_address and builtin.os.tag == .linux) uv.UV_TCP_REUSEPORT else 0;
             var r = uv.uv_tcp_bind(&s.tcp, uvAddress(address, &storage), flags);
             if (r == 0) r = uv.uv_listen(s.stream(), @intCast(options.kernel_backlog), TcpSocket.onConnection);
@@ -1118,7 +1026,6 @@ pub const Libuv = struct {
                     const client = try lio.tcpCreate(net.Server.AcceptError, uv.AF_UNSPEC);
                     const r = uv.uv_accept(s.stream(), client.stream());
                     if (r == uv.UV_EAGAIN) {
-                        // The reported connection is gone (or was already taken).
                         s.pending = 0;
                         lio.tcpClose(client);
                         continue;
@@ -1169,8 +1076,8 @@ pub const Libuv = struct {
             }
             if (options.timeout.toDurationFromNow(lio.io())) |d| startTimer(fiber, d.raw);
 
-            // Canceling or timing out closes the socket; libuv then completes the request with
-            // UV_ECANCELED. Until then `op` must stay alive, and afterwards `s` is gone.
+            // Interrupting closes the socket; `op` must stay alive until libuv reports
+            // UV_ECANCELED, and then `s` is gone.
             var interrupted: ?enum { canceled, timeout } = null;
             var closed = false;
             while (op.status == null) {
@@ -1220,7 +1127,7 @@ pub const Libuv = struct {
             limit: Io.Limit,
         ) net.Stream.Writer.WriteFileError!usize {
             const lio = fromUserdata(userdata);
-            // No zero-copy path for libuv sockets: the writer falls back to read + write.
+            // Makes the writer fall back to read + write.
             if (lio.findSocket(handle) != null) return error.Unimplemented;
             return Forward("netWriteFile").call(userdata, .{ handle, header, file_reader, limit });
         }
@@ -1241,10 +1148,8 @@ pub const Libuv = struct {
         }
     };
 
-    // ---------------------------------------------------------------------------------------
-    // Operations performed by the fallback `Io.Threaded`.
+    // Operations performed by the fallback `Io.Threaded`
 
-    /// Operations that never block for long, run on the calling thread.
     const run_inline = [_][]const u8{
         "crashHandler",         "now",                         "clockResolution",
         "random",               "randomSecure",                "lockStderr",
@@ -1266,9 +1171,8 @@ pub const Libuv = struct {
 
     const Backend = enum {
         run_inline,
-        /// File system operations.
         uv_pool,
-        /// Operations that may block indefinitely; `Io.Threaded`'s pool grows, libuv's does not.
+        /// May block indefinitely: `Io.Threaded`'s pool grows, libuv's does not.
         threaded,
     };
 
@@ -1286,8 +1190,6 @@ pub const Libuv = struct {
         return (E || error{Canceled}) == E;
     }
 
-    /// Generates a `VTable` function that forwards `name` to the fallback `Io.Threaded`,
-    /// either on the calling thread or on one of its workers.
     fn Forward(comptime name: []const u8) type {
         const Fn = @typeInfo(@FieldType(Io.VTable, name)).pointer.child;
         const info = @typeInfo(Fn).@"fn";
@@ -1322,22 +1224,20 @@ pub const Libuv = struct {
                         const f = job.fiber;
                         const fb = l.fallback.io();
                         job.result = @call(.auto, @field(fb.vtable, name), .{fb.userdata} ++ job.args);
-                        // `job` lives on the fiber's stack: it may be gone once the fiber resumes.
+                        // `job` may be gone once the fiber resumes.
                         l.postRemote(f);
                     }
                 };
                 var job: Job = .{ .lio = lio, .fiber = fiber, .args = args };
                 const job_ptr: *Job = &job;
                 fallback.vtable.groupConcurrent(fallback.userdata, &lio.offload_group, @ptrCast(&job_ptr), .of(*Job), Job.run) catch {
-                    // No worker available: perform the operation here, blocking the loop.
+                    // No worker available: block the loop.
                     return @call(.auto, target, .{fallback.userdata} ++ args);
                 };
                 _ = lio.suspendCurrent(.offload, false);
                 return job.result;
             }
 
-            /// Performs the operation on libuv's thread pool. While it is still queued, a
-            /// cancel request removes it from the queue.
             fn callOnUvPool(lio: *Libuv, fiber: *Fiber, args: anytype) R {
                 const Job = struct {
                     req: uv.uv_work_t = undefined,
@@ -1370,8 +1270,8 @@ pub const Libuv = struct {
                 while (job.status == null) {
                     if (lio.suspendCurrent(.offload, cancelable and !cancel_tried) == .canceled) {
                         cancel_tried = true;
-                        // Succeeds only if no thread has started it; otherwise the request stays
-                        // pending for the next cancelation point.
+                        // Fails if already started: the request stays pending for the next
+                        // cancelation point.
                         if (uv.uv_cancel(@ptrCast(&job.req)) != 0) fiber.cancel = .requested;
                     }
                 }

@@ -1,5 +1,3 @@
-//! TCP sockets and DNS lookups of the libuv `Io` (see `libuv.zig`).
-
 const std = @import("std");
 const uv = @import("uv");
 const Io = std.Io;
@@ -9,26 +7,22 @@ const Libuv = @import("libuv.zig").Libuv;
 const Fiber = @import("fiber.zig").Fiber;
 const WaitList = @import("fiber.zig").WaitList;
 
-/// Most buffers passed to one `uv_write`; a larger write is done in parts.
+/// Larger writes are done in parts.
 pub const max_write_buffers = 32;
 
-/// A TCP socket managed by libuv (see `Libuv.findSocket`).
 pub const TcpSocket = struct {
     lio: *Libuv,
     allocator: Allocator,
     tcp: uv.uv_tcp_t = undefined,
     os_handle: net.Socket.Handle = undefined,
-    /// Whether `os_handle` is in `Libuv.sockets`.
     registered: bool = false,
     closing: bool = false,
 
-    /// Listening sockets: connections libuv reported that have not been accepted yet.
     pending: u32 = 0,
-    /// Listening sockets: an error libuv reported instead of a connection.
     listen_status: c_int = 0,
     accept_waiters: WaitList = .{},
 
-    /// The read in progress, if any. Lives on the reading fiber's stack.
+    /// Lives on the reading fiber's stack.
     read_op: ?*ReadOp = null,
 
     pub const ReadOp = struct { fiber: *Fiber, buffer: []u8, result: ?isize = null };
@@ -83,7 +77,7 @@ pub const TcpSocket = struct {
 
     pub fn onRead(handle: [*c]uv.uv_stream_t, nread: isize, _: [*c]const uv.uv_buf_t) callconv(.c) void {
         const s: *TcpSocket = @ptrCast(@alignCast(handle.*.data));
-        if (nread == 0) return; // nothing read (EAGAIN)
+        if (nread == 0) return; // EAGAIN
         const op = s.read_op orelse return;
         s.read_op = null;
         _ = uv.uv_read_stop(handle);
@@ -98,7 +92,6 @@ pub const TcpSocket = struct {
     }
 };
 
-/// Runs `fiber` before the calling libuv callback returns.
 fn resumeNow(fiber: *Fiber) void {
     fiber.lio.wake(fiber, .normal);
     fiber.lio.drain();
@@ -145,7 +138,6 @@ pub fn addressFamily(address: *const net.IpAddress) c_int {
     };
 }
 
-/// Translates a libuv error code into the matching error of `E`, or `error.Unexpected`.
 pub fn uvError(comptime E: type, code: c_int) E {
     const candidates: []const []const u8 = switch (code) {
         uv.UV_ECONNREFUSED => &.{"ConnectionRefused"},

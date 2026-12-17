@@ -1,7 +1,5 @@
-//! Form bodies: typed routes, with and without constraints, and a plain handler reading a form. Run it with
-//! `zig build run-forms`, then:
+//! Form bodies. Run with `zig build run-forms`, then:
 //!   curl localhost:2500/photos -F title=Beach -F "photo=@beach.png;type=image/png"
-//!   curl localhost:2500/photos -F title=Beach -F photo=not-a-file                # 400
 //!   curl localhost:2500/notes -F text=hello -F attachment=@build.zig
 //!   curl localhost:2500/search -d "q=zig+http&page=2"
 

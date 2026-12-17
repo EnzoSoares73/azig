@@ -1,6 +1,3 @@
-//! Error responses: every error a request ends with becomes a `Failure`, which the route's
-//! formatter (`Router.on_error`, `problemJson` by default) turns into the response.
-
 const std = @import("std");
 const http_error = @import("http_error.zig");
 const HttpError = http_error.HttpError;
@@ -8,32 +5,24 @@ const http_response = @import("response.zig");
 const Response = http_response.Response;
 const Request = @import("request.zig").Request;
 
-/// Something wrong with a part of the request, found by an extractor.
 pub const Issue = struct {
     location: []const u8,
     path: []const u8,
     message: []const u8,
 };
 
-/// Why a request failed.
 pub const Failure = struct {
     status: std.http.Status,
-    /// From `response.fail`; null otherwise.
     message: ?[]const u8 = null,
-    /// What validation found; empty otherwise.
     issues: []const Issue = &.{},
-    /// The error the request ended with, for logging. Not meant for the client: a 500 may
-    /// come from any error.
+    /// For logging only: may be any error, so don't send it to the client.
     err: anyerror,
 };
 
-/// Fills in the response for a failure. `request` is null when the server answers before
-/// one has been parsed (a malformed request, a timeout, ...). The response starts with the
-/// failure's status and the headers set so far, without a body.
+/// `request` is null when the failure happened before one was parsed.
 pub const Formatter = *const fn (failure: Failure, request: ?*const Request, response: *Response) anyerror!void;
 
-/// The default formatter: an `application/problem+json` body (RFC 9457), with the issues in
-/// `errors`: `{"title":"Bad Request","status":400,"detail":"...","errors":[...]}`.
+/// `application/problem+json` (RFC 9457).
 pub fn problemJson(failure: Failure, _: ?*const Request, response: *Response) !void {
     const code = @backingInt(failure.status);
     const body: struct {
@@ -55,8 +44,6 @@ pub fn problemJson(failure: Failure, _: ?*const Request, response: *Response) !v
 
 pub const statusOf = http_error.statusOf;
 
-/// The failure `err` stands for: an `HttpError`'s status, or a 500, with what `response.fail`
-/// or validation recorded for that error.
 pub fn of(response: *Response, err: anyerror) Failure {
     const mapped = http_error.toHttpError(err, HttpError.InternalServerError);
     var failure: Failure = .{ .status = statusOf(mapped), .err = err };
@@ -69,8 +56,6 @@ pub fn of(response: *Response, err: anyerror) Failure {
     return failure;
 }
 
-/// Replaces the response with `format`'s answer to `failure`, or with the bare status when
-/// `format` fails.
 pub fn respond(format: Formatter, failure: Failure, request: ?*const Request, response: *Response) void {
     http_response.setResponseError(response, failure.status);
     formatInto(format, failure, request, response) catch {
@@ -114,7 +99,6 @@ test "of maps errors to statuses and keeps what fail recorded for the same error
     const failure = of(response, error.Conflict);
     try testing.expectEqual(.conflict, failure.status);
     try testing.expectEqualStrings("taken", failure.message.?);
-    // Another error replaced it on the way up: the message was about the first one.
     try testing.expectEqual(@as(?[]const u8, null), of(response, error.Forbidden).message);
 }
 

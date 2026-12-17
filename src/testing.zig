@@ -1,5 +1,4 @@
-//! Tests handlers, middlewares and routers without a server: requests go through the router as
-//! they would in one, but over no socket.
+//! Tests handlers, middlewares and routers without a server or sockets.
 
 const std = @import("std");
 const Contexts = @import("azig.zig").Contexts;
@@ -23,23 +22,22 @@ pub const RequestOptions = struct {
     body: ?[]const u8 = null,
 };
 
-/// What the client would receive. Valid until the `Client`'s `deinit`.
+/// Valid until the `Client`'s `deinit`.
 pub const Response = struct {
     status: std.http.Status,
     headers: View,
-    /// Empty when there is none.
     body: []const u8,
-    /// The error the request failed with, which a client never sees: what is behind a 500.
+    /// The error behind the response, which a client never sees.
     err: ?anyerror,
     arena: std.mem.Allocator,
 
-    /// The body parsed as JSON into a plain type. Fields `T` does not have are ignored.
+    /// Ignores fields `T` does not have.
     pub fn json(self: Response, comptime T: type) !T {
         return std.json.parseFromSliceLeaky(T, self.arena, self.body, .{ .ignore_unknown_fields = true });
     }
 };
 
-/// Sends requests to a router, for tests only. `contexts` are the server's:
+/// Handlers run on `std.testing.io`, one request at a time. Timeouts and jobs do not run.
 ///
 /// ```
 /// var client: azig.testing.Client(.{}) = .init(std.testing.allocator, router, .{});
@@ -47,8 +45,6 @@ pub const Response = struct {
 /// const response = try client.request(.GET, "/users/7", .{});
 /// try std.testing.expectEqual(.ok, response.status);
 /// ```
-///
-/// Handlers run on `std.testing.io`, one request at a time. Timeouts and jobs do not.
 pub fn Client(comptime contexts: Contexts) type {
     const Injected = contexts.Injected;
     const RequestContext = contexts.RequestContext;
@@ -81,15 +77,13 @@ pub fn Client(comptime contexts: Contexts) type {
             };
         }
 
-        /// Frees every response.
         pub fn deinit(self: *Self) void {
             self.arena.deinit();
             self.* = undefined;
         }
 
-        /// `target` is a path with an optional query, percent-encoded, like `/search?q=a%20b`.
-        /// `Host` and `Content-Length` are added unless given. Errors are about the request being
-        /// impossible to send; a handler's error is in the response, like for any client.
+        /// `target` must be percent-encoded. `Host` and `Content-Length` are added unless given. A
+        /// handler's error is in the response, not returned.
         pub fn request(self: *Self, method: std.http.Method, target: []const u8, options: RequestOptions) !Response {
             const arena = self.arena.allocator();
             const raw = try writeHead(arena, method, target, options);
@@ -120,7 +114,6 @@ pub fn Client(comptime contexts: Contexts) type {
             };
         }
 
-        /// `request` with `value` as its JSON body, and its `Content-Type` unless given.
         pub fn requestJson(self: *Self, method: std.http.Method, target: []const u8, value: anytype, options: struct { headers: []const Header = &.{} }) !Response {
             const arena = self.arena.allocator();
             const body = try std.json.Stringify.valueAlloc(arena, value, .{});

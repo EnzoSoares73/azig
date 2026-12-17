@@ -10,19 +10,14 @@ const cookie = @import("cookie.zig");
 
 pub const Response = struct {
     status: std.http.Status = .ok,
-    /// Must stay valid and unchanged until the response has been sent, which may be after other
-    /// requests have run: large bodies are sent without being copied.
+    /// Must stay valid until the response has been sent: large bodies are not copied.
     body: ?[]const u8 = null,
-    /// Read-only: set them with `addHeader` and `setHeader`. Names are matched
-    /// case-insensitively.
+    /// Read-only: use `addHeader` and `setHeader`.
     headers: View = .{ .eql = std.ascii.eqlIgnoreCase },
 
     pub const Error = error{InvalidHeader} || mem.Allocator.Error;
 
-    /// Returns error.InvalidHeader if the name is not a valid token or the value contains
-    /// CR, LF or NUL, which would allow header injection, and for `Content-Length` and
-    /// `Transfer-Encoding`, which the server sets from the body. Repeated names are all sent
-    /// (e.g. several `Set-Cookie`); use `setHeader` to replace a value.
+    /// Repeated names are all sent. `Content-Length` and `Transfer-Encoding` are set by the server.
     pub fn addHeader(self: *Response, name: []const u8, value: []const u8) Error!void {
         try validateHeader(name, value);
         const slot = slotOf(self);
@@ -30,7 +25,6 @@ pub const Response = struct {
         try slot.headers.append(name, value);
     }
 
-    /// Like `addHeader`, but replaces every previous value of `name`.
     pub fn setHeader(self: *Response, name: []const u8, value: []const u8) Error!void {
         try validateHeader(name, value);
         const slot = slotOf(self);
@@ -40,15 +34,10 @@ pub const Response = struct {
 
     pub const CookieError = cookie.Error || Error;
 
-    /// Returns error.InvalidCookie if the name is not a token, the value has bytes RFC 6265
-    /// doesn't allow, or an attribute the options need (or the `__Secure-`/`__Host-` name
-    /// prefixes need) is missing, and error.CookieTooLarge if browsers would drop it.
     pub fn setCookie(self: *Response, name: []const u8, value: []const u8, opts: cookie.Options) CookieError!void {
         try self.addHeader("Set-Cookie", try cookie.format(arenaAllocator(self), name, value, opts));
     }
 
-    /// Like `setCookie`, but `value` may hold any bytes and is signed with `signer`; `io` gives
-    /// the time its `max_age` is counted from.
     pub fn setSignedCookie(self: *Response, io: std.Io, signer: cookie.Signer, name: []const u8, value: []const u8, opts: cookie.Options) CookieError!void {
         const now = std.Io.Clock.real.now(io).toSeconds();
         try self.addHeader("Set-Cookie", try cookie.formatSigned(arenaAllocator(self), signer, now, name, value, opts));
@@ -65,16 +54,13 @@ pub const Response = struct {
         self.body = try std.fmt.allocPrint(arenaAllocator(self), format, args);
     }
 
-    /// Fails the request with `err`'s status, and `message` for the error formatter to send
-    /// (see `Router.on_error`). Return what it returns:
-    /// `return response.fail(error.BadRequest, "{s} is too short", .{name});`
+    /// Usage: `return response.fail(error.BadRequest, "{s} is too short", .{name});`
     pub fn fail(self: *Response, err: HttpError, comptime format: []const u8, args: anytype) HttpError {
         const message = std.fmt.allocPrint(arenaAllocator(self), format, args) catch null;
         return recordFailure(self, .{ .err = err, .message = message });
     }
 };
 
-/// A pooled response, with the storage behind its read-only fields.
 pub const Slot = struct {
     response: Response = .{},
     headers: Fields,
@@ -82,7 +68,6 @@ pub const Slot = struct {
     failure: ?FailureDetail = null,
 };
 
-/// What `fail` or validation recorded about the error the request is failing with.
 pub const FailureDetail = struct {
     err: HttpError,
     message: ?[]const u8 = null,
@@ -98,8 +83,7 @@ pub fn slotOf(self: *Response) *Slot {
     return @fieldParentPtr("response", self);
 }
 
-/// The request's arena, freed once the response has been sent. Handlers take it as a
-/// `std.mem.Allocator` parameter.
+/// Freed once the response has been sent.
 pub fn arenaAllocator(self: *Response) mem.Allocator {
     return slotOf(self).arena.allocator();
 }
@@ -113,7 +97,6 @@ pub fn init(allocator: mem.Allocator) Slot {
     };
 }
 
-/// Prepares the response for the next request, keeping some of its memory.
 pub fn reset(slot: *Slot) void {
     slot.headers.reset();
     _ = slot.arena.reset(.{ .retain_with_limit = retained_arena_bytes });
@@ -127,7 +110,6 @@ pub fn deinit(slot: *Slot) void {
     slot.* = undefined;
 }
 
-/// A body without a `Content-Type` is sent as `text/plain`.
 pub fn setDefaultContentType(self: *Response) mem.Allocator.Error!void {
     if (self.body == null or self.headers.get("Content-Type") != null) return;
     const slot = slotOf(self);
@@ -135,7 +117,6 @@ pub fn setDefaultContentType(self: *Response) mem.Allocator.Error!void {
     try slot.headers.append("Content-Type", "text/plain");
 }
 
-/// Removes every header, for a response replaced as a whole.
 pub fn clearHeaders(self: *Response) void {
     const slot = slotOf(self);
     slot.headers.clear();
@@ -152,9 +133,7 @@ fn validateHeader(name: []const u8, value: []const u8) Response.Error!void {
     }
 }
 
-/// Serializes the response into `out`, replacing its contents. `out`'s existing
-/// capacity is reused, so a buffer kept across responses only allocates when it grows.
-/// On error `out` is left empty (its capacity is kept).
+/// Replaces the contents of `out`, reusing its capacity. `out` is left empty on error.
 pub fn serializeInto(self: *Response, allocator: mem.Allocator, out: *std.ArrayList(u8), send_body: bool) mem.Allocator.Error!void {
     out.clearRetainingCapacity();
     errdefer out.clearRetainingCapacity();
@@ -170,11 +149,9 @@ pub fn serializeInto(self: *Response, allocator: mem.Allocator, out: *std.ArrayL
 
     const body = self.body orelse "";
     const content_length = digits[0..std.fmt.printInt(&digits, body.len, 10, .lower, .{})];
-    // Together with the body, so that a large one grows the buffer only once.
     try appendParts(out, allocator, &.{ "Content-Length: ", content_length, "\r\n\r\n", if (send_body) body else "" });
 }
 
-/// Appends every part, growing `out` at most once.
 inline fn appendParts(out: *std.ArrayList(u8), allocator: mem.Allocator, parts: []const []const u8) mem.Allocator.Error!void {
     var len: usize = 0;
     for (parts) |part| len += part.len;
@@ -186,7 +163,6 @@ fn reasonPhrase(status: std.http.Status) []const u8 {
     return status.phrase() orelse "Unknown";
 }
 
-/// Drops the body, and its `Content-Type`, keeping the other headers.
 pub fn setResponseError(self: *Response, status: std.http.Status) void {
     const slot = slotOf(self);
     slot.headers.remove("Content-Type");
@@ -326,7 +302,6 @@ test "Response serializeInto leaves the buffer empty when out of memory" {
     try serializeInto(response, testing.allocator, &out, true);
     const capacity = out.capacity;
 
-    // The head fits, the body does not.
     const body = try testing.allocator.alloc(u8, capacity);
     defer testing.allocator.free(body);
     @memset(body, 'A');

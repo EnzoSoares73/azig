@@ -11,7 +11,6 @@ pub const default_task_stack_size: usize = 256 * 1024;
 pub const default_max_connections: u32 = 1024;
 pub const default_stall_threshold: std.Io.Duration = .fromMilliseconds(100);
 pub const suggested_buffer_size: usize = 65536;
-/// Minimum free space handed to libuv for each read, straight into the connection's read buffer.
 pub const read_chunk_size: usize = 4096;
 
 pub const supported_versions = [_][]const u8{"HTTP/1.1"};

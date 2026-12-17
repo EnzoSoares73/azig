@@ -1,5 +1,4 @@
-//! Long computations without blocking the other requests: yielding to the event loop, and
-//! moving work to the offload pool. Run it with `zig build run-offload`, then:
+//! Long computations without blocking other requests. Run with `zig build run-offload`, then:
 //!   curl localhost:2500/checksum --data-binary @build.zig
 //!   curl "localhost:2500/primes?below=5000000"
 //!   curl localhost:2500/blocking
@@ -22,7 +21,6 @@ pub fn main(init: std.process.Init) !void {
     try azig.Server(.{}).run(init.gpa, router, .{});
 }
 
-/// Stays on the event loop, but lets it serve other requests every 64 KiB.
 fn checksum(io: std.Io, request: *azig.Request, response: *azig.Response) !void {
     var sum: u64 = 0;
     for (request.body orelse "", 0..) |byte, i| {
@@ -32,7 +30,6 @@ fn checksum(io: std.Io, request: *azig.Request, response: *azig.Response) !void 
     try response.print("{d}", .{sum});
 }
 
-/// Moves only the CPU-heavy part to the offload pool.
 fn primes(io: std.Io, query: azig.Query(Below), response: *azig.Response) !void {
     const count = try azig.offload(io, countPrimes, .{query.below orelse 100_000});
     try response.print("{d}", .{count});
@@ -51,7 +48,7 @@ fn countPrimes(below: u64) u64 {
     return count;
 }
 
-/// Runs on a pool thread, with a `std.Io.Threaded`: blocking here does not hold up the loop.
+/// Runs on a pool thread, so blocking is fine.
 fn blocking(io: std.Io, response: *azig.Response) !void {
     try std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(500) }, io);
     response.body = "done";

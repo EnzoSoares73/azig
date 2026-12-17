@@ -11,7 +11,7 @@ pub const urlencoded_type = "application/x-www-form-urlencoded";
 
 pub const Options = multipart.Limits;
 
-/// `filename` and `content_type` come from the client: never use `filename` as a path as is.
+/// Never use `filename` as a path: it comes from the client.
 pub const File = struct {
     name: []const u8,
     filename: []const u8,

@@ -87,7 +87,6 @@ pub fn statusOf(err: HttpError) std.http.Status {
 }
 
 pub fn toHttpError(err: anyerror, default_err: HttpError) HttpError {
-    // Compares error values, not names: unrolled at comptime over HttpError.
     inline for (@typeInfo(HttpError).error_set.error_names.?) |name| {
         if (err == @field(anyerror, name)) {
             return @field(HttpError, name);

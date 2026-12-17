@@ -12,11 +12,10 @@ pub const CorsOptions = struct {
     /// null echoes the requested headers back.
     allow_headers: ?[]const []const u8 = null,
     expose_headers: []const []const u8 = &.{},
-    /// Sent in whole seconds, rounded up.
     max_age: ?std.Io.Duration = null,
 };
 
-/// This should be the first middleware
+/// This should be the first middleware.
 pub fn CorsMiddleware(comptime opts: CorsOptions) Next.Fn {
     const Cors = struct {
         const wildcard = for (opts.origins) |o| {

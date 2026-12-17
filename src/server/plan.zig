@@ -5,7 +5,6 @@ const logger = std.log.scoped(.server);
 
 pub const Mode = enum { threads, processes, worker_process };
 
-/// How many processes and threads a server runs on.
 pub const Plan = struct {
     mode: Mode,
     processes: usize,

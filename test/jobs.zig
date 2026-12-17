@@ -1,11 +1,8 @@
-//! End-to-end tests of user-defined jobs on a running server.
-
 const std = @import("std");
 const testing = std.testing;
 const azig = @import("azig");
 const support = @import("support.zig");
 
-/// The threads a job ran on.
 const Runs = struct {
     ids: [512]std.Thread.Id = undefined,
     len: std.atomic.Value(usize) = .init(0),
@@ -15,7 +12,6 @@ const Runs = struct {
         if (i < runs.ids.len) runs.ids[i] = std.Thread.getCurrentId();
     }
 
-    /// Only once the server has stopped.
     fn threads(runs: *const Runs) []const std.Thread.Id {
         return runs.ids[0..@min(runs.len.raw, runs.ids.len)];
     }
@@ -79,7 +75,6 @@ test "jobs run on the event loops their scope names, and stop with the server" {
     try testing.expectEqual(@as(usize, 2), loop_runs.distinct());
     try testing.expectEqual(@as(usize, 1), process_runs.distinct());
     try testing.expectEqual(@as(usize, 1), server_runs.distinct());
-    // One process: its first loop is also the server's.
     try testing.expectEqual(process_runs.threads()[0], server_runs.threads()[0]);
     try testing.expect(canceled.load(.monotonic));
 }

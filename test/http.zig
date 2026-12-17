@@ -1,5 +1,3 @@
-//! End-to-end tests of HTTP handling: parsing, keep-alive and pipelining, timeouts and limits.
-
 const std = @import("std");
 const mem = std.mem;
 const testing = std.testing;
@@ -16,9 +14,8 @@ const localUri = support.localUri;
 const raw_client = support.raw_client;
 const echoPathAndBody = support.echoPathAndBody;
 
-/// The server's limits these tests probe; they mirror `src/constants.zig`.
+/// These mirror `src/constants.zig`.
 const read_chunk_size: usize = 4096;
-/// `suggested_buffer_size`.
 const max_head_size: usize = 65536;
 
 test "start returns an error when the port is already in use" {
@@ -180,8 +177,7 @@ test "testing server" {
         try testing.expectEqual(std.http.Status.ok, req.status);
     }
 
-    // Moves the read buffer after the head is parsed (slices must be rebased), then reuses a
-    // write buffer grown past its retained limit.
+    // Moves the read buffer after the head is parsed, then reuses an oversized write buffer.
     {
         const payload = try allocator.alloc(u8, 200_000);
         defer allocator.free(payload);
@@ -289,8 +285,7 @@ test "should handle mid-request timeout gracefully, where afterProcess is called
 
     const onResponse = struct {
         fn onResponse(io: std.Io, _: *Request, _: *Response) !void {
-            // Just past the 100 ms timeout, so the handler ends around when the 408 closes the
-            // connection (afterProcess may run before the close callbacks). Shielded from the cancel.
+            // Just past the 100 ms timeout, to end around when the 408 closes the connection.
             const old = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(old);
             std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(110) }, io) catch unreachable;
@@ -394,7 +389,7 @@ test "pipelined requests split across reads, including a large body, are answere
     const stream = try raw_client.connect(port);
     defer stream.close(raw_client.io);
 
-    // Several read chunks, so the read buffer grows (and may move) after the head is parsed.
+    // Several read chunks, so the buffer may move after the head is parsed.
     const large_body = try allocator.alloc(u8, 5 * read_chunk_size + 123);
     defer allocator.free(large_body);
     for (large_body, 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 26));
@@ -428,7 +423,6 @@ test "pipelined requests split across reads, including a large body, are answere
 
 const large_body_size = 4 * 1024 * 1024;
 
-/// "/echo" answers with the request's own bytes, anything else with the arena's.
 fn largeBody(arena: mem.Allocator, request: *Request, response: *Response) !void {
     if (mem.eql(u8, request.path, "/echo")) {
         response.body = request.body;
@@ -473,7 +467,6 @@ test "large bodies are sent intact to a slow reader, with pipelined requests aft
     const stream = try raw_client.connect(running.port);
     defer stream.close(raw_client.io);
     try raw_client.send(stream, requests.items);
-    // Lets the socket buffers fill up, so writes stay in flight.
     raw_client.sleep(100);
 
     const received = try raw_client.receiveAll(stream, allocator);
@@ -520,10 +513,9 @@ test "bytes sent after an inactivity timeout are ignored and the server keeps se
 
         try raw_client.send(stream, "GET /slow HTTP/1.1\r\nHost: loc");
         raw_client.sleep(150);
-        // Arrives after the timeout and must be ignored; the send fails if already closed.
         raw_client.send(stream, "alhost\r\n\r\nGET /late HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {};
 
-        // The server closed with unread bytes, so a reset may lose the 408 client-side.
+        // A reset may lose the 408 client-side.
         const received = raw_client.receiveAll(stream, allocator) catch try allocator.dupe(u8, "");
         defer allocator.free(received);
         if (received.len > 0) {
@@ -597,7 +589,6 @@ test "connections past max_connections get a 503 and the slot is reused once fre
         try testing.expectEqualStrings("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/problem+json\r\nContent-Length: 44\r\n\r\n{\"title\":\"Service Unavailable\",\"status\":503}", received);
     }
 
-    // Retried until the server has seen the first connection close.
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         const stream = try raw_client.connect(port);
@@ -691,7 +682,6 @@ test "a chunked body and the head after it, arriving in pieces, are read whole" 
 
     const stream = try raw_client.connect(running.port);
     defer stream.close(raw_client.io);
-    // The last pieces split the last chunk and the next request's head.
     const len = request.items.len;
     var sent: usize = 0;
     for ([_]usize{ 30, 100, 70_001, 150_000, len - 62, len - 59, len - 30, len - 1, len }) |end| {
@@ -726,7 +716,7 @@ test "a rejected request's body is drained, so the error response is not lost to
 
     const stream = try raw_client.connect(running.port);
     defer stream.close(raw_client.io);
-    // The body is still sent: closing with it unread would reset and could lose the 413.
+    // Closing with it unread would reset and could lose the 413.
     try raw_client.send(stream, std.fmt.comptimePrint("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{256 * 1024}));
     try raw_client.send(stream, body);
 
@@ -779,7 +769,6 @@ test "a route's max_payload_size replaces the server's, larger or smaller" {
         .{ chunkedPost("/uploads/big", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), "HTTP/1.1 413" },
         .{ post("/uploads/tiny", "12345"), "HTTP/1.1 413" },
         .{ post("/uploads/tiny", "1234"), "HTTP/1.1 200" },
-        // Paths without a route keep the server's limit.
         .{ post("/uploads/nope", forty), "HTTP/1.1 413" },
     };
     for (cases) |case| {

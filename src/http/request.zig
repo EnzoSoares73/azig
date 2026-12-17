@@ -15,34 +15,24 @@ pub const Request = struct {
     method: std.http.Method,
     path: []const u8,
     version: []const u8,
-    /// Read-only. Names are matched case-insensitively.
     headers: View = .{ .eql = http_header.eqlCanonical },
-    /// Read-only, percent-decoded.
     query_params: View = .{},
-    /// Read-only.
     path_params: View = .{},
     body: ?[]const u8 = null,
-    /// The body's media type without parameters, set when the route has `consumes`.
     content_type: ?[]const u8 = null,
-    /// The request's arena, freed once the response has been sent. Set before any handler or
-    /// middleware runs.
+    /// Freed once the response has been sent.
     arena: mem.Allocator = undefined,
 
-    /// The first value of a cookie. Names are case-sensitive.
     pub fn getCookie(self: *const Request, name: []const u8) ?[]const u8 {
         var it = self.getCookies(name);
         return it.next();
     }
 
-    /// Every value of a cookie, in order: browsers send one per path and domain it was set for,
-    /// the most specific path first.
     pub fn getCookies(self: *const Request, name: []const u8) cookie.Iterator {
         return .{ .headers = self.headers.getAll("Cookie"), .name = name };
     }
 
-    /// The first value of a cookie that `signer` signed and that hasn't expired, decoded into
-    /// the request's arena. Every value is tried, so a cookie planted with the same name (by a subdomain, for
-    /// instance) can't hide the real one.
+    /// Tries every value, so a planted cookie with the same name can't hide the real one.
     pub fn getSignedCookie(self: *const Request, io: std.Io, signer: cookie.Signer, name: []const u8) mem.Allocator.Error!?[]const u8 {
         const now = std.Io.Clock.real.now(io).toSeconds();
         var it = self.getCookies(name);
@@ -52,7 +42,6 @@ pub const Request = struct {
         return null;
     }
 
-    /// The body as a form, allocated in the request's arena.
     pub fn parseForm(self: *const Request, options: form.Options) (HttpError || mem.Allocator.Error)!form.FormData {
         const body = self.body orelse return .empty(self.arena);
         if (body.len == 0) return .empty(self.arena);
@@ -65,13 +54,11 @@ pub const Request = struct {
     }
 };
 
-/// A pooled request, with the storage behind its read-only fields.
 pub const Slot = struct {
     request: Request = .{ .method = undefined, .path = undefined, .version = undefined },
     headers: Fields,
     query_params: Fields,
     path_params: Params = .{},
-    /// How far `bodyLength` has read a chunked body.
     chunks: ChunkReader = .{},
 };
 
@@ -100,7 +87,6 @@ pub fn deinit(slot: *Slot) void {
     slot.* = undefined;
 }
 
-/// Points the request's read-only lists at their storage again, after it changed.
 pub fn syncFields(self: *Request) void {
     const slot = slotOf(self);
     self.headers = slot.headers.view();
@@ -110,7 +96,7 @@ pub fn syncFields(self: *Request) void {
 
 pub fn bodyContentType(self: *const Request) HttpError![]const u8 {
     var values = self.headers.getAll("Content-Type");
-    // RFC 9110 §8.3: a body without a type may be treated as application/octet-stream.
+    // RFC 9110 §8.3.
     const value = values.next() orelse return "application/octet-stream";
     while (values.next()) |other| {
         if (!ascii.eqlIgnoreCase(mem.trim(u8, other, " \t"), mem.trim(u8, value, " \t")))
@@ -119,8 +105,7 @@ pub fn bodyContentType(self: *const Request) HttpError![]const u8 {
     return value;
 }
 
-/// Decodes a chunked body in place. `self.body` must hold exactly one complete chunked
-/// message (as delimited by `bodyLength`); anything after the last chunk is an error.
+/// Decodes in place. `self.body` must hold exactly one complete chunked message.
 pub fn parseChunkedBody(self: *Request) !void {
     const body = self.body orelse return;
     const out = @constCast(body);
@@ -136,23 +121,20 @@ pub fn parseChunkedBody(self: *Request) !void {
             break;
         }
 
-        // cursor <= chunk.start, so the copy never overwrites framing that is still unread.
         std.mem.copyForwards(u8, out[cursor..], body[chunk.start..][0..chunk.len]);
         cursor += chunk.len;
     }
     self.body = body[0..cursor];
 }
 
-/// Returns how many of the bytes following the request head belong to this request's
-/// body (for a chunked body, including its framing), or null if `data` does not hold the
-/// whole body yet. Bytes after that belong to the next (pipelined) request. After null, call it
-/// again with more of the same body; a chunked one continues where it stopped.
+/// How many bytes of `data` belong to this request's body, null if it is still incomplete. Can be
+/// called again with more of the same body.
 pub fn bodyLength(self: *Request, data: []const u8) !?usize {
     const content_length_header = self.headers.get("Content-Length");
     const transfer_encoding_header = self.headers.get("Transfer-Encoding");
 
     if (transfer_encoding_header) |transfer_encoding| {
-        // A request must not have both (RFC 9112 §6.3); accepting it enables request smuggling.
+        // Accepting both enables request smuggling (RFC 9112 §6.3).
         if (content_length_header != null) {
             return HttpError.BadRequest;
         }
@@ -181,27 +163,19 @@ pub fn bodyLength(self: *Request, data: []const u8) !?usize {
 }
 
 const Chunk = struct {
-    /// Offset of the chunk data.
     start: usize,
-    /// Length of the chunk data; 0 for the last chunk.
     len: usize,
-    /// Offset right after this chunk. For the last chunk, the end of the message
-    /// (after the trailer section, which is ignored).
+    /// For the last chunk, the end of the trailer section.
     next: usize,
 };
 
-/// Walks the chunks of a body that may still be arriving. `next` can be called again with more of
-/// the same body: it continues where it stopped, so slow or tiny chunks are not parsed repeatedly.
+/// Resumable: `next` continues where it stopped once more data arrives.
 const ChunkReader = struct {
-    /// Offset of the chunk being read.
     pos: usize = 0,
-    /// Its size line, once complete.
     line: ?struct { size: usize, end: usize } = null,
     /// The line or trailer section being read has no end before this offset.
     searched: usize = 0,
 
-    /// The next chunk, or null if `data` doesn't hold all of it yet. Not to be called after the
-    /// last chunk.
     fn next(self: *ChunkReader, data: []const u8) !?Chunk {
         if (self.line == null) {
             // The "\r" may have been the last byte searched.
@@ -216,7 +190,6 @@ const ChunkReader = struct {
         const start = self.line.?.end;
 
         if (size == 0) {
-            // Last chunk: an optional trailer section, then an empty line.
             if (data.len < start + 2) return null;
             if (mem.eql(u8, data[start .. start + 2], "\r\n")) {
                 return .{ .start = start, .len = 0, .next = start + 2 };
@@ -241,21 +214,18 @@ const ChunkReader = struct {
 
 fn parseChunkSize(line: []const u8) !usize {
     var size_str = line;
-    // Chunk extensions (";name=value") are allowed and ignored.
     if (mem.findScalar(u8, size_str, ';')) |extension_start| {
         size_str = mem.trim(u8, size_str[0..extension_start], " \t");
     }
     if (size_str.len == 0) return error.InvalidCharacter;
-    // std.fmt.parseInt also accepts signs and underscores, which are not valid here.
+    // parseInt also accepts signs and underscores.
     for (size_str) |c| {
         if (!ascii.isHex(c)) return error.InvalidCharacter;
     }
     return std.fmt.parseInt(usize, size_str, 16);
 }
 
-/// Returns the length of the request head (request line + headers + the empty line),
-/// or null if the head is not complete yet. The first `searched` bytes are known not to hold a
-/// complete head.
+/// null if the head is incomplete. The first `searched` bytes are known not to complete it.
 pub fn headLength(data: []const u8, searched: usize) ?usize {
     var pos: usize = @max(3, searched);
     while (mem.findScalarPos(u8, data, pos, '\n')) |lf| {
@@ -276,7 +246,6 @@ pub fn parseRequest(self: *Request, request_raw: []u8) !void {
     }
 }
 
-/// Returns the offset of the first header line.
 fn parseRequestLine(self: *Request, request_raw: []u8) !usize {
     const method_end = mem.findScalar(u8, request_raw, ' ') orelse return HttpError.BadRequest;
     self.method = std.meta.stringToEnum(std.http.Method, request_raw[0..method_end]) orelse return HttpError.MethodNotAllowed;
@@ -296,7 +265,6 @@ fn parseRequestLine(self: *Request, request_raw: []u8) !usize {
     return version_end + 2;
 }
 
-/// Splits the target into path and query parameters, percent-decoding both in place.
 fn parseTarget(self: *Request, target: []u8) !void {
     const query_start = mem.findScalar(u8, target, '?') orelse target.len;
     self.path = try percentDecode(target[0..query_start], .path);
@@ -320,7 +288,6 @@ fn percentDecode(buf: []u8, comptime mode: percent.Mode) HttpError![]u8 {
     return percent.decode(buf, buf, mode) catch HttpError.BadRequest;
 }
 
-/// Parses the header lines from `start` up to the empty line; returns the offset after it.
 fn parseHeaders(self: *Request, request_raw: []u8, start: usize) !usize {
     var i = start;
     var has_host_header = false;
@@ -336,8 +303,7 @@ fn parseHeaders(self: *Request, request_raw: []u8, start: usize) !usize {
         }
         const colon_pos = mem.findScalar(u8, request_raw[i..line_end], ':') orelse return HttpError.BadRequest;
 
-        // No trimming of the name: whitespace before the colon must be rejected
-        // (RFC 9112 §5.1), otherwise proxies and this server may disagree on the headers.
+        // Not trimmed: whitespace before the colon must be rejected (RFC 9112 §5.1).
         const key = request_raw[i .. i + colon_pos];
         if (!http_header.isValidName(key)) {
             return HttpError.BadRequest;
@@ -346,8 +312,7 @@ fn parseHeaders(self: *Request, request_raw: []u8, start: usize) !usize {
 
         http_header.canonicalize(key);
 
-        // These decide how the request is routed and framed, so a repeated value is
-        // ambiguous (and a request smuggling vector).
+        // Repeating these is a request smuggling vector.
         const headers = &slotOf(self).headers;
         if (isSingletonHeader(key) and headers.get(key) != null) {
             return HttpError.BadRequest;
@@ -373,7 +338,6 @@ fn isSingletonHeader(name: []const u8) bool {
         std.mem.eql(u8, name, "Transfer-Encoding");
 }
 
-/// `name[:port]` or `[ipv6][:port]`.
 fn isValidHost(host: []const u8) bool {
     const is_ipv6 = mem.startsWith(u8, host, "[");
     const name_len = if (is_ipv6)
@@ -387,14 +351,13 @@ fn isValidHost(host: []const u8) bool {
     if (is_ipv6) {
         _ = std.Io.net.IpAddress.parseLiteral(name) catch return false;
     } else {
-        // Covers IPv4 addresses too.
         std.Io.net.HostName.validate(name) catch return false;
     }
     return true;
 }
 
 fn isValidPort(port: []const u8) bool {
-    // std.fmt.parseInt also accepts signs and underscores, which are not valid here.
+    // parseInt also accepts signs and underscores.
     for (port) |c| {
         if (!ascii.isDigit(c)) return false;
     }

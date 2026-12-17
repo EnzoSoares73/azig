@@ -1,4 +1,4 @@
-//! Unit test root: every source file must be listed here. End-to-end tests are in `test/`.
+//! Every source file must be listed here. End-to-end tests are in `test/`.
 
 const std = @import("std");
 

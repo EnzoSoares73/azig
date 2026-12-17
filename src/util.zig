@@ -10,7 +10,6 @@ pub fn comptimeJoin(comptime list: anytype, comptime separator: []const u8) []co
     };
 }
 
-/// The index of the first field of type `T` in the tuple `Tuple`.
 pub fn fieldIndexOfType(comptime Tuple: type, comptime T: type) ?usize {
     return std.mem.findScalar(type, @typeInfo(Tuple).@"struct".field_types, T);
 }
@@ -23,13 +22,12 @@ pub fn shrinkOrClear(list: anytype, allocator: std.mem.Allocator, max_capacity: 
     }
 }
 
-/// `d` in whole milliseconds, for libuv. Rounds up, so a short duration never becomes 0; negative
-/// ones are 0. Capped so that adding it to a loop's time cannot overflow.
+/// Rounds up; negative durations are 0. Capped so adding it to a loop's time can't overflow.
 pub fn milliseconds(d: std.Io.Duration) u64 {
     return wholeUnits(d, std.time.ns_per_ms, std.math.maxInt(i64));
 }
 
-/// Like `milliseconds`, for `Max-Age` attributes and headers.
+/// Rounds up, for `Max-Age`.
 pub fn seconds(d: std.Io.Duration) u32 {
     return @intCast(wholeUnits(d, std.time.ns_per_s, std.math.maxInt(u32)));
 }
@@ -39,7 +37,7 @@ fn wholeUnits(d: std.Io.Duration, unit: i96, max: i96) u64 {
     return @intCast(@min(@divCeil(d.nanoseconds, unit), max));
 }
 
-/// Logs a failed libuv call (as a warning: the caller decides how serious it is), returns `err`.
+/// Logs a failed libuv call and returns `err`.
 pub fn uvCheck(result: c_int, comptime action: []const u8, err: anytype) @TypeOf(err)!void {
     if (result < 0) {
         logger.warn("Failed to " ++ action ++ ": {s}", .{uv.uv_strerror(result)});

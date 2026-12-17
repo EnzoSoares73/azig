@@ -1,7 +1,6 @@
 const std = @import("std");
 const ascii = std.ascii;
 
-/// A header name must be a non-empty token (RFC 9110 §5.1).
 pub fn isValidName(name: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |c| {
@@ -10,8 +9,7 @@ pub fn isValidName(name: []const u8) bool {
     return true;
 }
 
-/// A header value must not contain CR, LF or NUL (RFC 9110 §5.5). Allowing them would let
-/// a value end the header line early and inject headers, or even a body, into a response.
+/// CR, LF and NUL would allow header injection (RFC 9110 §5.5).
 pub fn isValidValue(value: []const u8) bool {
     for (value) |c| {
         if (c == '\r' or c == '\n' or c == 0) return false;
@@ -26,13 +24,11 @@ pub fn isTokenChar(c: u8) bool {
     };
 }
 
-/// Rewrites a header name in canonical form: `content-type` becomes `Content-Type`.
 pub fn canonicalize(name: []u8) void {
     var casing: Casing = .{};
     for (name) |*c| c.* = casing.next(c.*);
 }
 
-/// Whether `name`, in canonical form, is `other` once canonicalized.
 pub fn eqlCanonical(name: []const u8, other: []const u8) bool {
     if (name.len != other.len) return false;
     var casing: Casing = .{};

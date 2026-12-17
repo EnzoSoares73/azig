@@ -11,18 +11,18 @@ pub const SameSite = enum { strict, lax, none };
 pub const Options = struct {
     path: ?[]const u8 = "/",
     domain: ?[]const u8 = null,
-    /// Sent in whole seconds, rounded up. null makes a session cookie; `.zero` expires it now.
+    /// null makes a session cookie; `.zero` expires it now.
     max_age: ?std.Io.Duration = null,
     http_only: bool = false,
     secure: bool = false,
     same_site: ?SameSite = .lax,
-    /// CHIPS: a cookie kept separately for each top-level site. Requires `secure`.
+    /// Requires `secure`.
     partitioned: bool = false,
 };
 
 pub const Error = error{ InvalidCookie, CookieTooLarge };
 
-/// Signs cookies with HMAC-SHA256. Signed is not encrypted: the client can read the value.
+/// HMAC-SHA256. Signed is not encrypted: the client can read the value.
 pub const Signer = struct {
     key: []const u8,
 
@@ -35,20 +35,17 @@ pub const Signer = struct {
     }
 };
 
-// Browsers drop larger cookies without a word (RFC 6265bis §5.6).
+// Browsers silently drop larger cookies (RFC 6265bis §5.6).
 const max_name_value_length = 4096;
 const max_attribute_length = 1024;
 
-/// A `Set-Cookie` value, allocated from `arena`.
 pub fn format(arena: mem.Allocator, name: []const u8, value: []const u8, opts: Options) (Error || mem.Allocator.Error)![]u8 {
     if (!isValidValue(value)) return error.InvalidCookie;
     return formatChecked(arena, name, value, opts);
 }
 
-/// Like `format`, with `value` (any bytes) sent as `b64url(value)[.expiry].b64url(mac)`. The MAC
-/// covers `name=` and everything before it, so a value can't be moved to another cookie, and the
-/// unix-seconds expiry, present when `max_age` is set, so the server can refuse a cookie the
-/// client kept past it.
+/// Sends `b64url(value)[.expiry].b64url(mac)`. The MAC also covers the name, so a value can't be
+/// moved to another cookie.
 pub fn formatSigned(arena: mem.Allocator, signer: Signer, now: i64, name: []const u8, value: []const u8, opts: Options) (Error || mem.Allocator.Error)![]u8 {
     var body: std.ArrayList(u8) = .empty;
     try body.ensureTotalCapacity(arena, b64.Encoder.calcSize(value.len));
@@ -62,8 +59,6 @@ pub fn formatSigned(arena: mem.Allocator, signer: Signer, now: i64, name: []cons
     return formatChecked(arena, name, body.items, opts);
 }
 
-/// The value `formatSigned` signed, decoded into `arena`; null when the MAC doesn't match, the
-/// expiry has passed, or `signed` isn't in that format.
 pub fn verify(arena: mem.Allocator, signer: Signer, now: i64, name: []const u8, signed: []const u8) mem.Allocator.Error!?[]u8 {
     const dot = mem.findScalarLast(u8, signed, '.') orelse return null;
     const body = signed[0..dot];
@@ -94,8 +89,6 @@ fn macOf(signer: Signer, name: []const u8, body: []const u8) [HmacSha256.mac_len
     return mac;
 }
 
-/// Every value of one cookie in a request's `Cookie` headers, in order. Malformed pairs are
-/// skipped, as browsers do; values are returned as sent, quotes included.
 pub const Iterator = struct {
     headers: ValueIterator,
     name: []const u8,
@@ -150,7 +143,6 @@ fn validate(name: []const u8, opts: Options) Error!void {
     }
 }
 
-/// RFC 6265 §4.1.1: cookie-octets, optionally in one pair of double quotes.
 fn isValidValue(value: []const u8) bool {
     const inner = if (value.len >= 2 and value[0] == '"' and value[value.len - 1] == '"') value[1 .. value.len - 1] else value;
     for (inner) |c| {

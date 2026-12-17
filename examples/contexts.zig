@@ -1,6 +1,5 @@
-//! Values injected into every request, and a request context a middleware fills in.
-//! Handlers take them by type: `*Visits`, `Greeting` and `*RequestContext`.
-//! Run it with `zig build run-contexts`, then: curl localhost:2500/ -H "X-User: ana"
+//! Injected values and a request context. Run with `zig build run-contexts`, then:
+//! curl localhost:2500/ -H "X-User: ana"
 
 const std = @import("std");
 const azig = @import("azig");
@@ -24,10 +23,8 @@ pub fn main(init: std.process.Init) !void {
     }, .{ .inject = .{ &visits, Greeting{ .text = "Hello" } } });
 }
 
-/// What handlers can take besides the built-in parameters.
 const Server = azig.Server(.{ .Injected = struct { *Visits, Greeting }, .RequestContext = RequestContext });
 
-/// Without the header, `Header` answers 400 before this runs.
 fn authenticate(user: azig.Header("X-User"), context: *RequestContext, next: azig.Next) !void {
     context.* = .{ .user = user.value };
     try next.run();

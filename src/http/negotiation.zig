@@ -1,6 +1,3 @@
-//! Content negotiation: `Accept` against `produces` (RFC 9110 §12.5.1) and `Content-Type`
-//! against `consumes`.
-
 const std = @import("std");
 const ascii = std.ascii;
 const mem = std.mem;
@@ -15,7 +12,7 @@ const MediaRange = struct {
     subtype: []const u8,
     q: Quality,
 
-    /// 0 when `range` does not match `media_type`, otherwise how specific it is: `*/*` < `type/*` < `type/subtype`.
+    /// 0 when `range` does not match, otherwise how specific it is.
     fn specificity(range: MediaRange, media_type: MediaType) u2 {
         if (mem.eql(u8, range.type, "*")) return 1;
         if (!ascii.eqlIgnoreCase(range.type, media_type.type)) return 0;
@@ -42,14 +39,11 @@ pub fn isConcreteMediaType(s: []const u8) bool {
     return !mem.eql(u8, m.type, "*") and !mem.eql(u8, m.subtype, "*");
 }
 
-/// Whether `s` can be listed in `consumes`: "type/subtype", "type/*" or "*/*", without parameters.
 pub fn isMediaRange(s: []const u8) bool {
     const m = splitMediaType(s) orelse return false;
     return !mem.eql(u8, m.type, "*") or mem.eql(u8, m.subtype, "*");
 }
 
-/// Matches a `Content-Type` value against the ranges of `consumes` and returns its media type
-/// without parameters ("application/json; charset=utf-8" -> "application/json").
 pub fn matchContentType(accepted: []const []const u8, value: []const u8) error{ Malformed, Unsupported }![]const u8 {
     var parts = mem.splitScalar(u8, value, ';');
     const media = mem.trim(u8, parts.first(), " \t");
@@ -175,7 +169,6 @@ fn parseQuality(s: []const u8) ?Quality {
     return if (q > 1000) null else q;
 }
 
-/// One element of an `Accept` list; null when malformed. Parameters other than `q` are ignored.
 fn parseRange(element: []const u8) ?MediaRange {
     var parts = mem.splitScalar(u8, element, ';');
     const m = splitMediaType(mem.trim(u8, parts.first(), " \t")) orelse return null;
@@ -186,12 +179,11 @@ fn parseRange(element: []const u8) ?MediaRange {
         const eq = mem.findScalar(u8, param, '=') orelse continue;
         if (!ascii.eqlIgnoreCase(mem.trim(u8, param[0..eq], " \t"), "q")) continue;
         q = parseQuality(mem.trim(u8, param[eq + 1 ..], " \t")) orelse return null;
-        break; // anything after q is an accept-ext
+        break;
     }
     return .{ .type = m.type, .subtype = m.subtype, .q = q };
 }
 
-/// Iterates the media ranges of every `Accept` line, skipping malformed ones.
 const RangeIterator = struct {
     lines: ValueIterator,
     elements: ?mem.SplitIterator(u8, .scalar) = null,
@@ -209,10 +201,8 @@ const RangeIterator = struct {
     }
 };
 
-/// The index in `offered` of the type to send, or null when the client accepts none of them (406).
-/// `accept` iterates the request's `Accept` values. Without any (valid) media range the client has
-/// no preference and the first offer wins; otherwise each offer gets the q of the most specific
-/// range that matches it, and the highest q wins, ties going to the earlier offer.
+/// The index in `offered` of the type to send, null for a 406 (RFC 9110 §12.5.1). Without a valid
+/// media range the first offer wins.
 pub fn select(offered: []const []const u8, accept: ValueIterator) ?usize {
     var any = RangeIterator{ .lines = accept };
     if (any.next() == null) return if (offered.len == 0) null else 0;
@@ -274,7 +264,6 @@ test "negotiation: q-values decide, ties go to the server's order" {
 }
 
 test "negotiation: the most specific range sets the quality" {
-    // text/html is refused even though */* accepts everything.
     try expectSelect(0, json_html, &.{"text/html;q=0, */*"});
     try expectSelect(null, json_html, &.{"application/*;q=0, text/*;q=0, image/png"});
     try expectSelect(1, json_html, &.{"*/*;q=0.1, text/*;q=0.5, application/json;q=0.2"});
@@ -287,7 +276,7 @@ test "negotiation: several Accept lines are one list" {
 test "negotiation: malformed ranges are skipped" {
     try expectSelect(1, json_html, &.{"application/json;q=2, text/html"});
     try expectSelect(1, json_html, &.{"*/json, text/html"});
-    try expectSelect(0, json_html, &.{"garbage"}); // nothing valid: no preference
+    try expectSelect(0, json_html, &.{"garbage"});
     try expectSelect(0, json_html, &.{"application/json;charset=utf-8"});
 }
 

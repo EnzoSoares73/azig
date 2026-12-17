@@ -1,5 +1,3 @@
-//! End-to-end tests over TCP against the public `azig` module; unit tests live in `src/`.
-
 test {
     _ = @import("http.zig");
     _ = @import("routing.zig");

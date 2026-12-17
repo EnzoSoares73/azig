@@ -1,5 +1,3 @@
-//! End-to-end tests of concurrency: tasks, offloading, cancelation, and worker threads.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
@@ -70,10 +68,8 @@ test "offloaded handlers block a pool thread, not the event loop" {
 
     const handlers = struct {
         fn busy(io: std.Io, _: *Request, response: *Response) !void {
-            // Holds its thread without going through the Io, like a CPU-heavy computation.
             const start = uv.uv_hrtime();
             while (uv.uv_hrtime() - start < 500 * std.time.ns_per_ms) std.atomic.spinLoopHint();
-            // The Io it gets works on this thread.
             try sleepMs(io, 1);
             response.body = "busy";
         }
@@ -264,7 +260,6 @@ test "stop cancels the handlers still running" {
     try testing.expect(msSince(start) < 2000);
 }
 
-/// A slow TCP backend (think database), running on its own threads outside the server.
 const slow_backend = struct {
     var address: std.Io.net.IpAddress = undefined;
 
@@ -359,7 +354,7 @@ const WorkerTestApp = struct {
     }
 
     fn record(app: *WorkerTestApp, id: std.Thread.Id) void {
-        // Workers contend here, so block the thread, not the task (see `Config.workers.processes`).
+        // Workers contend here, so block the thread, not the task.
         app.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer app.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         for (app.thread_ids[0..app.thread_count]) |known| {

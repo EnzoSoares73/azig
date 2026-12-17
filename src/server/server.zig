@@ -1,5 +1,3 @@
-//! The HTTP server: its configuration, workers, signals and jobs. Connections are in `connection.zig`.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
@@ -25,7 +23,6 @@ const Mode = @import("plan.zig").Mode;
 const cpuCount = @import("plan.zig").cpuCount;
 const logger = std.log.scoped(.server);
 
-/// Pooled objects a traffic peak left behind are freed one to two intervals after it.
 const pool_prune_interval_ms: u64 = 60_000;
 
 pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
@@ -37,21 +34,17 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         injected: Injected,
         routes: routing.Table,
 
-        // `stop()` may run on any thread, so it only wakes loops through each `stop_signal`
-        // (uv_async_send is libuv's only thread-safe call). `mutex` guards the fields below and
-        // every `stop_signal`, so stop() never sends on a closing or freed handle.
+        // Guards the fields below and every `stop_signal`, so stop() never sends on a closed
+        // handle.
         mutex: std.Io.Mutex = .init,
         stop_requested: bool = false,
         workers: []Worker = &.{},
-        /// Set in the supervisor process while `start()` runs.
         supervisor: ?*Supervisor = null,
         /// The bound port while listening (resolves port 0).
         bound_port: u16 = 0,
-        /// Where offloaded handlers and `offload` calls run, while `start()` runs.
         offload_pool: ?*OffloadPool = null,
         /// Must outlive the server.
         jobs: []const Job = &.{},
-        /// One per job of `jobs`, while `start()` runs.
         job_runs: []JobRun = &.{},
 
         const Self = @This();
@@ -95,10 +88,8 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         const Supervisor = supervisor.Supervisor(internals);
         const Source = Worker.Source;
 
-        /// A user-defined job: `.every(name, interval, f, .{})`. See `Job.every`.
         pub const Job = job_mod.Job(Injected);
 
-        /// A job of `jobs` as the event loops run it: the server's, with its stall owner.
         const JobRun = struct {
             server: *Self,
             job: *const Job,
@@ -117,8 +108,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             jobs: []const Job = &.{},
         };
 
-        /// Call `deinit` after `start()` has returned. `router` is compiled at comptime; invalid
-        /// route trees fail to compile.
+        /// Call `deinit` after `start()` has returned.
         pub fn init(allocator: mem.Allocator, comptime router: Router, options: Options) Self {
             return .{
                 .allocator = allocator,
@@ -140,9 +130,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             self.* = undefined;
         }
 
-        /// Runs the server (see `Config.workers`). Blocks until `stop()` is called (from any
-        /// thread) and every connection and in-flight request has wound down. Fails if a loop
-        /// cannot be set up or the address cannot be bound.
+        /// Blocks until `stop()` is called and every connection has wound down.
         pub fn start(self: *Self) WorkerError!void {
             const plan = Plan.of(self.config);
             if (plan.mode != .worker_process) logger.info("Starting server", .{});
@@ -159,7 +147,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             self.job_runs = job_runs;
             defer self.job_runs = &.{};
 
-            // The supervisor's workers are processes.
             const workers = try self.allocator.alloc(Worker, if (plan.mode == .processes) 0 else plan.threads);
             defer self.allocator.free(workers);
             for (workers, 0..) |*worker, index| worker.* = .{ .server = self, .index = index, .slot = plan.slot };
@@ -180,7 +167,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 self.unlock();
             }
 
-            // Shared by this process's workers; its threads start lazily.
             var offload_pool: OffloadPool = .init(self.allocator, self.config.workers.offload_threads orelse cpuCount());
             defer offload_pool.deinit();
             self.offload_pool = &offload_pool;
@@ -200,7 +186,6 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             if (plan.mode != .worker_process) logger.info("Server stopped", .{});
         }
 
-        /// Runs the first worker on this thread and the others on their own.
         fn runWorkers(self: *Self, workers: []Worker, mode: Mode) WorkerError!void {
             var listeners: []sockets.Socket = &.{};
             defer self.allocator.free(listeners);
@@ -253,7 +238,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             self.bound_port = port;
         }
 
-        /// Watches SIGINT and, except on Windows, SIGTERM. Returns the SIGTERM watcher, if any.
+        /// Returns the SIGTERM watcher, if any.
         fn watchStopSignals(self: *Self, loop: *uv.uv_loop_t, interrupt: *uv.uv_signal_t, terminate: *uv.uv_signal_t, callback: uv.uv_signal_cb) StartError!?*uv.uv_signal_t {
             try watchSignal(self, loop, interrupt, uv.SIGINT, callback);
             if (builtin.os.tag == .windows) return null;
@@ -261,8 +246,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             return terminate;
         }
 
-        /// Makes `signal` reachable from stop() through `slot`. If stop() already ran, sends it
-        /// now so the loop shuts down as soon as it runs.
+        /// If stop() already ran, sends the signal now.
         fn publishStopSignal(self: *Self, slot: *?*uv.uv_async_t, signal: *uv.uv_async_t) void {
             self.lock();
             defer self.unlock();
@@ -277,16 +261,14 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             slot.* = null;
         }
 
-        /// SIGINT is a console Ctrl+C event on Windows. One-shot: a second Ctrl+C gets the default
-        /// behaviour and kills the process.
+        /// One-shot: a second Ctrl+C kills the process.
         fn watchSignal(self: *Self, loop: *uv.uv_loop_t, signal: *uv.uv_signal_t, signum: c_int, callback: uv.uv_signal_cb) StartError!void {
             try util.uvCheck(uv.uv_signal_init(loop, signal), "initialize the interrupt signal", error.InterruptSignalInitFailed);
             signal.data = self;
             try util.uvCheck(uv.uv_signal_start_oneshot(signal, callback, signum), "watch for interrupts", error.InterruptSignalInitFailed);
         }
 
-        /// The port the server is listening on, or null if it is not (yet) ready to serve.
-        /// Safe to call from any thread.
+        /// null if not ready to serve. Safe to call from any thread.
         pub fn listeningPort(self: *Self) ?u16 {
             self.lock();
             defer self.unlock();
@@ -298,8 +280,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             return self.bound_port;
         }
 
-        /// Asks the server to shut down, from any thread, before or during `start()`. Returns
-        /// immediately; `start()` returns once shutdown is complete.
+        /// Safe to call from any thread, before or during `start()`. Returns immediately.
         pub fn stop(self: *Self) void {
             self.lock();
             defer self.unlock();
@@ -342,8 +323,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             logger.warn("A task blocked the event loop for {d}ms without waiting through its Io", .{ms});
         }
 
-        /// Every event loop's jobs, internal and user-defined; each loop runs those its role covers
-        /// (see `Scheduler.start`). Each job's `owner` must point to a `TaskOwner`.
+        /// Each job's `owner` must point to a `TaskOwner`.
         fn serverJobs(ctx: *Context, job_runs: []JobRun) mem.Allocator.Error![]scheduler.Job {
             const internal = internalJobs(ctx);
             const jobs = try ctx.allocator.alloc(scheduler.Job, internal.len + job_runs.len);

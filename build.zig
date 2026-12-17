@@ -26,7 +26,6 @@ pub fn build(b: *std.Build) !void {
         .{ .name = "schema_validator", .module = schema_validator },
     };
 
-    // The library, as dependents import it.
     const azig_module = b.addModule("azig", .{
         .root_source_file = b.path("src/azig.zig"),
         .target = target,
@@ -35,7 +34,6 @@ pub fn build(b: *std.Build) !void {
     });
     azig_module.linkLibrary(libuv);
 
-    // Examples: `zig build` (or `zig build examples`) builds them all, `zig build run-<name>` runs one.
     const examples_step = b.step("examples", "Build the examples");
     for (examples) |name| {
         const exe = b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
@@ -54,7 +52,6 @@ pub fn build(b: *std.Build) !void {
         b.step(b.fmt("run-{s}", .{name}), b.fmt("Run examples/{s}.zig", .{name})).dependOn(&run.step);
     }
 
-    // `Config` is comptime, so the bench server's layout comes from build options.
     const bench_options = b.addOptions();
     bench_options.addOption(bool, "reuse_port", b.option(bool, "bench-reuse-port", "Bench server: reuse_port (default true)") orelse true);
     bench_options.addOption(?u16, "num_workers", b.option(u16, "bench-workers", "Bench server: num_workers (default: CPU cores)"));

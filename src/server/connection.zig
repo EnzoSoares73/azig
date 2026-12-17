@@ -1,6 +1,3 @@
-//! One client connection: reading requests, running their handlers and writing responses, on a
-//! libuv loop.
-
 const std = @import("std");
 const mem = std.mem;
 const uv = @import("uv");
@@ -26,21 +23,15 @@ const Deadlines = @import("deadlines.zig").Deadlines;
 const DeadlineKind = @import("deadlines.zig").Kind;
 const logger = std.log.scoped(.server);
 
-/// Largest accepted request head (request line + headers). Larger heads get a 431.
 const max_head_size: usize = suggested_buffer_size;
-/// Read/write buffers that grew past this are freed once empty, so one large message does not
-/// pin memory for the whole connection.
+/// Larger buffers are freed once empty.
 const max_retained_buffer_size: usize = suggested_buffer_size;
-/// Handlers' bodies from this size on are written from their own memory instead of being copied
-/// after the head. Below it, not copying gains nothing measurable and holds them for longer.
+/// Handlers' bodies from this size on are not copied.
 const min_borrowed_body_size: usize = 16 * 1024;
-/// Most buffer space reserved ahead for a body whose `Content-Length` is known, so that declaring a
-/// large body does not cost the server more than this until the body arrives.
+/// Limits what declaring a large `Content-Length` costs the server.
 const max_body_reserve: usize = 1024 * 1024;
-/// How long a connection rejected mid-request keeps draining input (see lingeringClose).
 const linger_timeout_ms: u64 = 2000;
 
-// Requests are created and released only on the loop's own context, never by handler tasks.
 const RequestPool = ReusePool(http_request.Slot, http_request);
 const ResponsePool = ReusePool(http_response.Slot, http_response);
 
@@ -65,23 +56,19 @@ const BodyMode = enum {
 };
 
 const DispatchResult = enum {
-    /// A complete request was handed to a handler task.
     dispatched,
-    /// The buffered bytes don't hold a complete request yet.
     need_more,
-    /// The request was rejected (an error response is being sent) or the connection closed.
     failed,
 };
 
 const ReadError = HttpError || error{ NeedMore, OutOfMemory, WriteFailed };
 
-/// What a task's stall is reported as.
 pub const TaskOwner = union(enum) {
     connection: *anyopaque,
     job: []const u8,
 };
 
-/// A client that disconnects is routine; only other failures are logged as errors.
+/// A client that disconnects is routine.
 fn logStreamError(comptime operation: []const u8, status: c_int) void {
     switch (status) {
         uv.UV_ECONNRESET, uv.UV_ECONNABORTED, uv.UV_EPIPE => logger.debug(operation ++ " error: {s}", .{uv.uv_strerror(status)}),
@@ -89,56 +76,40 @@ fn logStreamError(comptime operation: []const u8, status: c_int) void {
     }
 }
 
-// Connection invariants:
-// - Reading runs only in `.reading` and `.draining`; while processing, the handler task
-//   owns the request and its buffer.
-// - `after_write` (set on parse or error response) decides where `.writing` goes.
-// - The state goes back to the pool only once its TCP stream (its only handle) is closed
-//   and no task or write is pending. Timeouts are deadline-list entries, not handles.
+// Invariants:
+// - Reading runs only in `.reading` and `.draining`; while processing, the handler task owns the
+//   request and its buffer.
+// - The state goes back to the pool only once its stream is closed and no task or write is pending.
 pub fn Connection(comptime RequestContext: type) type {
     return struct {
         context: *Context,
         client: uv.uv_tcp_t,
-        /// Unconsumed bytes: the current request, maybe followed by a pipelined one. The parsed
-        /// request points into it; libuv reads into its spare capacity (see allocBuffer). Kept
-        /// across keep-alive requests.
+        /// The current request, which points into it, maybe followed by a pipelined one.
         read_buf: std.ArrayList(u8),
         phase: Phase,
         after_write: AfterWrite,
-        /// Length of the current request's head; valid while `request` is set.
         head_len: usize,
         /// Bytes of `read_buf` already searched for the end of a head, while there is none.
         head_searched: usize,
-        /// Head + declared body length while reading a request with a `Content-Length`, else 0.
+        /// 0 unless the request has a `Content-Length`.
         expected_len: usize,
-        /// Head + body length of the request being processed.
         request_len: usize,
         request: ?*Request,
-        /// The current request's context, for its middlewares and handler. Each request starts with
-        /// a fresh `.{}`, so a handler never reads a context no middleware set.
         request_context: RequestContext,
-        /// Set by the handler task in `process`, consumed in `afterProcess`.
         response: ?*Response,
-        /// The handler task; non-null from dispatch until afterProcess, whatever the phase
-        /// (a timed-out task keeps running until its next cancelation point).
+        /// Non-null from dispatch until afterProcess, even after a timeout.
         task: ?Task,
-        /// Serialized response. Untouchable while `write_in_flight`; then cleared, capacity kept.
+        /// Untouchable while `write_in_flight`.
         write_buf: std.ArrayList(u8),
-        /// True from uv_write until onWriteComplete. Not implied by the phase: a write can
-        /// still be in flight once the connection is `.closing`.
         write_in_flight: bool,
-        /// The response write's; in use while `write_in_flight`.
         write_req: uv.uv_write_t,
-        /// The response whose body the write in flight reads. It and `request`, which the body
-        /// may point into, are released once the write completes.
+        /// The response whose body the write in flight reads.
         borrowed_response: ?*Response,
-        /// The current request's body limit: its route's `max_payload_size`, or the server's.
         max_payload_size: u64,
         /// A `100 Continue` is being written; the state must outlive it.
         continue_in_flight: bool,
         continue_req: uv.uv_write_t,
         shutdown_req: uv.uv_shutdown_t,
-        /// False once the stream's close callback has run.
         stream_open: bool,
         deadline: Deadline,
         task_owner: TaskOwner,
@@ -146,13 +117,12 @@ pub fn Connection(comptime RequestContext: type) type {
         const State = @This();
         const StatePool = ReusePool(State, reuse_pool.Plain(State));
 
-        /// What the connections of one event loop share. One per worker.
+        /// One per event loop.
         pub const Context = struct {
             allocator: mem.Allocator,
             request_allocator: RequestPool,
             response_allocator: ResponsePool,
             state_allocator: StatePool,
-            /// The fewest objects `prunePools` leaves in each pool.
             pool_size: u16,
             /// The `Injected` the routes were compiled with.
             injected: *const anyopaque,
@@ -163,13 +133,11 @@ pub fn Connection(comptime RequestContext: type) type {
             /// Milliseconds.
             handler_timeout: u64,
             max_connections: u32,
-            /// Connections whose state has not been freed yet, rejected ones included.
+            /// Includes rejected ones, until their state is freed.
             connections: u32,
-            /// Every connection's.
             deadlines: Deadlines,
             max_payload_size: u64,
 
-            /// Preallocates `ctx.pool_size` objects per pool, from `ctx.allocator`.
             pub fn initPools(ctx: *Context) mem.Allocator.Error!void {
                 ctx.request_allocator = try .initPreheated(ctx.allocator, ctx.pool_size);
                 errdefer ctx.request_allocator.deinit();
@@ -184,7 +152,6 @@ pub fn Connection(comptime RequestContext: type) type {
                 ctx.state_allocator.deinit();
             }
 
-            /// Frees the pooled objects the loop's busiest moment since the last call didn't need.
             pub fn prunePools(ctx: *Context) void {
                 const floor = ctx.pool_size;
                 const freed = ctx.request_allocator.prune(floor) +
@@ -198,7 +165,7 @@ pub fn Connection(comptime RequestContext: type) type {
             return @ptrCast(&state.client);
         }
 
-        /// For `uv_walk`, once the listener is closing: any other open TCP handle is a connection.
+        /// For `uv_walk`: with the listener closing, any other open TCP handle is a connection.
         pub fn closeHandle(handle: [*c]uv.uv_handle_t, _: ?*anyopaque) callconv(.c) void {
             if (uv.uv_is_closing(handle) != 0) return;
 
@@ -266,7 +233,6 @@ pub fn Connection(comptime RequestContext: type) type {
                 setResponseAndSend(state, HttpError.ServiceUnavailable, .linger);
             } else {
                 logger.debug("Connection accepted", .{});
-                // Responses are written in one go, so there is nothing to gain from Nagle's algorithm.
                 _ = uv.uv_tcp_nodelay(&state.client, 1);
                 armDeadline(state, .idle);
                 startReading(state);
@@ -282,8 +248,7 @@ pub fn Connection(comptime RequestContext: type) type {
             _ = uv.uv_read_stop(state.stream());
         }
 
-        /// Serializes the response into the connection's write buffer and starts writing it.
-        /// Unless its body was borrowed, the response can be destroyed as soon as this returns.
+        /// Unless its body was borrowed, the response can be destroyed once this returns.
         fn sendResponse(state: *State, response: *Response, mode: BodyMode) void {
             const ctx = state.context;
             const allocator = ctx.allocator;
@@ -296,7 +261,7 @@ pub fn Connection(comptime RequestContext: type) type {
             }
 
             http_response.serializeInto(response, allocator, &state.write_buf, mode != .none and borrowed == null) catch |err| {
-                // Out of memory: send a plain 500 instead, which is smaller.
+                // Out of memory: a plain 500 is smaller.
                 logger.warn("Failed to serialize response: {}", .{err});
                 http_response.clearHeaders(response);
                 http_response.setResponseError(response, .internal_server_error);
@@ -328,20 +293,18 @@ pub fn Connection(comptime RequestContext: type) type {
             util.shrinkOrClear(&state.write_buf, state.context.allocator, max_retained_buffer_size);
         }
 
-        /// Runs on the loop's own context once the handler task has finished.
+        /// Runs on the loop's own context.
         fn afterProcess(arg: *anyopaque) void {
             const state: *State = @ptrCast(@alignCast(arg));
             state.task = null;
             const response = state.response;
             state.response = null;
 
-            // Any other phase means the response slot is no longer ours: the handler timed out
-            // and a 408 was sent instead (`.writing`), or the connection is `.closing`.
+            // Otherwise the handler timed out and a 408 was sent, or the connection is closing.
             if (state.phase == .processing) {
-                // No timeout while writing; onWriteComplete re-arms it for keep-alive.
                 disarmDeadline(state);
                 if (response) |r| {
-                    // HEAD: the GET response's headers (Content-Length included), no body.
+                    // HEAD keeps the GET response's headers.
                     sendResponse(state, r, if (state.request.?.method == .HEAD) .none else .borrow);
                     if (state.borrowed_response != null) return;
                 } else {
@@ -356,15 +319,13 @@ pub fn Connection(comptime RequestContext: type) type {
             }
         }
 
-        /// Releases the request and its response once nothing reads them anymore.
         fn finishRequest(state: *State, response: ?*Response) void {
             if (response) |r| destroyResponse(state.context, r);
             releaseRequest(state);
             consumeRequestBytes(state);
         }
 
-        /// The handler task. Runs as a fiber on the loop thread, so it can wait (through the Io
-        /// it passes to the handler) without blocking the loop.
+        /// Runs as a fiber on the loop thread.
         fn process(arg: *anyopaque) void {
             const state: *State = @ptrCast(@alignCast(arg));
             const ctx = state.context;
@@ -399,15 +360,12 @@ pub fn Connection(comptime RequestContext: type) type {
                 return;
             }
 
-            // libuv's EAGAIN: nothing read, connection fine.
+            // EAGAIN.
             if (nread == 0) {
                 return;
             }
 
-            // Only `.reading` keeps the bytes. While `.draining` they are dropped (the spare
-            // capacity is reused) and the linger deadline is left alone. Elsewhere reading is
-            // stopped; libuv (1.53) never reports a read after uv_read_stop, but if it did, the
-            // bytes are dropped rather than appended to a possibly cleared buffer.
+            // While `.draining`, input is dropped without renewing the deadline.
             if (nread > 0 and state.phase != .reading) {
                 return;
             }
@@ -427,7 +385,6 @@ pub fn Connection(comptime RequestContext: type) type {
 
             armDeadline(state, .idle);
 
-            // libuv read into read_buf's spare capacity (see allocBuffer).
             const new_read: usize = @intCast(nread);
             std.debug.assert(buf.*.base == state.read_buf.unusedCapacitySlice().ptr);
             std.debug.assert(new_read <= state.read_buf.unusedCapacitySlice().len);
@@ -436,9 +393,7 @@ pub fn Connection(comptime RequestContext: type) type {
             _ = tryDispatch(state);
         }
 
-        /// Looks at the buffered bytes and, once they hold a complete request, parses it and
-        /// starts a handler task for it. Bytes after the request (a pipelined request) stay in
-        /// the buffer and are looked at once the response has been written.
+        /// Pipelined bytes stay in the buffer until the response has been written.
         fn tryDispatch(state: *State) DispatchResult {
             readRequest(state) catch |err| switch (err) {
                 error.NeedMore => return .need_more,
@@ -459,7 +414,6 @@ pub fn Connection(comptime RequestContext: type) type {
             try readBody(state);
         }
 
-        /// Parses the request head, once it is complete, into a new `state.request`.
         fn readHead(state: *State) ReadError!void {
             const ctx = state.context;
             const data = state.read_buf.items;
@@ -486,7 +440,6 @@ pub fn Connection(comptime RequestContext: type) type {
 
             state.max_payload_size = if (declaresBody(request)) ctx.routes.payloadLimit(request, ctx.max_payload_size) else ctx.max_payload_size;
 
-            // Reject an oversized body up front instead of buffering it first.
             if (request.headers.get("Content-Length")) |header| {
                 const content_length = std.fmt.parseInt(usize, header, 10) catch 0;
                 if (content_length > state.max_payload_size) return HttpError.PayloadTooLarge;
@@ -524,7 +477,6 @@ pub fn Connection(comptime RequestContext: type) type {
             }
         }
 
-        /// Sets the body of the parsed request once all of it has been buffered.
         fn readBody(state: *State) ReadError!void {
             const max_payload_size = state.max_payload_size;
             const request = state.request.?;
@@ -538,8 +490,7 @@ pub fn Connection(comptime RequestContext: type) type {
             request.body = if (body_len > 0) body_data[0..body_len] else null;
 
             if (request.headers.get("Transfer-Encoding") != null) {
-                // bodyLength only accepts chunked. Decoding happens in place, within this
-                // request's bytes, so any pipelined bytes after it are untouched.
+                // In place, so pipelined bytes after it are untouched.
                 http_request.parseChunkedBody(request) catch return HttpError.BadRequest;
             }
         }
@@ -547,8 +498,6 @@ pub fn Connection(comptime RequestContext: type) type {
         fn spawnHandler(state: *State) DispatchResult {
             const ctx = state.context;
 
-            // The task now owns the request: no reading until the response is written
-            // (onWriteComplete).
             stopReading(state);
 
             state.task = ctx.lio.spawnDetached(process, afterProcess, state, &state.task_owner) catch {
@@ -558,11 +507,9 @@ pub fn Connection(comptime RequestContext: type) type {
                 return .failed;
             };
             state.phase = .processing;
-            // The route's own timeout, if it has one, replaces it (see process).
             armDeadline(state, .handler);
 
-            // Run the handler now, not in the next idle phase: deferring cost ~25% throughput
-            // under load. afterProcess may free `state` here, so callers must not touch it after.
+            // Deferring to the next idle phase cost ~25% throughput. This may free `state`.
             ctx.lio.drain();
             return .dispatched;
         }
@@ -600,12 +547,11 @@ pub fn Connection(comptime RequestContext: type) type {
                 .read_next => {},
             }
 
-            // A keep-alive response is only sent after the handler finished.
             std.debug.assert(state.task == null);
             state.phase = .reading;
             armDeadline(state, .idle);
 
-            // A fully buffered pipelined request gets no read event: handle it now.
+            // A buffered pipelined request gets no read event.
             if (state.read_buf.items.len > 0) {
                 switch (tryDispatch(state)) {
                     .dispatched, .failed => return,
@@ -624,7 +570,6 @@ pub fn Connection(comptime RequestContext: type) type {
             ctx.response_allocator.release(http_response.slotOf(response));
         }
 
-        /// Releases the parsed request (if any). Its bytes stay in the read buffer.
         fn releaseRequest(state: *State) void {
             const ctx = state.context;
 
@@ -636,8 +581,6 @@ pub fn Connection(comptime RequestContext: type) type {
             state.expected_len = 0;
         }
 
-        /// Drops the bytes of the request that was just processed, keeping anything after it
-        /// (the start of a pipelined request).
         fn consumeRequestBytes(state: *State) void {
             const ctx = state.context;
             const items = state.read_buf.items;
@@ -650,7 +593,6 @@ pub fn Connection(comptime RequestContext: type) type {
             if (remaining == 0) util.shrinkOrClear(&state.read_buf, ctx.allocator, max_retained_buffer_size);
         }
 
-        /// Releases the request and every buffered byte.
         fn discardRequest(state: *State) void {
             const ctx = state.context;
 
@@ -660,13 +602,10 @@ pub fn Connection(comptime RequestContext: type) type {
             state.request_len = 0;
         }
 
-        /// Sends an error response; once it has been written, the connection is closed the way
-        /// `after_write` says (`.close` or `.linger`).
         fn setResponseAndSend(state: *State, http_error: HttpError, after_write: AfterWrite) void {
             std.debug.assert(after_write != .read_next);
             const ctx = state.context;
 
-            // No timeout: the connection closes once the write completes.
             disarmDeadline(state);
             state.after_write = after_write;
 
@@ -681,17 +620,16 @@ pub fn Connection(comptime RequestContext: type) type {
             sendResponse(state, response, .copy);
         }
 
-        /// Rejects the request being read. The client may still be sending it (e.g. the body
-        /// of a 413), so the connection is closed with lingeringClose once the response is out.
+        /// The client may still be sending, so the connection lingers.
         fn handleErrorAndStopReading(state: *State, err: HttpError) void {
             stopReading(state);
             discardRequest(state);
             setResponseAndSend(state, err, .linger);
         }
 
-        /// Closing a socket with unread input sends a RST, which can destroy the error response
-        /// before the client reads it. So (RFC 9112 §9.6) half-close, sending a FIN after the
-        /// response, and discard input until the client closes or linger_timeout_ms passes.
+        /// Closing with unread input sends a RST, which can destroy the error response. So
+        /// half-close and discard input until the client closes or the deadline passes (RFC 9112
+        /// §9.6).
         fn lingeringClose(state: *State) void {
             state.phase = .draining;
             if (uv.uv_shutdown(&state.shutdown_req, state.stream(), onShutdown) != 0) {
@@ -702,11 +640,7 @@ pub fn Connection(comptime RequestContext: type) type {
             startReading(state);
         }
 
-        fn onShutdown(_: [*c]uv.uv_shutdown_t, _: c_int) callconv(.c) void {
-            // The connection closes on EOF, a read error or the linger deadline. shutdown_req
-            // lives in State, freed only after the close callback, which libuv runs after the
-            // shutdown completes or is canceled.
-        }
+        fn onShutdown(_: [*c]uv.uv_shutdown_t, _: c_int) callconv(.c) void {}
 
         fn armDeadline(state: *State, kind: DeadlineKind) void {
             const ctx = state.context;
@@ -730,11 +664,7 @@ pub fn Connection(comptime RequestContext: type) type {
             }
         }
 
-        // Both deadlines are disarmed while writing, so neither races a write.
-
-        /// Answers 408 and cancels the handler (its current or next cancelation point returns
-        /// error.Canceled). The task still owns the request; the phase becomes `.writing`, so
-        /// afterProcess drops its response and only releases the request.
+        /// The task still owns the request until its next cancelation point ends it.
         fn onHandlerTimeout(state: *State) void {
             std.debug.assert(state.phase == .processing);
             logger.debug("Request handler exceeded the timeout", .{});
@@ -750,13 +680,11 @@ pub fn Connection(comptime RequestContext: type) type {
             setResponseAndSend(state, HttpError.RequestTimeout, .close);
         }
 
-        /// Starts closing the connection's stream. The state is freed once its close callback
-        /// has run and no handler task or write is pending.
+        /// The state is freed once the close callback has run and no task or write is pending.
         fn closeConnection(state: *State) void {
             if (state.phase == .closing) return;
             state.phase = .closing;
 
-            // Nobody is left to receive the response.
             if (state.task) |task| {
                 const ctx = state.context;
                 ctx.lio.cancelTask(task);
@@ -801,7 +729,7 @@ pub fn Connection(comptime RequestContext: type) type {
                 return;
             };
 
-            // Growing may have moved the buffer under an already parsed head (body still arriving).
+            // Growing may have moved the buffer under a parsed head.
             if (state.request) |request| {
                 if (state.read_buf.items.ptr != old_items.ptr) {
                     transferBufferSlices(request, old_items, state.read_buf.items);
@@ -830,12 +758,11 @@ fn transferBufferSlice(old_buffer: []u8, old_slice: []u8, new_buffer: []u8) []u8
     return new_buffer[offset .. offset + old_slice.len];
 }
 
-// Rebases a parsed head's slices after the read buffer moved. The old buffer is already
-// freed: only its addresses are used.
+// The old buffer is already freed: only its addresses are used.
 fn transferBufferSlices(request: *Request, old_buffer: []u8, new_buffer: []u8) void {
     request.path = transferBufferSlice(old_buffer, @constCast(request.path), new_buffer);
     request.version = transferBufferSlice(old_buffer, @constCast(request.version), new_buffer);
-    std.debug.assert(request.body == null); // Only set once no more is read.
+    std.debug.assert(request.body == null);
 
     const slot = http_request.slotOf(request);
     transferFields(&slot.headers, old_buffer, new_buffer);

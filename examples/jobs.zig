@@ -1,12 +1,10 @@
-//! Jobs: functions the server runs at fixed intervals, with the same injected values as handlers.
-//! Run it with `zig build run-jobs`, then: curl localhost:2500/
+//! Functions run at fixed intervals. Run with `zig build run-jobs`, then: curl localhost:2500/
 
 const std = @import("std");
 const azig = @import("azig");
 
 const Stats = struct {
     requests: std.atomic.Value(u64) = .init(0),
-    /// Written by the `.once` job, read by handlers.
     per_minute: std.atomic.Value(u64) = .init(0),
 };
 

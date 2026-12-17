@@ -1,5 +1,3 @@
-//! Runs a parsed request through its route: shared by the server and `azig.testing`.
-
 const std = @import("std");
 const http_request = @import("../http/request.zig");
 const Request = http_request.Request;
@@ -12,13 +10,11 @@ const routing = @import("router.zig");
 pub const Dispatch = struct {
     state: next_mod.State,
     on_error: failure.Formatter,
-    /// The `Allow` header of a 405.
     allow: []const u8 = "",
-    /// The route's own, in milliseconds.
+    /// Milliseconds.
     handler_timeout: ?u64 = null,
 
-    /// Finds the request's route. `injected` and `request_context` must have the types `table`
-    /// was compiled with.
+    /// `injected` and `request_context` must have the types `table` was compiled with.
     pub fn init(
         table: routing.Table,
         io: std.Io,
@@ -49,7 +45,6 @@ pub const Dispatch = struct {
                 .handler_timeout = entry.config.handler_timeout,
             };
         } else |err| {
-            // The middlewares still run.
             const miss = table.miss(request.path);
             chain.middleware_list = miss.middlewares;
             chain.allow = miss.allow;
@@ -62,7 +57,7 @@ pub const Dispatch = struct {
         }
     }
 
-    /// Fills in the response. Returns the error it answers, if any.
+    /// Returns the error the response answers, if any.
     pub fn run(self: *const Dispatch) ?anyerror {
         const request = self.state.request;
         const response = self.state.response;
@@ -78,7 +73,6 @@ pub const Dispatch = struct {
 
     fn respond(self: *const Dispatch) !void {
         try next_mod.of(&self.state).run();
-        // For a body a middleware set; the endpoint has done it for the handler's.
         try http_response.setDefaultContentType(self.state.response);
     }
 };

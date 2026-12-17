@@ -1,5 +1,4 @@
-//! Setting, signing, reading and clearing cookies. The signer is injected like any other value.
-//! Run it with `zig build run-cookies`, then:
+//! Plain and signed cookies. Run with `zig build run-cookies`, then:
 //! curl -c jar -X POST localhost:2500/login && curl -b jar localhost:2500/me
 
 const std = @import("std");
@@ -25,7 +24,6 @@ fn login(io: std.Io, signer: azig.CookieSigner, response: *azig.Response) !void 
     try response.setCookie("theme", "dark", .{});
 }
 
-/// A missing, forged or expired session is `null`: answer 401 rather than the extractor's 400.
 fn me(session: ?azig.SignedCookie("session"), theme: ?azig.Cookie("theme"), response: *azig.Response) !void {
     const user = session orelse return error.Unauthorized;
     try response.print("{s} (theme: {s})", .{ user.value, if (theme) |t| t.value else "light" });

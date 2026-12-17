@@ -25,7 +25,7 @@ const Supervisor = struct {
     exit_status: i64 = 0,
     term_signal: c_int = 0,
 
-    /// `jobs_dir`: where the app's jobs leave their files, "-" for nowhere.
+    /// `jobs_dir` is "-" for none.
     fn start(self: *Supervisor, reuse_port: bool, jobs_dir: [:0]const u8) !void {
         self.* = .{};
         try expectOk(uv.uv_loop_init(&self.loop));
@@ -299,7 +299,6 @@ test "killed worker processes are replaced, and stop with the supervisor (reuse_
     try expectWorkersReplaced(true);
 }
 
-/// The pids of the `<scope>-<pid>` files in `dir`.
 fn markedPids(dir: std.Io.Dir, scope: []const u8, pids: *[8]c_int) ![]const c_int {
     var len: usize = 0;
     var it = dir.iterate();

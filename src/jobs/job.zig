@@ -1,16 +1,12 @@
-//! User-defined jobs: functions a server runs at fixed intervals.
-
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 pub const Scope = @import("scheduler.zig").Scope;
 const fieldIndexOfType = @import("../util.zig").fieldIndexOfType;
 
-/// A job of a server whose injected values are `Injected`; make one with `every`.
 pub fn Job(comptime Injected: type) type {
     return struct {
         name: []const u8,
-        /// The time between the starts of two runs; the first starts one interval in.
         interval: Io.Duration,
         scope: Scope,
         run: *const fn (io: Io, injected: *const Injected, arena: Allocator) anyerror!void,
@@ -21,11 +17,9 @@ pub fn Job(comptime Injected: type) type {
             scope: Scope = .once,
         };
 
-        /// Runs `f` every `interval`, on the event loops `opts.scope` names. `f`
-        /// takes, in any order, `std.Io`, a `std.mem.Allocator` (an arena freed after each run)
-        /// and injected values, and returns `void` or `!void`. A run that fails is logged; runs
-        /// never overlap, and those a slow run overlaps are skipped. Canceled when the server
-        /// stops.
+        /// `f` takes, in any order, `std.Io`, a `std.mem.Allocator` (an arena freed after each run)
+        /// and injected values, and returns `void` or `!void`. Runs never overlap: those a slow run
+        /// overlaps are skipped.
         pub fn every(name: []const u8, interval: Io.Duration, comptime f: anytype, opts: Options) Self {
             return .{ .name = name, .interval = interval, .scope = opts.scope, .run = Thunk(f).run };
         }

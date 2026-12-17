@@ -1,4 +1,4 @@
-//! The smallest server: "Hello, World!" on `GET /`. Run it with `zig build run-hello`.
+//! Run with `zig build run-hello`.
 
 const std = @import("std");
 const azig = @import("azig");

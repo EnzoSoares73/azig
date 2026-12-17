@@ -1,7 +1,5 @@
-//! Extractors: path params, query params and a JSON body, checked against plain structs or
-//! schemas with constraints, and a typed JSON response. Run it with `zig build run-validation`, then:
+//! Validated path, query and JSON body. Run with `zig build run-validation`, then:
 //!   curl -X PUT "localhost:2500/users/7?notify=true" -H "Content-Type: application/json" -d "{\"name\":\"Ana\"}"
-//!   curl -X PUT localhost:2500/users/0 -H "Content-Type: application/json" -d "{\"name\":\"\"}"   # 400
 //!   curl localhost:2500/users/7
 
 const std = @import("std");
@@ -24,8 +22,6 @@ pub fn main(init: std.process.Init) !void {
     try azig.Server(.{}).run(init.gpa, router, .{});
 }
 
-/// Its own parameters are validated before it runs, and the handler's only after: user 1 is a 403
-/// whatever the body.
 fn notReserved(path: azig.Path(UserId), next: azig.Next) !void {
     if (path.id == 1) return error.Forbidden;
     try next.run();

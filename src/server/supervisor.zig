@@ -12,29 +12,27 @@ pub const supported = switch (builtin.os.tag) {
 };
 
 const env_name = "AZIG_WORKER";
-/// Worker thread i of a worker process gets its IPC channel on fd `first_channel_fd + i`.
+/// Worker thread i gets its IPC channel on fd `first_channel_fd + i`.
 pub const first_channel_fd = 3;
 const min_lifetime_ms: u64 = 1000;
 const clean_exit_delay_ms: u64 = 1000;
 const max_backoff_ms: u64 = 10_000;
 
-/// This process's slot when a supervisor started it, null otherwise. Clears the flag, so the
-/// process's own children don't inherit it.
+/// null unless a supervisor started this process. Clears the flag, so children don't inherit it.
 pub fn workerSlot() ?usize {
     var buf: [24]u8 = undefined;
     var len: usize = buf.len;
     if (uv.uv_os_getenv(env_name, &buf, &len) != 0) return null;
     _ = uv.uv_os_unsetenv(env_name);
     return std.fmt.parseInt(usize, buf[0..len], 10) catch {
-        // Still a worker: falling back to supervising would spawn processes without end.
+        // Still a worker: supervising would spawn processes without end.
         logger.warn("Invalid {s} value '{s}': this worker process runs no .once job", .{ env_name, buf[0..len] });
         return std.math.maxInt(usize);
     };
 }
 
-/// Process isolation: re-runs the executable (same arguments) once per worker process and
-/// restarts any that dies. It owns the listening sockets and hands one to each worker thread over
-/// its IPC channel, so queued connections survive a crash. Closing the channels means stop.
+/// Re-runs the executable once per worker process and restarts any that dies. It owns the listening
+/// sockets, so queued connections survive a crash. Closing the IPC channels means stop.
 pub fn Supervisor(comptime internals: anytype) type {
     const Server = internals.Server;
     return struct {
@@ -42,14 +40,13 @@ pub fn Supervisor(comptime internals: anytype) type {
 
         const Slot = struct {
             sup: *Self,
-            /// One per worker thread.
             listeners: []*uv.uv_tcp_t,
             channels: []uv.uv_pipe_t,
             write_reqs: []uv.uv_write_t,
             process: uv.uv_process_t = undefined,
             timer: uv.uv_timer_t = undefined,
             running: bool = false,
-            /// Handles of the last process still closing; the slot is reused once it is 0.
+            /// The slot is reused once it is 0.
             closing: usize = 0,
             spawned_at: u64 = 0,
             failures: u6 = 0,
@@ -232,8 +229,7 @@ pub fn Supervisor(comptime internals: anytype) type {
             _ = uv.uv_timer_start(&slot.timer, onRespawnTimer, slot.next_delay, 0);
         }
 
-        /// A crash right after starting backs off; a clean exit (the worker got Ctrl+C before
-        /// the supervisor) waits long enough for the shutdown to begin.
+        /// A clean exit waits too: the worker may have got Ctrl+C before the supervisor.
         fn backoff(slot: *Slot, crashed: bool) u64 {
             return nextDelay(&slot.failures, crashed, uv.uv_now(&slot.sup.loop) -| slot.spawned_at);
         }
@@ -263,8 +259,7 @@ pub fn Supervisor(comptime internals: anytype) type {
     };
 }
 
-/// Restart delay for a worker process that ran `lifetime_ms`. `failures` counts consecutive
-/// crashes soon after a restart.
+/// `failures` counts consecutive crashes soon after a restart.
 fn nextDelay(failures: *u6, crashed: bool, lifetime_ms: u64) u64 {
     if (!crashed) return clean_exit_delay_ms;
     if (lifetime_ms >= min_lifetime_ms) failures.* = 0;
@@ -273,11 +268,10 @@ fn nextDelay(failures: *u6, crashed: bool, lifetime_ms: u64) u64 {
     return delay;
 }
 
-/// This process's arguments, null-terminated for uv_spawn. Zig only hands them to `main`, so
-/// they are read back from the OS.
+/// Zig only hands these to `main`, so they are read back from the OS.
 fn processArgs(arena: std.mem.Allocator, loop: *uv.uv_loop_t) ![:null]?[*:0]u8 {
     switch (builtin.os.tag) {
-        // Passed verbatim: the whole command line as a single argument.
+        // Verbatim: the whole command line as a single argument.
         .windows => {
             const line = std.os.windows.peb().ProcessParameters.CommandLine;
             const utf8 = try std.unicode.wtf16LeToWtf8AllocZ(arena, line.Buffer.?[0 .. line.Length / 2]);
@@ -391,7 +385,6 @@ test "processArgs reads back this process's arguments" {
 
     const args = try processArgs(arena_state.allocator(), &loop);
     try testing.expect(args.len >= 1);
-    // On Windows the whole command line is one argument; it starts with the executable.
     try testing.expect(std.mem.find(u8, std.mem.span(args[0].?), "test") != null);
 }
 

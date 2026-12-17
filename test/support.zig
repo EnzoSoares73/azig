@@ -1,10 +1,7 @@
-//! End-to-end test helpers: a server on its own thread and a raw TCP client.
-
 const std = @import("std");
 const mem = std.mem;
 const azig = @import("azig");
 
-/// Waits until the server is accepting connections and returns the port it is listening on.
 pub fn waitUntilListening(server: anytype) !u16 {
     var attempts: usize = 0;
     while (attempts < 500) : (attempts += 1) {
@@ -14,7 +11,6 @@ pub fn waitUntilListening(server: anytype) !u16 {
     return error.ServerDidNotStart;
 }
 
-/// A server running on its own thread, from `startServer` until `stop`.
 pub fn RunningServer(comptime S: type) type {
     return struct {
         server: *S,
@@ -59,7 +55,6 @@ pub const raw_client = struct {
         try writer.interface.flush();
     }
 
-    /// Reads until the server closes the connection.
     pub fn receiveAll(stream: std.Io.net.Stream, allocator: mem.Allocator) ![]u8 {
         var buffer: [4096]u8 = undefined;
         var reader = stream.reader(io, &buffer);
@@ -70,13 +65,11 @@ pub const raw_client = struct {
         std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(ms) }, io) catch {};
     }
 
-    /// The exact bytes the server sends for a 200 response with this body and no headers.
     pub fn okResponse(allocator: mem.Allocator, body: []const u8) ![]u8 {
         return std.fmt.allocPrint(allocator, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
     }
 };
 
-/// Answers every request with "<path>:<body>", so responses show which request they belong to.
 pub fn echoPathAndBody(_: std.Io, request: *azig.Request, response: *azig.Response) !void {
     try response.print("{s}:{s}", .{ request.path, request.body orelse "" });
 }

@@ -1,4 +1,4 @@
-//! The timeouts of one event loop, all driven by a single libuv timer.
+//! The timeouts of one event loop, driven by a single libuv timer.
 
 const std = @import("std");
 const uv = @import("uv");
@@ -6,19 +6,15 @@ const util = @import("../util.zig");
 const List = std.DoublyLinkedList;
 
 pub const Kind = enum {
-    /// Nothing received while reading.
     idle,
-    /// A handler taking too long.
     handler,
-    /// A rejected client that keeps sending.
     linger,
 };
 
-/// Embedded in what times out, which must not move or be freed while it is armed.
+/// Must not move or be freed while armed.
 pub const Deadline = struct {
-    /// Null while disarmed.
     kind: ?Kind = null,
-    /// Loop time (uv_now) of expiry; valid while armed.
+    /// Loop time (uv_now).
     at: u64 = 0,
     node: List.Node = .{},
 
@@ -27,19 +23,15 @@ pub const Deadline = struct {
     }
 };
 
-/// One sorted list per kind. Re-arming moves a deadline to the tail, which is O(1) without libuv
-/// (except past deadlines of the same kind armed for longer), and the timer only tracks the
-/// earliest head. Overdue deadlines expire by kind, then by time.
+/// One sorted list per kind, so re-arming is usually an O(1) move to the tail.
 pub const Deadlines = struct {
     timer: uv.uv_timer_t,
-    /// Loop time `timer` is due, null if stopped. May precede every deadline (its own was
-    /// disarmed); it then just reschedules.
+    /// null if stopped. May precede every deadline; it then just reschedules.
     due: ?u64,
     lists: std.EnumArray(Kind, List),
     /// Called once the deadline is disarmed, so it may arm it again or free its owner.
     on_expired: *const fn (*Deadline, Kind) void,
 
-    /// The timer never keeps the loop alive by itself: it is stopped while nothing is armed.
     /// `self` must not move until the loop is closed.
     pub fn init(self: *Deadlines, loop: *uv.uv_loop_t, on_expired: *const fn (*Deadline, Kind) void) error{LoopInitFailed}!void {
         self.* = .{ .timer = undefined, .due = null, .lists = .initFill(.{}), .on_expired = on_expired };
@@ -47,16 +39,14 @@ pub const Deadlines = struct {
         self.timer.data = self;
     }
 
-    /// Sets the deadline to now + `duration` (milliseconds), replacing any previous one. Hot path
-    /// (every read): libuv is called only when the timer is idle or due later.
+    /// `duration` is in milliseconds. Hot path: avoids calling libuv when possible.
     pub fn arm(self: *Deadlines, deadline: *Deadline, kind: Kind, duration: u64) void {
         self.disarm(deadline);
 
         const now = uv.uv_now(self.timer.loop);
         deadline.at = now + duration;
         deadline.kind = kind;
-        // Keeps the list sorted. uv_now never goes back, so only a deadline armed for less than
-        // an earlier one of its kind can make this look past the tail.
+        // Only a deadline armed for less than an earlier one looks past the tail.
         const list = self.lists.getPtr(kind);
         var previous = list.last;
         while (previous) |node| : (previous = node.prev) {
@@ -73,7 +63,7 @@ pub const Deadlines = struct {
         deadline.kind = null;
         deadline.node = .{};
 
-        // Don't let a timer with nothing to do keep the loop alive (e.g. during shutdown).
+        // Don't let an idle timer keep the loop alive.
         if (self.due != null and self.earliest() == null) self.stopTimer();
     }
 
@@ -103,7 +93,6 @@ pub const Deadlines = struct {
 
         for (std.enums.values(Kind)) |kind| self.expire(kind, now);
 
-        // `on_expired` may have armed deadlines, never earlier than the remaining heads.
         if (self.earliest()) |due| {
             if (self.due != due) self.schedule(now, due);
         } else if (self.due != null) self.stopTimer();
@@ -124,7 +113,6 @@ const testing = std.testing;
 const Probe = struct {
     deadline: Deadline = .{},
     id: u8,
-    /// Armed again for this long when it expires.
     again: ?u64 = null,
 
     var deadlines: Deadlines = undefined;

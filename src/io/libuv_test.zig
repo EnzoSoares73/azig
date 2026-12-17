@@ -1,5 +1,3 @@
-//! Tests of the libuv `Io` (see `libuv.zig`).
-
 const std = @import("std");
 const uv = @import("uv");
 const Io = std.Io;
@@ -112,7 +110,6 @@ test "idle fibers are kept until a window goes by that didn't need them" {
                 var group: Io.Group = .init;
                 for (0..task_count) |_| group.async(io, nap, .{io});
                 try group.await(io);
-                // The second round reuses the first one's fibers.
                 try testing.expectEqual(task_count, lio.idle_count);
             }
 
@@ -121,7 +118,6 @@ test "idle fibers are kept until a window goes by that didn't need them" {
             try testing.expectEqual(task_count - 9, lio.pruneIdle(10));
             try testing.expectEqual(9, lio.idle_count);
 
-            // The fibers left still work.
             var group: Io.Group = .init;
             for (0..20) |_| group.async(io, nap, .{io});
             try group.await(io);
@@ -358,7 +354,7 @@ test "canceling takes back an offloaded function no thread has started" {
             while (!Shared.started.load(.acquire)) try sleepMs(io, 1);
 
             var second = io.async(offloadQueued, .{io});
-            try sleepMs(io, 10); // `second` is now waiting in the pool's queue.
+            try sleepMs(io, 10);
             try testing.expectError(error.Canceled, second.cancel(io));
 
             Shared.release.store(true, .release);

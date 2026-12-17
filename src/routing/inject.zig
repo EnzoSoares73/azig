@@ -1,6 +1,5 @@
-//! Fills handler and middleware parameters by type. The extractors of each middleware, and of the
-//! handler, are validated just before it runs, reporting all of its issues in one 400. A route's
-//! own middlewares and its handler share what they extract.
+//! Fills handler and middleware parameters by type. Extractors are validated just before the
+//! function that takes them runs.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -26,33 +25,27 @@ const json_media_type = "application/json";
 const failure = @import("../http/failure.zig");
 const Issue = failure.Issue;
 
-/// Every issue found by the extractors of one middleware or handler.
 const IssueList = struct {
     arena: std.mem.Allocator,
     list: std.ArrayList(Issue) = .empty,
-    /// A 422 rather than a 400: the body could not be parsed at all.
+    /// A 422 rather than a 400.
     malformed: bool = false,
 
-    /// Fails the request with a 400, or a 422, listing the issues.
     fn reject(self: *const IssueList, response: *Response) HttpError {
         const err = if (self.malformed) HttpError.UnprocessableContent else HttpError.BadRequest;
         return http_response.recordFailure(response, .{ .err = err, .issues = self.list.items });
     }
 };
 
-/// Where an extractor reports its issues, under its `location`.
 pub const Issues = struct {
     all: *IssueList,
     location: []const u8,
-    /// The extractor's `path`.
     path: []const u8,
 
-    /// An issue at the extractor's `path`.
     pub fn add(self: *Issues, message: []const u8) !void {
         return self.addAt(self.path, message);
     }
 
-    /// An issue at another path, like a field of the part the extractor reads.
     pub fn addAt(self: *Issues, path: []const u8, message: []const u8) !void {
         try self.all.list.append(self.all.arena, .{ .location = self.location, .path = path, .message = message });
     }
@@ -71,10 +64,9 @@ pub const Issues = struct {
     }
 };
 
-/// What an extractor reads the request from.
 pub const ExtractContext = struct {
     request: *const Request,
-    /// The request's arena, freed once the response has been sent.
+    /// Freed once the response has been sent.
     arena: std.mem.Allocator,
     io: std.Io,
 };
@@ -84,11 +76,11 @@ pub fn Extraction(comptime T: type) type {
     return union(enum) { ok: T, missing, invalid };
 }
 
-/// Comptime field linking an extractor type to its implementation, so it takes no space.
+/// Comptime field linking an extractor type to its implementation.
 const marker = "azig.extractor";
 const FieldAttributes = std.lang.Type.Struct.FieldAttributes;
 
-/// Has the fields of `Value` so handlers read `path.id`; a non-struct value is in `.value`.
+/// Has the fields of `Value`, so handlers read `path.id`; a non-struct is in `.value`.
 fn Extractor(comptime Value: type, comptime Impl: type) type {
     const m: FieldAttributes = .{ .@"comptime" = true, .default_value_ptr = &@as(Impl, .{}) };
     switch (@typeInfo(Value)) {
@@ -114,15 +106,12 @@ fn wrap(comptime T: type, value: anytype) T {
     return out;
 }
 
-/// What `unwrap` returns: the value an extractor type was made from.
 fn Unwrapped(comptime T: type) type {
     if (@typeInfo(T) != .@"struct" or !@hasField(T, marker))
         @compileError("unwrap takes a Path, Query, Body, Header, Cookie or SignedCookie, got " ++ @typeName(T));
     return @FieldType(Payload(@FieldType(T, marker).extract), "ok");
 }
 
-/// The plain value behind an extractor: the `NewUser` of an `azig.Body(NewUser)`, to pass on or
-/// store.
 pub fn unwrap(part: anytype) Unwrapped(@TypeOf(part)) {
     const Value = Unwrapped(@TypeOf(part));
     if (comptime @typeInfo(Value) != .@"struct" or @typeInfo(Value).@"struct".is_tuple) return part.value;
@@ -135,8 +124,6 @@ fn isForm(comptime B: type) bool {
     return @hasDecl(B, "form_schema");
 }
 
-/// The schema of `T`: `T` itself when it is a schema-validator validator or an `azig.Form`, or one
-/// derived from a plain type.
 fn SchemaOf(comptime T: type, comptime what: []const u8) type {
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
@@ -150,7 +137,6 @@ fn SchemaOf(comptime T: type, comptime what: []const u8) type {
     @compileError(what ++ " takes a struct or a schema-validator validator, got " ++ @typeName(T));
 }
 
-/// Path and query params are named, so only objects can hold them.
 fn FieldsSchemaOf(comptime T: type, comptime what: []const u8) type {
     const S = SchemaOf(T, what);
     if (!@hasDecl(S, "parseFieldsLeaky")) @compileError(what ++ " takes a struct or a schema-validator Schema, got " ++ @typeName(T));
@@ -168,7 +154,6 @@ fn readsText(comptime V: type) bool {
     return @hasDecl(V, "fromText") or @hasDecl(V, "fromTexts");
 }
 
-/// On a 415, `extractFor` sends the accepted types in `Accept-Post` or `Accept-Patch`.
 fn bodyType(request: *const Request, comptime accepted: []const []const u8) ![]const u8 {
     const value = try http_request.bodyContentType(request);
     _ = negotiation.matchContentType(accepted, value) catch |err| return switch (err) {
@@ -178,7 +163,6 @@ fn bodyType(request: *const Request, comptime accepted: []const []const u8) ![]c
     return value;
 }
 
-/// `result` is what a schema's parse function returned.
 fn extractionOf(comptime T: type, result: anytype, issues: *Issues) !Extraction(T) {
     switch (result) {
         .ok => |v| return .{ .ok = v },
@@ -214,8 +198,7 @@ pub fn Query(comptime T: type) type {
     });
 }
 
-/// A JSON body, or a form body (`azig.Form`), which sets the route's `consumes`. `T` is a plain
-/// struct or slice, a schema-validator validator or an `azig.Form`.
+/// `T` is a plain struct or slice, a schema-validator validator or an `azig.Form`.
 pub fn Body(comptime T: type) type {
     const B = SchemaOf(T, "Body");
     return Extractor(B.Type, struct {
@@ -248,7 +231,6 @@ pub fn Body(comptime T: type) type {
     });
 }
 
-/// Header names are case-insensitive; issues name the header in canonical form (`X-User`).
 pub fn Header(comptime name: []const u8) type {
     if (!http_header.isValidName(name)) @compileError("Header(\"" ++ name ++ "\"): not a valid header name");
     const canonical = comptime blk: {
@@ -279,8 +261,7 @@ pub fn Cookie(comptime name: []const u8) type {
     });
 }
 
-/// A cookie set with `Response.setSignedCookie`, verified with the injected `CookieSigner`. One
-/// that fails verification or has expired counts as missing.
+/// Needs an injected `CookieSigner`. Forged or expired cookies count as missing.
 pub fn SignedCookie(comptime name: []const u8) type {
     if (!http_header.isValidName(name)) @compileError("SignedCookie(\"" ++ name ++ "\"): not a valid cookie name");
     return Extractor([]const u8, struct {
@@ -293,8 +274,7 @@ pub fn SignedCookie(comptime name: []const u8) type {
     });
 }
 
-/// A handler's return value, sent as JSON. Build it with `.from(value)`. `T` is a plain struct or
-/// slice, or a schema-validator validator.
+/// A handler's return value, sent as JSON. Build it with `.from(value)`.
 pub fn Json(comptime T: type) type {
     const S = SchemaOf(T, "Json");
     if (isForm(S)) @compileError("Json cannot send an azig.Form");
@@ -348,7 +328,6 @@ fn paramTypes(comptime f: anytype) []const ?type {
     return @typeInfo(FnType(f)).@"fn".param_types;
 }
 
-/// A type with its own `extract` is its own implementation.
 fn ImplOf(comptime T: type) ?type {
     return comptime switch (@typeInfo(T)) {
         .@"struct" => if (@hasField(T, marker)) @FieldType(T, marker) else if (@hasDecl(T, "extract")) T else null,
@@ -368,7 +347,6 @@ fn isJson(comptime T: type) bool {
     return comptime @typeInfo(T) == .@"struct" and @hasDecl(T, "schema") and JsonWith(T.schema) == T;
 }
 
-/// The return type of `f` without its error set.
 fn Payload(comptime f: anytype) type {
     const R = @typeInfo(FnType(f)).@"fn".return_type orelse
         @compileError("the return type of " ++ @typeName(FnType(f)) ++ " must not be generic");
@@ -378,7 +356,6 @@ fn Payload(comptime f: anytype) type {
     };
 }
 
-/// The `Json(S)` a handler returns, through `?`, or null.
 fn JsonOf(comptime f: anytype) ?type {
     const P = Payload(f);
     const T = switch (@typeInfo(P)) {
@@ -397,7 +374,6 @@ fn checkReturn(comptime f: anytype, comptime where: []const u8, comptime is_hand
         @compileError(where ++ ": a handler returns void, []const u8, azig.Json(S) or an optional of those two, got " ++ @typeName(P));
 }
 
-/// Sends what a handler returned: a slice as is, a `Json` as JSON, null as no body.
 fn respond(comptime P: type, result: P, request: *const Request, response: *Response) !void {
     if (P == void) return;
     if (P == []const u8 or P == []u8) {
@@ -422,8 +398,7 @@ fn orderOf(comptime T: type) comptime_int {
     return if (@hasDecl(Impl, "order")) Impl.order else 4;
 }
 
-/// Each extractor once, so `Path(S)` and `?Path(S)` share one extraction. Sorted by `order` so
-/// issues are listed the same way whatever the declaration order.
+/// Each extractor once, sorted by `order` so issues are listed consistently.
 fn extractorTypes(comptime f: anytype, comptime middlewares: anytype) []const type {
     comptime {
         var distinct: []const type = &.{};
@@ -445,7 +420,6 @@ fn extractorTypes(comptime f: anytype, comptime middlewares: anytype) []const ty
     }
 }
 
-/// How `f` takes the extractor `T`: required when any of its parameters is.
 fn useOf(comptime f: anytype, comptime T: type) enum { none, optional, required } {
     comptime {
         const params = paramTypes(f);
@@ -455,8 +429,7 @@ fn useOf(comptime f: anytype, comptime T: type) enum { none, optional, required 
     }
 }
 
-/// Whether `f` takes an extractor of path params or the body. Such router middlewares are left
-/// out of 404 and 405 responses: without a route there are no params, nor a body it accepts.
+/// Middlewares that need a route are left out of 404 and 405 responses.
 pub fn needsRoute(comptime f: anytype) bool {
     for (paramTypes(f)) |maybe_t| {
         const T = extractorOf(maybe_t orelse continue) orelse continue;
@@ -469,7 +442,6 @@ pub fn needsRoute(comptime f: anytype) bool {
     return false;
 }
 
-/// The first param a `Path` of `f` requires that `path`, a route's full path, does not have.
 pub fn missingPathParam(comptime f: anytype, comptime path: []const u8) ?[]const u8 {
     for (paramTypes(f)) |maybe_t| {
         const T = extractorOf(maybe_t orelse continue) orelse continue;
@@ -493,12 +465,10 @@ fn hasParam(comptime path: []const u8, comptime name: []const u8) bool {
     return false;
 }
 
-/// What became of one extractor of a request.
 fn Extracted(comptime T: type) type {
     return union(enum) { pending, missing, value: T };
 }
 
-/// An `Extracted` per extractor, shared by the functions that take them.
 fn Store(comptime types: []const type) type {
     comptime {
         var slots: [types.len]type = undefined;
@@ -552,8 +522,6 @@ pub fn configFor(comptime f: anytype, comptime middlewares: anytype, comptime co
     }
 }
 
-/// Each type once, and none the injector already fills some other way, so a parameter's type
-/// always says where its value comes from.
 fn checkInjected(comptime Injected: type, comptime RequestContext: type) void {
     const type_info = @typeInfo(Injected);
     if (type_info != .@"struct" or !type_info.@"struct".is_tuple)
@@ -577,7 +545,6 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             return @ptrCast(@alignCast(next_mod.stateOf(action).chain.injected));
         }
 
-        /// `extract(ExtractContext, *Issues, ...)`: the parameters after `*Issues` are injected.
         fn extractArgs(comptime Impl: type, comptime where: []const u8, ctx: ExtractContext, issues: *Issues, action: Next) std.meta.ArgsTuple(FnType(Impl.extract)) {
             var args: std.meta.ArgsTuple(FnType(Impl.extract)) = undefined;
             args[0] = ctx;
@@ -592,8 +559,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             return args;
         }
 
-        /// Extracts what `f` takes and `store` doesn't hold yet. Fails with a 400 or 422 listing
-        /// every issue when any of those extractors rejects the request.
+        /// Skips what `store` already holds. Reports every issue at once.
         fn extractFor(comptime f: anytype, comptime where: []const u8, comptime types: []const type, store: *Store(types), action: Next) !void {
             const state = next_mod.stateOf(action);
             const response = state.response;
@@ -775,7 +741,6 @@ const Harness = struct {
     request: *TestRequest,
     response: *Response,
     context: TestContext,
-    /// The error the request failed with; the response then holds `problemJson`'s answer.
     failed: ?anyerror = null,
 
     fn setup(self: *Harness, raw: []const u8) !void {
@@ -803,7 +768,6 @@ const Harness = struct {
         self.finish(next_mod.of(&state));
     }
 
-    /// Runs the request, answering its error like the server does.
     fn finish(self: *Harness, action: Next) void {
         action.run() catch |err| {
             self.failed = err;
@@ -1418,7 +1382,6 @@ test "a form route rejects other media types and broken boundaries" {
     try testing.expectEqualStrings("multipart/form-data", h.response.headers.get("Accept-Post").?);
     h.deinit();
 
-    // Files can only be sent as multipart.
     try Upload.run(&h, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "title=x");
     try testing.expectEqual(@as(?anyerror, HttpError.UnsupportedMediaType), h.failed);
     h.deinit();

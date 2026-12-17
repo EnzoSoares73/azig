@@ -1,5 +1,3 @@
-//! End-to-end tests of routing: routers, middlewares, injected parameters, and content negotiation.
-
 const std = @import("std");
 const mem = std.mem;
 const testing = std.testing;
@@ -148,7 +146,6 @@ test "routes are chosen by path and method" {
         try testing.expect(mem.endsWith(u8, received, "\r\n\r\nuser 42"));
     }
     {
-        // HEAD is answered by the GET handler, without the body.
         const received = try routedRequest(allocator, port, "HEAD /users");
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
@@ -173,7 +170,6 @@ test "routes are chosen by path and method" {
         try testing.expect(mem.endsWith(u8, received, "\r\n\r\nqueued"));
     }
     {
-        // The handler overrides the router's default status.
         const received = try routedRequest(allocator, port, "PUT /jobs");
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
@@ -346,7 +342,6 @@ test "injected handlers get the parameters they declare, validated" {
     };
     const bodies = [_][]const u8{
         "\r\n\r\n7:Ana",
-        // The route's middleware is validated first, on its own.
         "\r\n\r\n{\"title\":\"Bad Request\",\"status\":400,\"errors\":[{\"location\":\"path_params\",\"path\":\"id\",\"message\":\"must be at least 1\"}]}",
         "\r\n\r\n",
         "\r\n\r\n{\"id\":7,\"name\":\"Ana\"}",
@@ -460,7 +455,6 @@ test "produces negotiates the response type from Accept" {
     const port = running.port;
 
     {
-        // No Accept: the first type.
         const received = try guardedRequest(allocator, port, "GET /doc", "");
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
@@ -475,7 +469,6 @@ test "produces negotiates the response type from Accept" {
         try testing.expect(mem.endsWith(u8, received, "\r\n\r\n<p>doc</p>"));
     }
     {
-        // HEAD keeps the type, drops the body.
         const received = try guardedRequest(allocator, port, "HEAD /doc", "Accept: text/html\r\n");
         defer allocator.free(received);
         try testing.expect(mem.find(u8, received, "Content-Type: text/html\r\n") != null);
@@ -491,7 +484,6 @@ test "produces negotiates the response type from Accept" {
         try testing.expect(mem.find(u8, received, "Content-Type: application/problem+json\r\n") != null);
     }
     {
-        // The handler's own Content-Type wins; a single type needs no Vary.
         const received = try guardedRequest(allocator, port, "GET /own", "Accept: application/*\r\n");
         defer allocator.free(received);
         try testing.expect(mem.startsWith(u8, received, "HTTP/1.1 200 OK\r\n"));
@@ -553,21 +545,17 @@ test "consumes checks the Content-Type of request bodies" {
         headers: []const u8,
         body: []const u8,
         status: []const u8,
-        /// Expected response body, or a header the response must contain.
         expect: []const u8 = "",
         absent: []const u8 = "",
     };
     const cases = comptime [_]Case{
-        // Accepted: the handler sees the media type without parameters.
         .{ .line = "POST /items", .headers = "Content-Type: application/json; charset=utf-8\r\n", .body = "{}", .status = "200 OK", .expect = "\r\n\r\napplication/json" },
         .{ .line = "POST /items", .headers = "Content-Type: image/png\r\n", .body = "png", .status = "200 OK", .expect = "\r\n\r\nimage/png" },
         .{ .line = "GET /items", .headers = "", .body = "", .status = "200 OK", .expect = "\r\n\r\nnone" },
         .{ .line = "POST /items", .headers = "", .body = "", .status = "200 OK", .expect = "\r\n\r\nnone" },
-        // Unsupported: 415, advertising what POST and PATCH accept.
         .{ .line = "POST /items", .headers = "Content-Type: text/plain\r\n", .body = "hi", .status = "415 Unsupported Media Type", .expect = "Accept-Post: application/json, image/*\r\n" },
         .{ .line = "PATCH /items", .headers = "Content-Type: text/plain\r\n", .body = "hi", .status = "415 Unsupported Media Type", .expect = "Accept-Patch: application/json, image/*\r\n" },
         .{ .line = "PUT /items", .headers = "Content-Type: text/plain\r\n", .body = "hi", .status = "415 Unsupported Media Type", .absent = "Accept-P" },
-        // A body without Content-Type is application/octet-stream.
         .{ .line = "POST /items", .headers = "", .body = "hi", .status = "415 Unsupported Media Type" },
         .{ .line = "POST /items", .headers = "Content-Type: json\r\n", .body = "{}", .status = "400 Bad Request" },
         .{ .line = "POST /items", .headers = "Content-Type: application/json\r\nContent-Type: text/plain\r\n", .body = "{}", .status = "400 Bad Request" },
@@ -632,7 +620,6 @@ test "on_error formats the errors of the routes below it, misses and malformed r
 
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "GET /conflict", "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain\r\nContent-Length: 25\r\n\r\nplain 409 /conflict taken" },
-        // The original error is not sent.
         .{ "GET /crash", "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 17\r\n\r\nplain 500 /crash " },
         .{ "GET /nope", "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 16\r\n\r\nplain 404 /nope " },
         .{ "GET /api/conflict", "\r\n\r\n{\"title\":\"Conflict\",\"status\":409,\"detail\":\"taken\"}" },

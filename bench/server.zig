@@ -1,5 +1,4 @@
-//! The server `bench/wrk.sh` benchmarks, with one route per scenario. The worker layout comes
-//! from build options (`zig build bench -Dbench-workers=4 ...`).
+//! The server `bench/wrk.sh` benchmarks, with one route per scenario.
 
 const std = @import("std");
 const azig = @import("azig");
@@ -39,7 +38,6 @@ fn json() azig.Json([]const User) {
     });
 }
 
-/// Static memory, so only sending the body is measured.
 fn bytes(path: azig.Path(struct { size: u32 })) []const u8 {
     return payload[0..@min(path.size, payload.len)];
 }

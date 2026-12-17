@@ -8,10 +8,8 @@ pub const Field = struct {
     value: []const u8,
 };
 
-/// How a stored name is compared with the one looked up.
 pub const Eql = *const fn (stored: []const u8, name: []const u8) bool;
 
-/// Iterates over every value of one name in a list of fields.
 pub const ValueIterator = struct {
     items: []const Field,
     name: []const u8,
@@ -32,18 +30,15 @@ pub fn exact(stored: []const u8, name: []const u8) bool {
     return mem.eql(u8, stored, name);
 }
 
-/// A read-only list of name/value pairs, in order. Repeated names are kept.
 pub const View = struct {
     list: []const Field = &.{},
     eql: Eql = exact,
 
-    /// The first value of `name`.
     pub fn get(self: View, name: []const u8) ?[]const u8 {
         var values = self.getAll(name);
         return values.next();
     }
 
-    /// Every value of `name`, in order.
     pub fn getAll(self: View, name: []const u8) ValueIterator {
         return .{ .items = self.list, .name = name, .eql = self.eql };
     }
@@ -57,8 +52,6 @@ pub const View = struct {
     }
 };
 
-/// Ordered name/value pairs (headers, query parameters). Repeated names are kept.
-/// Only the list is owned; names and values are borrowed.
 pub const Fields = struct {
     allocator: Allocator,
     list: std.ArrayList(Field) = .empty,
@@ -112,7 +105,6 @@ pub const Fields = struct {
         if (!found) try self.append(name, value);
     }
 
-    /// Removes every value of `name`.
     pub fn remove(self: *Fields, name: []const u8) void {
         var i: usize = 0;
         while (i < self.list.items.len) {
@@ -134,7 +126,6 @@ pub const Fields = struct {
         self.list.clearRetainingCapacity();
     }
 
-    /// Empties the list for reuse, keeping its capacity unless it grew unusually large.
     pub fn reset(self: *Fields) void {
         shrinkOrClear(&self.list, self.allocator, max_retained);
     }

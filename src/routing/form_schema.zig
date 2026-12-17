@@ -14,7 +14,7 @@ const default_limits: form.Options = .{};
 pub const FileConfig = struct {
     required: bool = true,
     max_size: ?usize = null,
-    /// Media ranges the declared `Content-Type` of the file must match, such as `image/*`.
+    /// Media ranges, such as `image/*`.
     types: []const []const u8 = &.{},
 };
 
@@ -80,7 +80,6 @@ pub const FormConfig = struct {
     max_part_header_size: u32 = default_limits.max_part_header_size,
 };
 
-/// The file field a plain struct's field of type `F` stands for, or null for a text field.
 fn plainFile(comptime F: type, comptime has_default: bool) ?FileField {
     const optional = @typeInfo(F) == .optional;
     const X = if (optional) @typeInfo(F).optional.child else F;
@@ -94,13 +93,11 @@ fn plainFile(comptime F: type, comptime has_default: bool) ?FileField {
     };
 }
 
-/// The default value of a field of `T`, or null.
 fn defaultOf(comptime T: type, comptime name: []const u8) @FieldType(T, name) {
     const attrs = @typeInfo(T).@"struct".field_attrs[std.meta.fieldIndex(T, name).?];
     return attrs.defaultValue(@FieldType(T, name)) orelse return null;
 }
 
-/// The fields of a form, by how they are sent.
 const Fields = struct {
     text: []const []const u8 = &.{},
     files: []const NamedFile = &.{},
@@ -134,7 +131,6 @@ fn fieldsOf(comptime definition: anytype) Fields {
     return out;
 }
 
-/// The schema of the text fields `names` of a plain struct.
 fn PlainText(comptime T: type, comptime names: []const []const u8) type {
     const info = @typeInfo(T).@"struct";
     var types: [names.len]type = undefined;
@@ -157,7 +153,6 @@ fn PlainText(comptime T: type, comptime names: []const []const u8) type {
     return S;
 }
 
-/// The schema of the text fields `names` of a literal of validators.
 fn LiteralText(comptime definition: anytype, comptime names: []const []const u8) type {
     var types: [names.len]type = undefined;
     var attrs: [names.len]FieldAttributes = undefined;
@@ -169,7 +164,6 @@ fn LiteralText(comptime definition: anytype, comptime names: []const []const u8)
     return sv.Schema(Definition{}, .{});
 }
 
-/// What a literal of validators parses into: `TextValue`'s fields and the files, as declared.
 fn LiteralValue(comptime definition: anytype, comptime TextValue: type) type {
     const names = @typeInfo(@TypeOf(definition)).@"struct".field_names;
     var types: [names.len]type = undefined;
@@ -187,9 +181,8 @@ fn LiteralValue(comptime definition: anytype, comptime TextValue: type) type {
     return @Struct(.auto, null, names, &types, &attrs);
 }
 
-/// A form body schema for `Body`. `definition` is a plain struct, whose files are `File` or
-/// `[]const File` fields, or a literal with schema-validator validators for text fields, and
-/// `FormFile` and `FormFiles` for files.
+/// `definition` is a plain struct with `File` or `[]const File` fields for files, or a literal of
+/// schema-validator validators, `FormFile` and `FormFiles`.
 pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
     checkDefinition(definition);
     const fields = fieldsOf(definition);
@@ -199,7 +192,6 @@ pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
         pub const form_schema = true;
         pub const required = config.required;
         pub const Type = if (isPlain(definition)) definition else LiteralValue(definition, Text.Type);
-        /// Files can only be sent as multipart.
         pub const media_types: []const []const u8 = if (fields.files.len > 0)
             &.{multipart_type}
         else
@@ -220,7 +212,6 @@ pub fn Form(comptime definition: anytype, comptime config: FormConfig) type {
 
         pub const Error = error{ InvalidContentType, Unsupported, TooLarge, OutOfMemory };
 
-        /// `content_type` must already be one of `media_types`.
         pub fn parseLeaky(arena: mem.Allocator, content_type: []const u8, body: []const u8) Error!Outcome {
             const data = form.parse(arena, content_type, body, .{
                 .max_parts = config.max_parts,
@@ -252,7 +243,6 @@ fn malformedIssues(arena: mem.Allocator, content_type: []const u8) ![]const Issu
     return issues;
 }
 
-/// Adds the issues `found` in the text fields `names`, and those of the ones sent as files.
 fn checkText(arena: mem.Allocator, data: *const form.FormData, comptime names: []const []const u8, found: []const Issue, issues: *std.ArrayList(Issue)) !void {
     for (found) |issue| {
         if (!sentAsFileInstead(data, names, issue)) try issues.append(arena, issue);
@@ -262,8 +252,7 @@ fn checkText(arena: mem.Allocator, data: *const form.FormData, comptime names: [
     }
 }
 
-/// schema-validator reports a text field sent as a file as missing; `checkText` reports
-/// `must not be a file` instead.
+/// schema-validator reports these as missing; `checkText` has a better message.
 fn sentAsFileInstead(data: *const form.FormData, comptime names: []const []const u8, issue: Issue) bool {
     if (issue.code != .required or issue.segments.len != 1) return false;
     const field = switch (issue.segments[0]) {
@@ -276,7 +265,6 @@ fn sentAsFileInstead(data: *const form.FormData, comptime names: []const []const
     return false;
 }
 
-/// The value of the field `file` of `T`, once `checkFiles` has passed.
 fn fileValue(arena: mem.Allocator, data: *const form.FormData, comptime T: type, comptime file: NamedFile) !@FieldType(T, file.name) {
     if (!file.field.multiple) {
         if (file.field.required) return data.file(file.name).?;

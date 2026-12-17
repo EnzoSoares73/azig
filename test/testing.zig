@@ -1,5 +1,3 @@
-//! `azig.testing`, used as an application's own tests would.
-
 const std = @import("std");
 const azig = @import("azig");
 const testing = std.testing;
@@ -93,7 +91,6 @@ test "requests go through middlewares, extractors and typed responses" {
     try testing.expectEqual(.created, put.status);
     try testing.expectEqualStrings("{\"id\":8,\"name\":\"Bob\"}", put.body);
 
-    // The request context starts over, and earlier responses stay valid.
     try testing.expectEqualStrings("nobody", (try (try client.request(.GET, "/users/7", .{})).json(User)).name);
     try testing.expectEqualStrings("{\"id\":7,\"name\":\"Ana\"}", got.body);
     try testing.expectEqual(3, db.visits);

@@ -6,7 +6,7 @@ pub const Mode = enum {
     query,
 };
 
-/// `dest` may be `src`: decoding never writes ahead of what it has read.
+/// `dest` may be `src`.
 pub fn decode(dest: []u8, src: []const u8, comptime mode: Mode) error{Invalid}![]u8 {
     std.debug.assert(dest.len >= src.len);
     var w: usize = 0;

@@ -6,13 +6,12 @@ const negotiation = @import("../http/negotiation.zig");
 const HttpError = @import("../http/http_error.zig").HttpError;
 const ResolvedRouteConfig = @import("router.zig").ResolvedRouteConfig;
 
-/// What continues a request: middlewares take it to call `run`.
+/// Middlewares call `run` to continue the request.
 pub const Next = struct {
     pub const Fn = *const fn (Next) anyerror!void;
 
     state: *const anyopaque,
 
-    /// Runs the rest of the request: the next middleware, or the handler.
     pub fn run(self: Next) !void {
         const state = stateOf(self);
         const chain = state.chain;
@@ -45,16 +44,12 @@ pub const Chain = struct {
     endpoint: Next.Fn,
     index: u8 = 0,
     allow: []const u8 = "",
-    /// Typed again where parameters are filled (see `inject.zig`).
     injected: *const anyopaque = undefined,
     request_context: *anyopaque = undefined,
     config: *const ResolvedRouteConfig = &ResolvedRouteConfig.default,
-    /// What a route's own middlewares and handler have extracted so far, while they run.
     extracted: ?*anyopaque = null,
 };
 
-/// `consumes` and `produces` are checked after the router's middlewares, before the route's own
-/// middlewares and handler.
 pub fn checkRoute(action: Next) !void {
     const state = stateOf(action);
     if (state.chain.config.consumes.len > 0) try checkContentType(state);
@@ -85,7 +80,6 @@ fn checkContentType(state: *const State) !void {
     };
 }
 
-/// Lists the media types a 415 would have accepted.
 pub fn addAcceptHeader(request: *const Request, response: *Response, accepted: []const u8) !void {
     switch (request.method) {
         .POST => try response.addHeader("Accept-Post", accepted),

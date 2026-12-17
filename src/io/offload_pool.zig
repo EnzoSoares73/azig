@@ -1,4 +1,3 @@
-//! A bounded pool of threads for work that must not run on an event loop.
 const std = @import("std");
 const sync = @import("sync.zig");
 
@@ -15,7 +14,6 @@ pub const OffloadPool = struct {
 
     pub const Job = struct {
         node: std.DoublyLinkedList.Node = .{},
-        /// Runs on one of the pool's threads.
         run: *const fn (job: *Job) void,
         queued: bool = false,
     };
@@ -77,7 +75,7 @@ pub const OffloadPool = struct {
                 pool.work_available.waitUncancelable(sync.io(), &pool.mutex);
                 pool.idle -= 1;
             }
-            const node = pool.queue.popFirst() orelse return; // Stopping, and nothing left.
+            const node = pool.queue.popFirst() orelse return;
             pool.queued -= 1;
             const job: *Job = @fieldParentPtr("node", node);
             job.queued = false;
@@ -120,7 +118,7 @@ test "every submitted job runs, on at most max_threads threads" {
         try pool.submit(&job.job);
     }
     try testing.expect(pool.threads.items.len <= 2);
-    pool.deinit(); // Runs whatever is still queued first.
+    pool.deinit();
     try testing.expectEqual(@as(usize, jobs.len), counter.load(.monotonic));
 }
 

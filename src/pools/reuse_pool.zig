@@ -1,18 +1,17 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// A pool of objects that keep their allocations between uses: `release` resets an object
-/// instead of destroying it. `Ops` provides `init(Allocator) T`, `reset(*T)` and
-/// `deinit(*T)`. Not thread-safe.
+/// `release` resets objects instead of destroying them. `Ops` provides `init(Allocator) T`,
+/// `reset(*T)` and `deinit(*T)`. Not thread-safe.
 pub fn ReusePool(comptime T: type, comptime Ops: type) type {
     return struct {
         allocator: Allocator,
         free: ?*Node = null,
         free_count: usize = 0,
-        /// Every node, so `deinit` also frees objects still in use and `prune` can unlink one.
+        /// Includes objects in use.
         all: std.DoublyLinkedList = .{},
         in_use: usize = 0,
-        /// The most objects in use at once since the last `prune`.
+        /// The most objects in use since the last `prune`.
         peak: usize = 0,
 
         const Self = @This();
@@ -68,9 +67,8 @@ pub fn ReusePool(comptime T: type, comptime Ops: type) type {
             self.in_use -= 1;
         }
 
-        /// Destroys the free objects beyond what the busiest moment since the last call needed,
-        /// keeping at least `floor` objects in all, and starts a new window. Returns how many were
-        /// destroyed. The most recently released survive: they are the likeliest to be in cache.
+        /// Destroys the free objects the peak since the last call didn't need, keeping at least
+        /// `floor` in all. Returns how many were destroyed.
         pub fn prune(self: *Self, floor: usize) usize {
             const keep_free = @max(floor, self.peak) -| self.in_use;
             self.peak = self.in_use;
@@ -101,8 +99,7 @@ pub fn ReusePool(comptime T: type, comptime Ops: type) type {
     };
 }
 
-/// `Ops` for objects the pool only allocates: they own nothing, and come back holding whatever
-/// their last user left.
+/// `Ops` for objects that own nothing. They come back uncleared.
 pub fn Plain(comptime T: type) type {
     return struct {
         pub fn init(_: Allocator) T {
@@ -144,7 +141,6 @@ test "released objects are reset and handed out again" {
     try testing.expectEqual(@as(usize, 0), again.list.items.len);
     try testing.expectEqual(capacity, again.list.capacity);
 
-    // Not released: deinit frees it anyway.
     _ = try pool.acquire();
 }
 
@@ -159,11 +155,11 @@ test "prune keeps what the busiest moment of the window needed" {
         pool.release(item);
     }
 
-    // In use: 6, free: 4, peak: 10. Nothing goes in the window that saw the peak.
+    // In use: 6, free: 4, peak: 10.
     try testing.expectEqual(@as(usize, 0), pool.prune(2));
     try testing.expectEqual(@as(usize, 4), pool.free_count);
 
-    // The next window peaked at 6: the 4 free objects are no longer needed.
+    // Peak: 6.
     try testing.expectEqual(@as(usize, 4), pool.prune(2));
     try testing.expectEqual(@as(usize, 0), pool.free_count);
     try testing.expectEqual(@as(usize, 6), pool.all.len());

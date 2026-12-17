@@ -1,5 +1,4 @@
-//! A router tree with middlewares, path params, route config and content negotiation.
-//! Run it with `zig build run-routing`, then try:
+//! Router tree, middlewares and content negotiation. Run with `zig build run-routing`, then:
 //!   curl localhost:2500/api/v1/users/42 -H "X-User: ana"
 //!   curl localhost:2500/api/v1/report -H "X-User: ana" -H "Accept: text/csv"
 
@@ -29,19 +28,17 @@ pub fn main(init: std.process.Init) !void {
     try azig.Server(.{}).run(init.gpa, router, .{});
 }
 
-/// Runs for every request, including the ones that match no route.
 fn logRequest(request: *azig.Request, next: azig.Next) !void {
     std.log.info("{t} {s}", .{ request.method, request.path });
     try next.run();
 }
 
-/// Runs for every path under /api/v1, so unknown ones get a 401 rather than a 404.
+/// Also runs for unknown paths under /api/v1: they get a 401, not a 404.
 fn authenticate(request: *azig.Request, next: azig.Next) !void {
     if (request.headers.get("X-User") == null) return error.Unauthorized;
     try next.run();
 }
 
-/// Runs for this route only, before the handler's parameters are validated.
 fn requireAdmin(user: azig.Header("X-User"), next: azig.Next) !void {
     if (!std.mem.eql(u8, user.value, "admin")) return error.Forbidden;
     try next.run();
@@ -56,7 +53,7 @@ fn listUsers(response: *azig.Response) void {
 }
 
 fn createUser(response: *azig.Response) void {
-    response.body = "created"; // 201, from the route config
+    response.body = "created";
 }
 
 fn getUser(path: azig.Path(UserId), response: *azig.Response) !void {
@@ -67,7 +64,6 @@ fn getPost(path: azig.Path(PostId), response: *azig.Response) !void {
     try response.print("post {d} of user {d}", .{ path.post, path.id });
 }
 
-/// The response's `Content-Type` holds the type the client's Accept header picked.
 fn report(response: *azig.Response) void {
     response.body = if (std.mem.eql(u8, response.headers.get("Content-Type").?, "text/csv")) "month,total\njan,3\n" else "[{\"month\":\"jan\",\"total\":3}]";
 }

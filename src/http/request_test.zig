@@ -1,5 +1,3 @@
-//! Tests of request parsing (see `request.zig`).
-
 const std = @import("std");
 const mem = std.mem;
 const testing = std.testing;
@@ -7,7 +5,6 @@ const http_request = @import("request.zig");
 const Request = http_request.Request;
 const HttpError = @import("http_error.zig").HttpError;
 
-/// A parsed request and the bytes it points into.
 const Parsed = struct {
     slot: http_request.Slot,
     raw: []u8,
@@ -215,14 +212,10 @@ test "parseChunkedBody joins the chunks and rejects malformed bodies" {
     const cases = [_]struct { []const u8, anyerror![]const u8 }{
         .{ "7\r\nMozilla\r\n9\r\nDeveloper\r\n7\r\nNetwork\r\n0\r\n\r\n", "MozillaDeveloperNetwork" },
         .{ "A\r\n0123456789\r\n0\r\n\r\n", "0123456789" },
-        // An empty chunk in the middle ends the body.
         .{ "5\r\nHello\r\n0\r\n\r\n5\r\nWorld\r\n0\r\n\r\n", HttpError.BadRequest },
-        // No last chunk.
         .{ "5\r\nHello\r\n5\r\nWorld\r\n", HttpError.BadRequest },
         .{ "XYZ\r\nHello\r\n0\r\n\r\n", error.InvalidCharacter },
-        // The chunk size goes past the end of the body.
         .{ "50\r\nHello\r\n0\r\n\r\n", HttpError.BadRequest },
-        // No CRLF after the chunk data.
         .{ "5\r\nHello0\r\n\r\n", HttpError.BadRequest },
         .{ "5\r\nHello\r\n0\r\n\r\nExtra content that shouldn't be here", HttpError.BadRequest },
     };
@@ -300,7 +293,6 @@ test "bodyLength with an incomplete chunked body waits for more" {
 }
 
 test "bodyLength is not fooled by a terminator inside chunk data" {
-    // The chunk data is "0\r\n\r\n", not the last chunk.
     try testing.expectEqual(@as(?usize, null), try testBodyLength(chunked_head, "5\r\n0\r\n\r\n\r\n"));
 
     const body = "5\r\n0\r\n\r\n\r\n0\r\n\r\n";
@@ -378,11 +370,9 @@ test "headLength edge cases" {
     try testing.expectEqual(@as(?usize, null), http_request.headLength("\n", 0));
     try testing.expectEqual(@as(?usize, null), http_request.headLength("\r\n\r", 0));
     try testing.expectEqual(@as(?usize, 4), http_request.headLength("\r\n\r\n", 0));
-    // Bare LFs and lone CRs do not terminate the head.
     try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\n\n", 0));
     try testing.expectEqual(@as(?usize, null), http_request.headLength("GET / HTTP/1.1\r\n\n\r\n", 0));
     try testing.expectEqual(@as(?usize, 18), http_request.headLength("GET / HTTP/1.1\r\n\r\n", 0));
-    // Long enough to hit the vectorized path.
     const long_head = comptime blk: {
         var head: []const u8 = "GET / HTTP/1.1\r\n";
         for (0..20) |_| head = head ++ "X-Header: some value here\r\n";
@@ -425,7 +415,6 @@ test "parseRequest keeps every value of other repeated headers, in order" {
 }
 
 test "parseRequest rejects invalid header names and line endings" {
-    // No whitespace before the colon (RFC 9112 §5.1).
     try testing.expectError(HttpError.BadRequest, testParse("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length : 5\r\n\r\n"));
     try testing.expectError(HttpError.BadRequest, testParse("GET / HTTP/1.1\r\nHost: example.com\r\n: value\r\n\r\n"));
     try testing.expectError(HttpError.BadRequest, testParse("GET / HTTP/1.1\r\nHost: example.com\rX-Other: 1\r\n\r\n"));

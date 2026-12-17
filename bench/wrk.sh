@@ -26,13 +26,11 @@ OUT=$(mktemp -d)
 variants=("$@")
 [ ${#variants[@]} -eq 0 ] && variants=(single:true:0:1 threads8:true:0:8 proc8:true:8:1 proc4x2:true:4:2 proc8_shared:false:8:1)
 
-# Sets `path` and `args` (extra wrk arguments) for a scenario.
 scenario_args() {
     args=()
     case "$1" in
         empty) path=/ ;;
         json) path=/json ;;
-        # What a browser sends.
         headers) path=/ args=(
             -H 'User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
             -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8'
@@ -48,7 +46,6 @@ scenario_args() {
         ) ;;
         large) path=/bytes/1048576 ;;
         upload) path=/upload args=(-s bench/upload.lua) ;;
-        # Handlers waiting on something slow, like a database.
         sleep) path=/sleep/10 ;;
         *) echo "unknown scenario: $1" >&2; exit 1 ;;
     esac
