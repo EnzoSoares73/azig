@@ -155,74 +155,31 @@ fn validateHeader(name: []const u8, value: []const u8) Response.Error!void {
 /// Serializes the response into `out`, replacing its contents. `out`'s existing
 /// capacity is reused, so a buffer kept across responses only allocates when it grows.
 /// On error `out` is left empty (its capacity is kept).
-pub fn serializeInto(self: *Response, allocator: std.mem.Allocator, out: *std.ArrayList(u8), send_body: bool) !void {
+pub fn serializeInto(self: *Response, allocator: mem.Allocator, out: *std.ArrayList(u8), send_body: bool) mem.Allocator.Error!void {
     out.clearRetainingCapacity();
+    errdefer out.clearRetainingCapacity();
 
-    const size = calculateSerializedSize(self, send_body);
-    try out.ensureTotalCapacity(allocator, size);
+    var digits: [std.fmt.count("{d}", .{std.math.maxInt(u64)})]u8 = undefined;
 
-    var writer = std.Io.Writer.fixed(out.allocatedSlice()[0..size]);
-    try writeToStream(self, &writer, send_body);
-    std.debug.assert(writer.end == size);
-
-    out.items.len = size;
-}
-
-fn calculateSerializedSize(self: *Response, send_body: bool) usize {
-    var size: usize = 0;
-
-    const status_text = reasonPhrase(self.status);
-    size += "HTTP/1.1 ".len;
-    size += std.fmt.count("{d}", .{@backingInt(self.status)});
-    size += " ".len;
-    size += status_text.len;
-    size += "\r\n".len;
+    const status = digits[0..std.fmt.printInt(&digits, @backingInt(self.status), 10, .lower, .{})];
+    try appendParts(out, allocator, &.{ "HTTP/1.1 ", status, " ", reasonPhrase(self.status), "\r\n" });
 
     for (slotOf(self).headers.items()) |field| {
-        size += field.name.len;
-        size += ": ".len;
-        size += field.value.len;
-        size += "\r\n".len;
+        try appendParts(out, allocator, &.{ field.name, ": ", field.value, "\r\n" });
     }
 
-    const content_length = "Content-Length";
-    const len = if (self.body) |b| b.len else 0;
-    size += content_length.len;
-    size += ": ".len;
-    size += std.fmt.count("{d}", .{len});
-    size += "\r\n".len;
-
-    size += "\r\n".len;
-
-    if (send_body) {
-        if (self.body) |b| {
-            size += b.len;
-        }
-    }
-
-    return size;
+    const body = self.body orelse "";
+    const content_length = digits[0..std.fmt.printInt(&digits, body.len, 10, .lower, .{})];
+    // Together with the body, so that a large one grows the buffer only once.
+    try appendParts(out, allocator, &.{ "Content-Length: ", content_length, "\r\n\r\n", if (send_body) body else "" });
 }
 
-fn writeToStream(self: *Response, writer: *std.Io.Writer, send_body: bool) !void {
-    try writer.print("HTTP/1.1 {d} {s}\r\n", .{
-        @backingInt(self.status),
-        reasonPhrase(self.status),
-    });
-
-    for (slotOf(self).headers.items()) |field| {
-        try writer.print("{s}: {s}\r\n", .{ field.name, field.value });
-    }
-
-    const len = if (self.body) |b| b.len else 0;
-    try writer.print("Content-Length: {d}\r\n", .{len});
-
-    try writer.writeAll("\r\n");
-
-    if (send_body) {
-        if (self.body) |b| {
-            try writer.writeAll(b);
-        }
-    }
+/// Appends every part, growing `out` at most once.
+inline fn appendParts(out: *std.ArrayList(u8), allocator: mem.Allocator, parts: []const []const u8) mem.Allocator.Error!void {
+    var len: usize = 0;
+    for (parts) |part| len += part.len;
+    try out.ensureUnusedCapacity(allocator, len);
+    for (parts) |part| out.appendSliceAssumeCapacity(part);
 }
 
 fn reasonPhrase(status: std.http.Status) []const u8 {
@@ -341,23 +298,44 @@ test "Response with no body" {
     try testing.expect(mem.endsWith(u8, response_str, "\r\n\r\n"));
 }
 
-test "Response calculateSerializedSize" {
+test "Response serializeInto replaces the buffer's contents and reuses its capacity" {
     var slot = init(testing.allocator);
     defer deinit(&slot);
     const response = &slot.response;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
 
     try response.addHeader("Content-Type", "text/html");
     response.body = "<html></html>";
+    const expected = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\n\r\n<html></html>";
 
-    const size = calculateSerializedSize(response, true);
-    const expected_size =
-        "HTTP/1.1 200 OK\r\n".len +
-        "Content-Type: text/html\r\n".len +
-        "Content-Length: 12\r\n".len +
-        "\r\n".len +
-        "<html></html>".len;
+    try serializeInto(response, testing.allocator, &out, true);
+    try testing.expectEqualStrings(expected, out.items);
 
-    try testing.expectEqual(expected_size, size);
+    try serializeInto(response, testing.failing_allocator, &out, true);
+    try testing.expectEqualStrings(expected, out.items);
+}
+
+test "Response serializeInto leaves the buffer empty when out of memory" {
+    var slot = init(testing.allocator);
+    defer deinit(&slot);
+    const response = &slot.response;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    try serializeInto(response, testing.allocator, &out, true);
+    const capacity = out.capacity;
+
+    // The head fits, the body does not.
+    const body = try testing.allocator.alloc(u8, capacity);
+    defer testing.allocator.free(body);
+    @memset(body, 'A');
+    response.body = body;
+
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, serializeInto(response, failing.allocator(), &out, true));
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try testing.expectEqual(capacity, out.capacity);
 }
 
 test "Response without send_body keeps Content-Length but omits the body (HEAD)" {
