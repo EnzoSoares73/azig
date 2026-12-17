@@ -18,6 +18,7 @@ const supervisor = @import("supervisor.zig");
 const sockets = @import("sockets.zig");
 const GenericConnection = @import("connection.zig").Connection;
 const TaskOwner = @import("connection.zig").TaskOwner;
+const Hub = @import("../websocket/topics.zig").Hub;
 const Plan = @import("plan.zig").Plan;
 const Mode = @import("plan.zig").Mode;
 const cpuCount = @import("plan.zig").cpuCount;
@@ -46,6 +47,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
         /// Must outlive the server.
         jobs: []const Job = &.{},
         job_runs: []JobRun = &.{},
+        hub: Hub,
 
         const Self = @This();
         const Connection = GenericConnection(RequestContext);
@@ -115,6 +117,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
                 .config = options.config,
                 .injected = options.inject,
                 .jobs = options.jobs,
+                .hub = .{ .allocator = allocator },
                 .routes = routing.Compiled(Injected, RequestContext, router).table,
             };
         }
@@ -343,7 +346,7 @@ pub fn Server(comptime Injected: type, comptime RequestContext: type) type {
             const job_run: *JobRun = @ptrCast(@alignCast(arg.?));
             var arena: std.heap.ArenaAllocator = .init(job_run.server.allocator);
             defer arena.deinit();
-            return job_run.job.run(io, &job_run.server.injected, arena.allocator());
+            return job_run.job.run(io, &job_run.server.injected, arena.allocator(), &job_run.server.hub);
         }
 
         fn internalJobs(ctx: *Context) [1]scheduler.Job {

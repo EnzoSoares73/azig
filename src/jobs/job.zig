@@ -3,13 +3,15 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 pub const Scope = @import("scheduler.zig").Scope;
 const fieldIndexOfType = @import("../util.zig").fieldIndexOfType;
+const Hub = @import("../websocket/topics.zig").Hub;
+const isTopic = @import("../websocket/websocket.zig").isTopic;
 
 pub fn Job(comptime Injected: type) type {
     return struct {
         name: []const u8,
         interval: Io.Duration,
         scope: Scope,
-        run: *const fn (io: Io, injected: *const Injected, arena: Allocator) anyerror!void,
+        run: *const fn (io: Io, injected: *const Injected, arena: Allocator, hub: *Hub) anyerror!void,
 
         const Self = @This();
 
@@ -17,9 +19,9 @@ pub fn Job(comptime Injected: type) type {
             scope: Scope = .once,
         };
 
-        /// `f` takes, in any order, `std.Io`, a `std.mem.Allocator` (an arena freed after each run)
-        /// and injected values, and returns `void` or `!void`. Runs never overlap: those a slow run
-        /// overlaps are skipped.
+        /// `f` takes, in any order, `std.Io`, a `std.mem.Allocator` (an arena freed after each run),
+        /// `azig.Topic`s and injected values, and returns `void` or `!void`. Runs never overlap:
+        /// those a slow run overlaps are skipped.
         pub fn every(name: []const u8, interval: Io.Duration, comptime f: anytype, opts: Options) Self {
             return .{ .name = name, .interval = interval, .scope = opts.scope, .run = Thunk(f).run };
         }
@@ -36,7 +38,7 @@ pub fn Job(comptime Injected: type) type {
             if (!returns_ok) @compileError(where ++ " must return void or !void, not " ++ @typeName(R));
 
             return struct {
-                fn run(io: Io, injected: *const Injected, arena: Allocator) anyerror!void {
+                fn run(io: Io, injected: *const Injected, arena: Allocator, hub: *Hub) anyerror!void {
                     var args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
                     inline for (info.param_types, 0..) |maybe_t, i| {
                         const T = maybe_t orelse @compileError(where ++ ": parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " is anytype");
@@ -44,10 +46,12 @@ pub fn Job(comptime Injected: type) type {
                             io
                         else if (T == Allocator)
                             arena
+                        else if (comptime isTopic(T))
+                            .{ .hub = hub }
                         else if (comptime fieldIndexOfType(Injected, T)) |k|
                             injected[k]
                         else
-                            @compileError(where ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T) ++ "; jobs take std.Io, std.mem.Allocator and the server's injected values");
+                            @compileError(where ++ ": can't fill parameter " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of type " ++ @typeName(T) ++ "; jobs take std.Io, std.mem.Allocator, azig.Topic and the server's injected values");
                     }
                     return @call(.auto, f, args);
                 }
@@ -81,7 +85,8 @@ test "every fills parameters by type, in any order" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const injected: struct { *Counter } = .{&counter};
-    try job.run(testing.io, &injected, arena.allocator());
+    var hub: Hub = .{ .allocator = testing.allocator };
+    try job.run(testing.io, &injected, arena.allocator(), &hub);
     try testing.expectEqual(@as(u32, 1), counter.runs);
 }
 
@@ -89,5 +94,6 @@ test "jobs run once per server by default, and return their errors" {
     const J = Job(@Tuple(&.{}));
     const job: J = .every("fail", .fromMilliseconds(10), failRun, .{});
     try testing.expectEqual(Scope.once, job.scope);
-    try testing.expectError(error.Boom, job.run(testing.io, &.{}, testing.allocator));
+    var hub: Hub = .{ .allocator = testing.allocator };
+    try testing.expectError(error.Boom, job.run(testing.io, &.{}, testing.allocator, &hub));
 }

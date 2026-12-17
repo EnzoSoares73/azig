@@ -141,6 +141,7 @@ pub fn SchemaOf(comptime T: type, comptime what: []const u8) type {
         },
         // Derive only takes structs, so borrow the validator it gives a field.
         .pointer => return sv.Derive(struct { value: T }, .{}).schema_fields.value,
+        .@"union" => @compileError(what ++ " can't take the plain union " ++ @typeName(T) ++ "; describe its variants with sv.Union"),
         else => {},
     }
     @compileError(what ++ " takes a struct or a schema-validator validator, got " ++ @typeName(T));
@@ -565,7 +566,7 @@ fn checkInjected(comptime Injected: type, comptime RequestContext: type) void {
         if (websocket.of(T) != null)
             @compileError("cannot inject " ++ @typeName(T) ++ ": handlers get their own");
         const reserved = [_]type{ std.Io, *Request, *const Request, *Response, std.mem.Allocator, Next, ExtractContext, *Issues };
-        if (std.mem.findScalar(type, &reserved, T) != null or (RequestContext != void and T == *RequestContext))
+        if (std.mem.findScalar(type, &reserved, T) != null or websocket.isTopic(T) or (RequestContext != void and T == *RequestContext))
             @compileError("cannot inject " ++ @typeName(T) ++ ": azig already fills parameters of that type");
     }
 }
@@ -665,6 +666,8 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                     args[i] = injected(action)[k];
                 } else if (comptime RequestContext != void and T == *RequestContext) {
                     args[i] = @ptrCast(@alignCast(state.chain.request_context));
+                } else if (comptime websocket.isTopic(T)) {
+                    args[i] = .{ .hub = state.chain.inbox.?.hub };
                 } else if (comptime T == @TypeOf(socket)) {
                     args[i] = socket;
                 } else if (comptime T == Next) {

@@ -68,6 +68,7 @@ A handler declares the parameters it needs, in any order, and gets them filled f
 | `*azig.Request` or `*const azig.Request`   | The raw request: method, path, headers, query and path params, body.          |
 | `std.Io`                                   | The `Io` to wait through (see [Handlers and std.Io](#handlers-and-stdio)).   |
 | `std.mem.Allocator`                        | The request's arena, freed once the response has been sent.                   |
+| `azig.Topic(...)`                          | Publishes to WebSockets. See [Topics](#topics).                                     |
 | Injected types, `*RequestContext`          | [Injected values and the request context](#injected-values-and-the-request-context). |
 | `azig.Path(S)`, `azig.Query(S)`, `azig.Body(S)`, `azig.Header(name)` | Parts of the request, [validated](#validation).     |
 | `azig.Next`                              | Only in [middlewares](#middlewares): what continues the request.              |
@@ -722,8 +723,8 @@ fn chat(path: azig.Path(Room), ws: *ChatSocket) !void {
 
 | Setting            | Default | Description                                                                              |
 |--------------------|---------|------------------------------------------------------------------------------------------|
-| `Receive`          | none    | A plain struct or a schema, read from JSON. Without it, `receive` gives a message's `kind` (`.text` or `.binary`) and `data`. |
-| `Send`             | none    | A plain struct or a schema, sent as JSON. Without it, use `ws.send(.text, data)` or `ws.send(.binary, data)`. |
+| `Receive`          | none    | A plain struct or a schema-validator validator, read from JSON. Without it, `receive` gives a union of `.text` and `.binary`; `message.bytes()` reads either. |
+| `Send`             | none    | A plain struct or a schema-validator validator, sent as JSON. Without it, use `ws.send(.{ .text = data })` or `ws.send(.{ .binary = data })`. |
 | `protocols`        | none    | Subprotocols, most preferred first. `ws.protocol` is the one agreed on, if any.          |
 | `max_message_size` | 1 MiB   | In bytes. A larger message closes the connection with `1009`.                            |
 
@@ -736,6 +737,28 @@ fn chat(path: azig.Path(Room), ws: *ChatSocket) !void {
   failing (`1011`, with the error logged).
 * **Use `ws` only inside the handler**, not from offloaded code.
 * **Don't allocate from the request's arena for each message**: it is only freed once the handler returns.
+
+For several kinds of message, use a `sv.Union`, whose `tag` is the JSON key that names the kind:
+
+```zig
+const ChatSocket = azig.WebSocket(.{
+    .Receive = sv.Union(.{
+        .say = sv.Schema(.{ .text = sv.String(.{ .min = 1, .max = 500 }) }, .{}),
+        .typing = sv.Schema(.{}, .{}),
+    }, .{ .tag = "type" }),
+    .Send = sv.Union(.{
+        .said = sv.Derive(struct { text: []const u8 }, .{}),
+        .typing = sv.Schema(.{}, .{}),
+    }, .{ .tag = "type" }),
+});
+
+fn chat(ws: *ChatSocket) !void {
+    while (try ws.receive()) |message| switch (message) {
+        .say => |say| try ws.send(.{ .said = .{ .text = say.text } }), // {"type":"said","text":"hi"}
+        .typing => try ws.send(.{ .typing = .{} }),
+    };
+}
+```
 
 Middlewares run before the connection is upgraded, so they can still refuse it with an error response,
 and `next.run()` returns once it is closed. A request that is not a WebSocket handshake gets a `426`.
@@ -757,9 +780,46 @@ const router: azig.Router = .{
 | `origins`       | same origin | Origins that may connect; others get a `403`. `"*"` allows all. Requests without an `Origin`, which don't come from browsers, always pass. |
 | `ping_interval` | 30 s        | How often silent clients are pinged. One that doesn't answer before the next ping is disconnected. |
 | `send_timeout`  | 15 s        | How long a client may go without reading what it is sent.                         |
+| `max_backlog`   | 1 MiB       | How far behind on [published messages](#topics) a client may be before it is disconnected, in bytes. |
 
 Browsers let any site open a WebSocket to yours, with the user's cookies, and [CORS](#cors) does not
 apply. That is what `origins` is for. Behind a proxy that changes the `Host` header, list your origins.
+
+### Topics
+
+A topic sends messages to many sockets at once. Sockets join one by name with `subscribe`:
+
+```zig
+fn chat(path: azig.Path(Room), ws: *ChatSocket) !void {
+    const room = try ws.subscribe(path.room);
+    while (try ws.receive()) |message| {
+        try room.publish(.{ .room = path.room, .text = message.text });
+    }
+}
+```
+
+`room.publish` sends to every subscriber, this socket included, and `room.publishToOthers` to all but
+this one. The socket leaves when its handler returns, or earlier with `room.leave()`.
+
+Elsewhere, take an `azig.Topic` of the socket's type. Handlers, middlewares and [jobs](#jobs) can:
+
+```zig
+fn announce(path: azig.Path(Room), body: azig.Body(Announcement), topic: azig.Topic(ChatSocket)) !void {
+    try topic.publish(path.room, .{ .room = path.room, .text = body.text });
+}
+```
+
+Both take what the socket's `send` takes. Each type of socket has its own topics, so the same name in
+two of them doesn't clash. Sockets of the same type, like every `azig.WebSocket(.{})`, share theirs.
+
+* **`publish` doesn't wait** for the messages to be sent. Nothing is kept for later: only sockets
+  subscribed at that moment get them.
+* **A topic's messages arrive in the same order** at every subscriber. One sent with `ws.send` may
+  arrive before those published just earlier.
+* **Slow clients don't hold others back.** One that falls `max_backlog` behind is disconnected, with
+  `1013`.
+* **Topics stay within a process.** With [worker processes](#threads-and-processes), or several
+  servers, pass messages between them with something like Redis.
 
 ## Jobs
 
@@ -784,7 +844,7 @@ fn purgeSessions(io: std.Io, arena: std.mem.Allocator, db: *Db) !void {
 ```
 
 A job function takes, in any order, `std.Io`, a `std.mem.Allocator` (an arena freed after each
-run) and [injected values](#injected-values-and-the-request-context), and returns `void` or `!void`.
+run), [`azig.Topic`s](#topics) and [injected values](#injected-values-and-the-request-context), and returns `void` or `!void`.
 It runs on an event loop like a handler, so the same [rules](#handlers-and-stdio) apply: wait through
 its `io`, and `yield` or `offload` long computations.
 
@@ -937,7 +997,8 @@ test "users are created" {
 * `request` takes a `.body` for anything other than JSON. Set its `Content-Type` in `.headers`.
 * `client.websocket("/rooms/1", .{})` opens a [WebSocket](#websockets), with `send`, `sendJson`, `receive`,
   `receiveJson` and `close`, which returns the handler's error. If the handshake was refused,
-  `response.status` is not `.switching_protocols`.
+  `response.status` is not `.switching_protocols`. The handler runs in another thread: before publishing
+  to a [topic](#topics), wait for a message it sends after subscribing.
 * Handlers run on `std.testing.io`, one request at a time. Timeouts and jobs don't run, and of the
   config only `limits.max_payload_size` has an effect.
 
@@ -959,3 +1020,4 @@ of their methods only work on ones azig has made.
 | [`cookies`](examples/cookies.zig)            | Setting, reading, signing and clearing cookies             |
 | [`jobs`](examples/jobs.zig)                  | Jobs with `.once` and `.per_process` scopes                |
 | [`websocket`](examples/websocket.zig)        | Typed and raw WebSocket messages, and a push-only socket   |
+| [`rooms`](examples/rooms.zig)                | Chat rooms with topics, and publishing from an HTTP handler |

@@ -30,6 +30,7 @@ pub const Failure = @import("http/failure.zig").Failure;
 pub const Issue = @import("http/failure.zig").Issue;
 pub const problemJson = @import("http/failure.zig").problemJson;
 pub const WebSocket = @import("websocket/websocket.zig").WebSocket;
+pub const Topic = @import("websocket/websocket.zig").Topic;
 pub const WebSocketMessage = @import("websocket/frame.zig").Message;
 pub const CloseCode = @import("websocket/frame.zig").CloseCode;
 pub const JobScope = @import("jobs/scheduler.zig").Scope;

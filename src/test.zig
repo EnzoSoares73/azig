@@ -54,6 +54,7 @@ test {
     _ = @import("websocket/frame.zig");
     _ = @import("websocket/handshake.zig");
     _ = @import("websocket/session.zig");
+    _ = @import("websocket/topics.zig");
     _ = @import("websocket/websocket.zig");
 
     std.testing.refAllDecls(@This());

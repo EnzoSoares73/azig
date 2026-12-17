@@ -23,6 +23,7 @@ const Deadlines = @import("deadlines.zig").Deadlines;
 const DeadlineKind = @import("deadlines.zig").Kind;
 const WebSocketSession = @import("../websocket/session.zig").Session;
 const Upgrade = @import("../websocket/session.zig").Upgrade;
+const Inbox = @import("../websocket/topics.zig").Inbox;
 const logger = std.log.scoped(.server);
 
 const max_head_size: usize = suggested_buffer_size;
@@ -160,6 +161,7 @@ pub fn Connection(comptime RequestContext: type) type {
             max_payload_size: u64,
             /// Shared by every WebSocket: libuv fills it right before `onRead`.
             websocket_buffer: [suggested_buffer_size]u8,
+            inbox: Inbox,
 
             pub fn initPools(ctx: *Context) mem.Allocator.Error!void {
                 ctx.request_allocator = try .initPreheated(ctx.allocator, ctx.pool_size);
@@ -373,6 +375,7 @@ pub fn Connection(comptime RequestContext: type) type {
             var upgrade: Upgrade = .{ .context = state, .startFn = startWebSocket };
             var dispatch: Dispatch = .init(ctx.routes, ctx.lio.io(), ctx.injected, request_context, request, response);
             dispatch.state.chain.upgrade = &upgrade;
+            dispatch.state.chain.inbox = &ctx.inbox;
             // Any other phase means the request has already timed out or been dropped.
             if (state.phase == .processing) {
                 if (dispatch.handler_timeout) |timeout| ctx.deadlines.arm(&state.deadline, .handler, timeout);
@@ -602,7 +605,7 @@ pub fn Connection(comptime RequestContext: type) type {
             const upgraded = try ctx.allocator.create(Upgraded);
             errdefer ctx.allocator.destroy(upgraded);
             upgraded.* = .{
-                .session = .init(ctx.lio.io(), ctx.allocator, args.max_message_size, .{ .context = state, .func = onWebSocketChange }),
+                .session = .init(ctx.lio.io(), ctx.allocator, .{ .max_message_size = args.max_message_size, .max_backlog = args.config.websocket.max_backlog }, .{ .context = state, .func = onWebSocketChange }),
                 .ping_interval = util.milliseconds(args.config.websocket.ping_interval),
                 .send_timeout = util.milliseconds(args.config.websocket.send_timeout),
                 .handler_timeout = args.config.handler_timeout orelse ctx.handler_timeout,

@@ -16,6 +16,8 @@ pub const Options = struct {
     ping_interval: std.Io.Duration = .fromSeconds(30),
     /// How long a client may go without reading what it is sent.
     send_timeout: std.Io.Duration = .fromSeconds(15),
+    /// Bytes. A client this far behind on published messages is disconnected.
+    max_backlog: usize = 1024 * 1024,
 };
 
 const accept_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";

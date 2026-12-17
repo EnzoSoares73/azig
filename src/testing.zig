@@ -16,6 +16,7 @@ const Dispatch = @import("routing/dispatch.zig").Dispatch;
 const frame = @import("websocket/frame.zig");
 const Session = @import("websocket/session.zig").Session;
 const Upgrade = @import("websocket/session.zig").Upgrade;
+const topics = @import("websocket/topics.zig");
 const checkRequestContext = @import("routing/dispatch.zig").checkRequestContext;
 
 pub const Header = Field;
@@ -63,12 +64,12 @@ pub const WebSocket = struct {
     const io = std.testing.io;
     const timeout: std.Io.Duration = .fromSeconds(5);
 
-    pub fn send(self: *WebSocket, kind: frame.Kind, data: []const u8) !void {
-        try self.sendFrame(kind.opcode(), data);
+    pub fn send(self: *WebSocket, message: frame.Message) !void {
+        try self.sendFrame(message.opcode(), message.bytes());
     }
 
     pub fn sendJson(self: *WebSocket, value: anytype) !void {
-        try self.send(.text, try std.json.Stringify.valueAlloc(self.arena.allocator(), value, .{}));
+        try self.send(.{ .text = try std.json.Stringify.valueAlloc(self.arena.allocator(), value, .{}) });
     }
 
     /// Null once the server has closed the connection. Waits for at most 5 seconds.
@@ -76,8 +77,8 @@ pub const WebSocket = struct {
         while (true) {
             const opcode, const payload = try self.receiveFrame() orelse return null;
             switch (opcode) {
-                .text => return .{ .kind = .text, .data = payload },
-                .binary => return .{ .kind = .binary, .data = payload },
+                .text => return .{ .text = payload },
+                .binary => return .{ .binary = payload },
                 .close => {
                     if (payload.len >= 2) {
                         self.close_code = @fromBackingInt(std.mem.readInt(u16, payload[0..2], .big));
@@ -94,7 +95,7 @@ pub const WebSocket = struct {
     /// Ignores fields `T` does not have.
     pub fn receiveJson(self: *WebSocket, comptime T: type) !T {
         const message = try self.receive() orelse return error.ConnectionClosed;
-        return std.json.parseFromSliceLeaky(T, self.arena.allocator(), message.data, .{ .ignore_unknown_fields = true });
+        return std.json.parseFromSliceLeaky(T, self.arena.allocator(), message.bytes(), .{ .ignore_unknown_fields = true });
     }
 
     /// Closes the connection, waits for the handler to return, and returns its error, if any.
@@ -140,7 +141,7 @@ pub const WebSocket = struct {
     fn start(context: *anyopaque, args: Upgrade.Start) anyerror!*Session {
         const self: *WebSocket = @ptrCast(@alignCast(context));
         const arena = self.arena.allocator();
-        self.session = .init(io, arena, args.max_message_size, null);
+        self.session = .init(io, arena, .{ .max_message_size = args.max_message_size, .max_backlog = args.config.websocket.max_backlog }, null);
         self.response = .of(arena, args.response, null);
         self.answered.set(io);
         return &self.session.?;
@@ -186,6 +187,9 @@ pub fn Client(comptime contexts: Contexts) type {
         injected: Injected,
         max_payload_size: u64,
         websockets: std.ArrayList(*WebSocket) = .empty,
+        hub: topics.Hub,
+        /// Set on the first request, once the client has its final address.
+        inbox: ?topics.Inbox = null,
 
         const Self = @This();
 
@@ -205,11 +209,13 @@ pub fn Client(comptime contexts: Contexts) type {
                 .table = routing.Compiled(Injected, RequestContext, router).table,
                 .injected = options.inject,
                 .max_payload_size = options.config.limits.max_payload_size,
+                .hub = .{ .allocator = allocator },
             };
         }
 
         pub fn deinit(self: *Self) void {
             for (self.websockets.items) |socket| socket.deinit();
+            if (self.inbox) |*inbox| inbox.deinit();
             self.arena.deinit();
             self.* = undefined;
         }
@@ -228,8 +234,7 @@ pub fn Client(comptime contexts: Contexts) type {
 
             const err: ?anyerror = if (self.read(&request_slot.request, raw, options.body)) |_| blk: {
                 var request_context: RequestContext = if (RequestContext == void) {} else .{};
-                const dispatch: Dispatch = .init(self.table, std.testing.io, &self.injected, &request_context, &request_slot.request, response);
-                break :blk dispatch.run();
+                break :blk self.dispatchOf(&request_slot.request, response, &request_context).run();
             } else |err| blk: {
                 failure.respond(self.table.on_error, .{ .status = failure.statusOf(err), .err = err }, null, response);
                 break :blk err;
@@ -266,7 +271,7 @@ pub fn Client(comptime contexts: Contexts) type {
             request_context.* = if (RequestContext == void) {} else .{};
             try self.read(&request_slot.request, try writeHead(arena, .GET, target, .{ .headers = headers }), null);
 
-            const dispatch: Dispatch = .init(self.table, WebSocket.io, &self.injected, request_context, &request_slot.request, &response_slot.response);
+            const dispatch = self.dispatchOf(&request_slot.request, &response_slot.response, request_context);
             socket.handler = try WebSocket.io.concurrent(WebSocket.run, .{ socket, dispatch });
             socket.answered.waitUncancelable(WebSocket.io);
             self.websockets.appendAssumeCapacity(socket);
@@ -281,6 +286,16 @@ pub fn Client(comptime contexts: Contexts) type {
             else
                 try std.mem.concat(arena, Header, &.{ options.headers, &.{.{ .name = "Content-Type", .value = "application/json" }} });
             return self.request(method, target, .{ .headers = headers, .body = body });
+        }
+
+        fn dispatchOf(self: *Self, parsed: *http_request.Request, response: *http_response.Response, request_context: *RequestContext) Dispatch {
+            if (self.inbox == null) {
+                self.inbox = .{ .hub = &self.hub };
+                self.hub.connect(&self.inbox.?);
+            }
+            var dispatch: Dispatch = .init(self.table, std.testing.io, &self.injected, request_context, parsed, response);
+            dispatch.state.chain.inbox = &self.inbox.?;
+            return dispatch;
         }
 
         fn read(self: *Self, parsed: *http_request.Request, raw: []u8, body: ?[]const u8) HttpError!void {

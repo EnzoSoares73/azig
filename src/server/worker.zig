@@ -45,6 +45,7 @@ pub fn Worker(comptime internals: anytype) type {
             stop_signal: uv.uv_async_t,
             interrupt_signal: uv.uv_signal_t,
             terminate_signal: uv.uv_signal_t,
+            inbox_signal: uv.uv_async_t,
         };
 
         pub fn run(worker: *Self, source: Source) internals.Error!void {
@@ -61,6 +62,7 @@ pub fn Worker(comptime internals: anytype) type {
 
             try ctx.initPools();
             defer ctx.deinitPools();
+            defer ctx.inbox.deinit();
             logger.debug("Pools allocated", .{});
 
             var loop: uv.uv_loop_t = undefined;
@@ -98,6 +100,12 @@ pub fn Worker(comptime internals: anytype) type {
             try util.uvCheck(uv.uv_async_init(&loop, &handles.stop_signal, onStopSignal), "initialize the stop signal", error.StopSignalInitFailed);
             handles.stop_signal.data = worker;
             try worker.watchSignals(&loop, &handles, source);
+            try util.uvCheck(uv.uv_async_init(&loop, &handles.inbox_signal, onInboxSignal), "initialize the inbox signal", error.LoopInitFailed);
+            handles.inbox_signal.data = ctx;
+            uv.uv_unref(@ptrCast(&handles.inbox_signal));
+            ctx.inbox.wake = .{ .context = &handles.inbox_signal, .func = wakeInbox };
+            self.hub.connect(&ctx.inbox);
+            defer self.hub.disconnect(&ctx.inbox);
 
             internals.publishStopSignal(self, &worker.stop_signal, &handles.stop_signal);
             defer worker.retire();
@@ -130,6 +138,7 @@ pub fn Worker(comptime internals: anytype) type {
                 .deadlines = undefined,
                 .max_payload_size = config.limits.max_payload_size,
                 .websocket_buffer = undefined,
+                .inbox = .{ .hub = &server.hub },
             };
         }
 
@@ -204,6 +213,16 @@ pub fn Worker(comptime internals: anytype) type {
 
             uv.uv_walk(handle.*.loop, internals.closeConnectionHandle, null);
             if (worker.interrupt_signal != null and worker.channel == null) logger.info("Server stopping", .{});
+        }
+
+        fn wakeInbox(signal: *anyopaque) void {
+            _ = uv.uv_async_send(@ptrCast(@alignCast(signal)));
+        }
+
+        fn onInboxSignal(handle: [*c]uv.uv_async_t) callconv(.c) void {
+            const ctx: *internals.Context = @ptrCast(@alignCast(handle.*.data));
+            ctx.inbox.drain();
+            ctx.lio.drain();
         }
 
         fn onChannelRead(stream: [*c]uv.uv_stream_t, nread: isize, _: [*c]const uv.uv_buf_t) callconv(.c) void {

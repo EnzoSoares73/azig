@@ -40,6 +40,7 @@ pub const Session = struct {
     changed: Io.Condition = .init,
 
     decoder: frame.Decoder,
+    max_backlog: usize,
     inbox: std.Deque(Message) = .empty,
     inbox_size: usize = 0,
     /// Last returned by `receive`.
@@ -51,22 +52,30 @@ pub const Session = struct {
     peer_closed: bool = false,
     lost: bool = false,
 
+    /// Only for the handler.
+    subscribers: std.DoublyLinkedList = .{},
+
     pub const Hook = struct {
         context: *anyopaque,
         func: *const fn (context: *anyopaque) void,
     };
 
+    pub const Limits = struct {
+        max_message_size: usize,
+        max_backlog: usize,
+    };
+
     pub const ReceiveError = error{ConnectionClosed} || Io.Cancelable;
     pub const SendError = error{ ConnectionClosed, InvalidUtf8 } || mem.Allocator.Error || Io.Cancelable;
 
-    pub fn init(io: Io, allocator: mem.Allocator, max_message_size: usize, hook: ?Hook) Session {
-        return .{ .io = io, .allocator = allocator, .hook = hook, .decoder = .init(allocator, max_message_size) };
+    pub fn init(io: Io, allocator: mem.Allocator, limits: Limits, hook: ?Hook) Session {
+        return .{ .io = io, .allocator = allocator, .hook = hook, .decoder = .init(allocator, limits.max_message_size), .max_backlog = limits.max_backlog };
     }
 
     pub fn deinit(self: *Session) void {
         self.clearInbox();
         self.inbox.deinit(self.allocator);
-        if (self.current) |message| self.allocator.free(message.data);
+        if (self.current) |message| self.allocator.free(message.bytes());
         self.decoder.deinit();
         self.output.deinit(self.allocator);
         self.* = undefined;
@@ -82,7 +91,7 @@ pub const Session = struct {
     fn nextMessage(self: *Session) ReceiveError!?Message {
         self.lock();
         defer self.unlock();
-        if (self.current) |message| self.allocator.free(message.data);
+        if (self.current) |message| self.allocator.free(message.bytes());
         self.current = null;
         while (true) {
             if (self.inbox.popFront()) |message| {
@@ -98,14 +107,30 @@ pub const Session = struct {
         }
     }
 
-    pub fn send(self: *Session, kind: frame.Kind, data: []const u8) SendError!void {
-        if (kind == .text and !std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
+    pub fn send(self: *Session, message: Message) SendError!void {
+        try message.validate();
         {
             self.lock();
             defer self.unlock();
             while (!self.isEnding() and self.output.items.len >= max_queued) try self.changed.wait(self.io, &self.mutex);
             if (self.isEnding()) return error.ConnectionClosed;
-            try self.appendFrame(kind.opcode(), data);
+            try self.appendFrame(message.opcode(), message.bytes());
+            self.changed.broadcast(self.io);
+        }
+        self.callHook();
+    }
+
+    /// Queues a whole frame, without waiting for a slow client.
+    pub fn push(self: *Session, bytes: []const u8) void {
+        {
+            self.lock();
+            defer self.unlock();
+            if (self.isEnding()) return;
+            if (self.output.items.len >= self.max_backlog) {
+                self.fail(.try_again_later, "too slow");
+            } else {
+                self.output.appendSlice(self.allocator, bytes) catch self.drop();
+            }
             self.changed.broadcast(self.io);
         }
         self.callHook();
@@ -127,11 +152,7 @@ pub const Session = struct {
     pub fn feed(self: *Session, bytes: []const u8) void {
         self.lock();
         defer self.unlock();
-        self.decode(bytes) catch |err| {
-            self.input = .failed;
-            self.decoder.message.clearAndFree(self.allocator);
-            if (!self.close_queued) self.queueClose(frame.closeCodeOf(err), "");
-        };
+        self.decode(bytes) catch |err| self.fail(frame.closeCodeOf(err), "");
         self.changed.broadcast(self.io);
     }
 
@@ -140,8 +161,8 @@ pub const Session = struct {
         while (!self.lost and !self.peer_closed and self.input != .failed) {
             switch (try self.decoder.next(&rest) orelse return) {
                 .message => |decoded| if (!self.close_queued) {
-                    const message: Message = .{ .kind = decoded.kind, .data = try self.allocator.dupe(u8, decoded.data) };
-                    errdefer self.allocator.free(message.data);
+                    const message: Message = .of(decoded, try self.allocator.dupe(u8, decoded.bytes()));
+                    errdefer self.allocator.free(message.bytes());
                     try self.inbox.pushBack(self.allocator, message);
                     self.inbox_size += costOf(message);
                 },
@@ -222,6 +243,12 @@ pub const Session = struct {
         self.changed.broadcast(self.io);
     }
 
+    fn fail(self: *Session, code: frame.CloseCode, reason: []const u8) void {
+        self.input = .failed;
+        self.decoder.message.clearAndFree(self.allocator);
+        if (!self.close_queued) self.queueClose(code, reason);
+    }
+
     fn queueClose(self: *Session, code: ?frame.CloseCode, reason: []const u8) void {
         var buffer: [frame.max_control_len]u8 = undefined;
         self.close_queued = true;
@@ -238,12 +265,12 @@ pub const Session = struct {
     }
 
     fn clearInbox(self: *Session) void {
-        while (self.inbox.popFront()) |message| self.allocator.free(message.data);
+        while (self.inbox.popFront()) |message| self.allocator.free(message.bytes());
         self.inbox_size = 0;
     }
 
     fn costOf(message: Message) usize {
-        return message.data.len + @sizeOf(Message);
+        return message.bytes().len + @sizeOf(Message);
     }
 
     fn lock(self: *Session) void {
@@ -258,7 +285,7 @@ pub const Session = struct {
 const testing = std.testing;
 
 fn testSession(max_message_size: usize) Session {
-    return .init(testing.io, testing.allocator, max_message_size, null);
+    return .init(testing.io, testing.allocator, .{ .max_message_size = max_message_size, .max_backlog = 8 }, null);
 }
 
 fn expectOutput(expected: []const u8, session: *Session) !void {
@@ -274,10 +301,10 @@ test "messages are received in order, and null follows a proper close" {
     session.feed("\x81\x81\x00\x00\x00\x00a\x89\x81\x00\x00\x00\x00p\x82\x81\x00\x00\x00\x00b\x88\x82\x00\x00\x00\x00\x03\xe8");
     session.feed("ignored");
 
-    try testing.expectEqualDeep(Message{ .kind = .text, .data = "a" }, (try session.receive()).?);
-    try testing.expectEqualDeep(Message{ .kind = .binary, .data = "b" }, (try session.receive()).?);
+    try testing.expectEqualDeep(Message{ .text = "a" }, (try session.receive()).?);
+    try testing.expectEqualDeep(Message{ .binary = "b" }, (try session.receive()).?);
     try testing.expectEqual(null, try session.receive());
-    try testing.expectError(error.ConnectionClosed, session.send(.text, "late"));
+    try testing.expectError(error.ConnectionClosed, session.send(.{ .text = "late" }));
     try expectOutput("\x8a\x01p\x88\x02\x03\xe8", &session);
     try testing.expect(session.status().closed);
 }
@@ -286,7 +313,7 @@ test "a protocol error closes with its code, after the messages before it" {
     var session = testSession(4);
     defer session.deinit();
     session.feed("\x81\x81\x00\x00\x00\x00a\x81\x85\x00\x00\x00\x00");
-    try testing.expectEqualStrings("a", (try session.receive()).?.data);
+    try testing.expectEqualStrings("a", (try session.receive()).?.bytes());
     try testing.expectError(error.ConnectionClosed, session.receive());
     try expectOutput("\x88\x02\x03\xf1", &session);
     try testing.expect(!session.status().closed);
@@ -312,9 +339,9 @@ test "a lost connection ends receive and send with an error" {
     defer session.deinit();
     session.feed("\x81\x81\x00\x00\x00\x00a");
     session.lose();
-    try testing.expectEqualStrings("a", (try session.receive()).?.data);
+    try testing.expectEqualStrings("a", (try session.receive()).?.bytes());
     try testing.expectError(error.ConnectionClosed, session.receive());
-    try testing.expectError(error.ConnectionClosed, session.send(.binary, "x"));
+    try testing.expectError(error.ConnectionClosed, session.send(.{ .binary = "x" }));
 }
 
 test "queues are bounded" {
@@ -331,10 +358,18 @@ test "queues are bounded" {
     try testing.expect(!session.status().is_full);
 }
 
+test "a client too far behind on pushed frames is disconnected" {
+    var session = testSession(16);
+    defer session.deinit();
+    for (0..5) |_| session.push("\x81\x02hi");
+    try testing.expectError(error.ConnectionClosed, session.receive());
+    try expectOutput("\x81\x02hi\x81\x02hi\x88\x0a\x03\xf5too slow", &session);
+}
+
 test "text that is not UTF-8 is not sent" {
     var session = testSession(16);
     defer session.deinit();
-    try testing.expectError(error.InvalidUtf8, session.send(.text, "\xff"));
-    try session.send(.binary, "\xff");
+    try testing.expectError(error.InvalidUtf8, session.send(.{ .text = "\xff" }));
+    try session.send(.{ .binary = "\xff" });
     try expectOutput("\x82\x01\xff", &session);
 }

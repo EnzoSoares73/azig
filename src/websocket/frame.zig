@@ -17,21 +17,35 @@ pub const Opcode = enum(u4) {
     }
 };
 
-pub const Kind = enum {
-    text,
-    binary,
+pub const Message = union(enum) {
+    text: []const u8,
+    binary: []const u8,
 
-    pub fn opcode(self: Kind) Opcode {
+    const Kind = std.meta.Tag(Message);
+
+    pub fn of(kind: Kind, data: []const u8) Message {
+        return switch (kind) {
+            inline else => |tag| @unionInit(Message, @tagName(tag), data),
+        };
+    }
+
+    /// Whatever its kind.
+    pub fn bytes(self: Message) []const u8 {
+        return switch (self) {
+            inline else => |data| data,
+        };
+    }
+
+    pub fn opcode(self: Message) Opcode {
         return switch (self) {
             .text => .text,
             .binary => .binary,
         };
     }
-};
 
-pub const Message = struct {
-    kind: Kind,
-    data: []const u8,
+    pub fn validate(self: Message) error{InvalidUtf8}!void {
+        if (self == .text and !std.unicode.utf8ValidateSlice(self.text)) return error.InvalidUtf8;
+    }
 };
 
 pub const CloseCode = enum(u16) {
@@ -43,6 +57,7 @@ pub const CloseCode = enum(u16) {
     policy_violation = 1008,
     message_too_big = 1009,
     internal_error = 1011,
+    try_again_later = 1013,
     _,
 
     pub fn isSendable(self: CloseCode) bool {
@@ -142,7 +157,7 @@ pub const Decoder = struct {
     payload_read: u64 = 0,
 
     /// Null between messages.
-    kind: ?Kind = null,
+    kind: ?Message.Kind = null,
     message: std.ArrayList(u8) = .empty,
     control_buffer: [max_control_len]u8 = undefined,
 
@@ -230,7 +245,7 @@ pub const Decoder = struct {
         self.kind = null;
         const data = self.message.items;
         if (kind == .text and !std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
-        return .{ .message = .{ .kind = kind, .data = data } };
+        return .{ .message = .of(kind, data) };
     }
 };
 
@@ -348,7 +363,7 @@ const Transcript = struct {
                 return;
             };
             switch (event) {
-                .message => |m| try w.print("{t} {s}\n", .{ m.kind, m.data }),
+                .message => |m| try w.print("{t} {s}\n", .{ m, m.bytes() }),
                 .ping => |data| try w.print("ping {s}\n", .{data}),
                 .pong => |data| try w.print("pong {s}\n", .{data}),
                 .close => |close| {
@@ -411,7 +426,7 @@ test "every payload length encoding is read back" {
         defer decoder.deinit();
         var input: []const u8 = bytes;
         const event = (try decoder.next(&input)).?;
-        try testing.expectEqualSlices(u8, payload, event.message.data);
+        try testing.expectEqualSlices(u8, payload, event.message.bytes());
         try testing.expectEqual(0, input.len);
     }
 }
