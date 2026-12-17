@@ -159,6 +159,8 @@ pub const Decoder = struct {
     /// Null between messages.
     kind: ?Message.Kind = null,
     message: std.ArrayList(u8) = .empty,
+    /// How much of a text message is known to be UTF-8.
+    valid_len: usize = 0,
     control_buffer: [max_control_len]u8 = undefined,
 
     pub fn init(allocator: mem.Allocator, max_message_size: usize) Decoder {
@@ -206,6 +208,7 @@ pub const Decoder = struct {
             if ((header.opcode == .continuation) != (self.kind != null)) return error.ProtocolError;
             if (self.kind == null) {
                 self.message.clearRetainingCapacity();
+                self.valid_len = 0;
                 self.kind = if (header.opcode == .text) .text else .binary;
             }
             if (header.payload_len > self.max_message_size - self.message.items.len) return error.MessageTooBig;
@@ -225,7 +228,15 @@ pub const Decoder = struct {
             try self.message.addManyAsSlice(self.allocator, len);
         unmask(out, take(input, len), frame.mask, self.payload_read);
         self.payload_read += len;
+        if (!frame.opcode.isControl() and self.kind == .text) try self.validateText();
         return len == missing;
+    }
+
+    fn validateText(self: *Decoder) error{InvalidUtf8}!void {
+        const unchecked = self.message.items[self.valid_len..];
+        const len = unchecked.len - unfinishedLen(unchecked);
+        if (!std.unicode.utf8ValidateSlice(unchecked[0..len]) or !canStartCharacter(unchecked[len..])) return error.InvalidUtf8;
+        self.valid_len += len;
     }
 
     fn finishFrame(self: *Decoder) Error!?Event {
@@ -244,10 +255,36 @@ pub const Decoder = struct {
         const kind = self.kind.?;
         self.kind = null;
         const data = self.message.items;
-        if (kind == .text and !std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
+        if (kind == .text and self.valid_len < data.len) return error.InvalidUtf8;
         return .{ .message = .of(kind, data) };
     }
 };
+
+/// The length of a character cut short at the end of `bytes`.
+fn unfinishedLen(bytes: []const u8) usize {
+    var len: usize = 1;
+    while (len <= @min(bytes.len, 3)) : (len += 1) {
+        const byte = bytes[bytes.len - len];
+        if (byte & 0xc0 == 0x80) continue;
+        const full_len = std.unicode.utf8ByteSequenceLength(byte) catch return 0;
+        return if (full_len > len) len else 0;
+    }
+    return 0;
+}
+
+/// Whether more bytes can make `unfinished` a character. Its third byte can be any continuation.
+fn canStartCharacter(unfinished: []const u8) bool {
+    if (unfinished.len == 0) return true;
+    const min: u8, const max: u8 = switch (unfinished[0]) {
+        0xe0 => .{ 0xa0, 0xbf },
+        0xed => .{ 0x80, 0x9f },
+        0xf0 => .{ 0x90, 0xbf },
+        0xf4 => .{ 0x80, 0x8f },
+        0xc2...0xdf, 0xe1...0xec, 0xee...0xef, 0xf1...0xf3 => .{ 0x80, 0xbf },
+        else => return false,
+    };
+    return unfinished.len == 1 or (unfinished[1] >= min and unfinished[1] <= max);
+}
 
 fn take(input: *[]const u8, max: usize) []const u8 {
     const len = @min(max, input.len);
@@ -457,6 +494,53 @@ test "text must be UTF-8, checked across fragments" {
     });
     try expectFrames("InvalidUtf8\n", &.{.{ .opcode = .text, .payload = "\xc3" }});
     try expectFrames("InvalidUtf8\n", &.{.{ .opcode = .text, .payload = "\xed\xa0\x80" }});
+}
+
+test "text fails at its first invalid byte" {
+    // The frame declares 100 bytes, and most never arrive.
+    const start = "\x81\xe4\x00\x00\x00\x00";
+    for ([_][]const u8{ "ok\xff", "\xc0", "\xe0\x9f", "\xed\xa0", "\xf4\x90", "\xf5", "\xe2\x82x", "\x80" }) |text| {
+        const bytes = try mem.concat(testing.allocator, u8, &.{ start, text });
+        defer testing.allocator.free(bytes);
+        try expectDecoded("", bytes[0 .. bytes.len - 1], 1024);
+        try expectDecoded("InvalidUtf8\n", bytes, 1024);
+    }
+}
+
+test "text is rejected as soon as nothing could complete it" {
+    const interesting = [_]u8{ 'a', 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xff };
+    const canComplete = struct {
+        fn f(buffer: *[7]u8, len: usize, more: usize) bool {
+            if (std.unicode.utf8ValidateSlice(buffer[0..len])) return true;
+            if (more == 0) return false;
+            for ([_]u8{ 0x80, 0x90, 0xa0 }) |byte| {
+                buffer[len] = byte;
+                if (f(buffer, len + 1, more - 1)) return true;
+            }
+            return false;
+        }
+    }.f;
+    for (0..interesting.len * interesting.len * interesting.len * interesting.len) |n| {
+        var buffer: [7]u8 = undefined;
+        var rest = n;
+        for (buffer[0..4]) |*byte| {
+            byte.* = interesting[rest % interesting.len];
+            rest /= interesting.len;
+        }
+        const text = buffer[0..4].*;
+        var decoder: Decoder = .init(testing.allocator, 100);
+        defer decoder.deinit();
+        var header: []const u8 = "\x81\xe4\x00\x00\x00\x00";
+        _ = try decoder.next(&header);
+        for (1..5) |len| {
+            var input: []const u8 = text[len - 1 ..][0..1];
+            const accepted = if (decoder.next(&input)) |_| true else |_| false;
+            var attempt: [7]u8 = undefined;
+            @memcpy(attempt[0..len], text[0..len]);
+            try testing.expectEqual(canComplete(&attempt, len, 3), accepted);
+            if (!accepted) break;
+        }
+    }
 }
 
 test "the size limit covers a whole message and needs only its header" {
