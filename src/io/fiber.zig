@@ -9,6 +9,7 @@ const max_task_align = @import("libuv.zig").max_task_align;
 const OffloadPool = @import("offload_pool.zig").OffloadPool;
 
 const is_windows = builtin.os.tag == .windows;
+const stack_alignment: std.mem.Alignment = .fromByteUnits(std.heap.page_size_min);
 
 pub const WaitList = struct {
     list: std.DoublyLinkedList = .{},
@@ -142,7 +143,9 @@ pub const Fiber = struct {
             fiber.platform = win.CreateFiberEx(0, lio.options.stack_size, win.FIBER_FLAG_FLOAT_SWITCH, windowsEntry, fiber) orelse
                 return error.OutOfMemory;
         } else {
-            const stack = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), lio.options.stack_size);
+            // `alloc` would fill it in safe builds, committing all of it.
+            const ptr = std.heap.page_allocator.rawAlloc(lio.options.stack_size, stack_alignment, @returnAddress()) orelse return error.OutOfMemory;
+            const stack: []align(std.heap.page_size_min) u8 = @alignCast(ptr[0..lio.options.stack_size]);
             protectGuardPage(stack);
             fiber.platform = .{ .context = initialContext(stack, fiber), .stack = stack };
         }
@@ -170,9 +173,8 @@ pub const Fiber = struct {
         if (is_windows) {
             win.DeleteFiber(fiber.platform);
         } else {
-            // Debug `free` writes to the whole slice, which would fault on the guard page.
-            setGuardPage(fiber.platform.stack, .{ .READ = true, .WRITE = true });
-            std.heap.page_allocator.free(fiber.platform.stack);
+            // `free` would write to it, faulting on the guard page.
+            std.heap.page_allocator.rawFree(fiber.platform.stack, stack_alignment, @returnAddress());
         }
     }
 
@@ -267,14 +269,10 @@ pub const Fiber = struct {
 
     fn protectGuardPage(stack: []align(std.heap.page_size_min) u8) void {
         // Makes a stack overflow fault instead of corrupting memory.
-        setGuardPage(stack, .{});
-    }
-
-    fn setGuardPage(stack: []align(std.heap.page_size_min) u8, prot: std.posix.PROT) void {
         if (builtin.link_libc) {
-            _ = std.c.mprotect(@ptrCast(stack.ptr), std.heap.pageSize(), prot);
+            _ = std.c.mprotect(@ptrCast(stack.ptr), std.heap.pageSize(), .{});
         } else if (builtin.os.tag == .linux) {
-            _ = std.os.linux.mprotect(stack.ptr, std.heap.pageSize(), prot);
+            _ = std.os.linux.mprotect(stack.ptr, std.heap.pageSize(), .{});
         }
     }
 };

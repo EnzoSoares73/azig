@@ -9,6 +9,8 @@ pub const Kind = enum {
     idle,
     handler,
     linger,
+    ping,
+    send,
 };
 
 /// Must not move or be freed while armed.

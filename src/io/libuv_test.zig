@@ -1,4 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const util = @import("../util.zig");
+const Fiber = @import("fiber.zig").Fiber;
 const uv = @import("uv");
 const Io = std.Io;
 const net = Io.net;
@@ -775,4 +778,23 @@ test "a blocking fallback operation (UDP) does not block other tasks" {
             try testing.expectEqualStrings("datagram", try receiving.await(io));
         }
     }.run);
+}
+
+test "a new task's stack is only committed as it is used" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var loop: uv.uv_loop_t = undefined;
+    try util.initLoop(&loop);
+    defer util.closeLoop(&loop);
+    var lio: Libuv = undefined;
+    try lio.init(testing.allocator, &loop, .{ .stack_size = 256 * 1024 });
+    defer lio.deinit();
+
+    const fiber = try Fiber.create(&lio);
+    defer fiber.destroy();
+    const stack = fiber.platform.stack;
+    var pages: [256 * 1024 / std.heap.page_size_min]u8 = undefined;
+    try testing.expectEqual(.SUCCESS, std.os.linux.errno(std.os.linux.mincore(stack.ptr, stack.len, &pages)));
+    var resident: usize = 0;
+    for (pages[0 .. stack.len / std.heap.pageSize()]) |page| resident += page & 1;
+    try testing.expect(resident <= 2);
 }

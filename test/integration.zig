@@ -5,4 +5,5 @@ test {
     _ = @import("jobs.zig");
     _ = @import("process_isolation.zig");
     _ = @import("testing.zig");
+    _ = @import("websocket.zig");
 }

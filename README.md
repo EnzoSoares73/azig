@@ -15,6 +15,7 @@ It requires Zig 0.17.1
 * [Middlewares](#middlewares)
 * [Validation](#validation)
 * [Handlers and std.Io](#handlers-and-stdio)
+* [WebSockets](#websockets)
 * [Jobs](#jobs)
 * [Configuration](#configuration)
 * [Stopping the server](#stopping-the-server)
@@ -327,6 +328,7 @@ const router: azig.Router = .{ .routers = &.{.{
 | `max_payload_size` | server's | Largest accepted request body, in bytes, replacing the server's `limits.max_payload_size` (larger or smaller). See [Body size](#body-size). |
 | `handler_timeout`  | server's | How long the handler and its middlewares may run, replacing the server's `limits.handler_timeout`. `.max` for no limit. |
 | `on_error`         | `azig.problemJson` | Turns the errors requests end with into responses. See [Error responses](#error-responses). |
+| `websocket`        | see there | Allowed origins and timeouts of WebSocket routes. See [WebSockets](#websockets). |
 
 ### Content negotiation
 
@@ -697,6 +699,68 @@ Offloaded code runs in parallel with the loop and with other offloaded code:
 * **Anything it shares must be thread-safe**, like injected values.
   The request, response and arena are its own until it returns.
 
+## WebSockets
+
+A `GET` route becomes a WebSocket when its handler takes a `*azig.WebSocket(...)`. The handler runs
+once per connection, for as long as it is open, and takes any other [handler parameter](#handlers)
+except `*azig.Response` and `azig.Body`:
+
+```zig
+const ChatSocket = azig.WebSocket(.{
+    .Receive = sv.Schema(.{ .text = sv.String(.{ .min = 1, .max = 500 }) }, .{}),
+    .Send = struct { room: []const u8, text: []const u8 },
+});
+
+const router: azig.Router = .{ .routes = &.{.on(.GET, "/rooms/:room", chat, .{})} };
+
+fn chat(path: azig.Path(Room), ws: *ChatSocket) !void {
+    while (try ws.receive()) |message| {
+        try ws.send(.{ .room = path.room, .text = message.text });
+    }
+}
+```
+
+| Setting            | Default | Description                                                                              |
+|--------------------|---------|------------------------------------------------------------------------------------------|
+| `Receive`          | none    | A plain struct or a schema, read from JSON. Without it, `receive` gives a message's `kind` (`.text` or `.binary`) and `data`. |
+| `Send`             | none    | A plain struct or a schema, sent as JSON. Without it, use `ws.send(.text, data)` or `ws.send(.binary, data)`. |
+| `protocols`        | none    | Subprotocols, most preferred first. `ws.protocol` is the one agreed on, if any.          |
+| `max_message_size` | 1 MiB   | In bytes. A larger message closes the connection with `1009`.                            |
+
+* **`ws.receive()`** waits for the next message, which is valid until the next call. It returns `null`
+  once the connection is closed, and `error.ConnectionClosed` if it was lost.
+* **A message that does not match `Receive`** returns `error.InvalidMessage`. With a plain `try`, that
+  closes the connection with `1008`. To go on, catch it; `ws.issues()` says what was wrong.
+* **`ws.send(...)`** queues a message, and waits while the client is slow to read.
+* **`ws.close(code, reason)`** closes the connection. So does returning from the handler (`1000`), or
+  failing (`1011`, with the error logged).
+* **Use `ws` only inside the handler**, not from offloaded code.
+* **Don't allocate from the request's arena for each message**: it is only freed once the handler returns.
+
+Middlewares run before the connection is upgraded, so they can still refuse it with an error response,
+and `next.run()` returns once it is closed. A request that is not a WebSocket handshake gets a `426`.
+
+`handler_timeout` does not limit an open connection. Once the client is gone, it is how long the handler
+may go on, to clean up, before it is canceled. Each connection counts toward `limits.max_connections`.
+
+Routers and routes set the rest in the `websocket` [route setting](#route-settings):
+
+```zig
+const router: azig.Router = .{
+    .websocket = .{ .origins = &.{"https://app.example.com"} },
+    .routes = &.{...},
+};
+```
+
+| Field           | Default     | Description                                                                       |
+|-----------------|-------------|-----------------------------------------------------------------------------------|
+| `origins`       | same origin | Origins that may connect; others get a `403`. `"*"` allows all. Requests without an `Origin`, which don't come from browsers, always pass. |
+| `ping_interval` | 30 s        | How often silent clients are pinged. One that doesn't answer before the next ping is disconnected. |
+| `send_timeout`  | 15 s        | How long a client may go without reading what it is sent.                         |
+
+Browsers let any site open a WebSocket to yours, with the user's cookies, and [CORS](#cors) does not
+apply. That is what `origins` is for. Behind a proxy that changes the `Host` header, list your origins.
+
 ## Jobs
 
 Jobs are functions the server runs at fixed intervals, passed in the `.jobs` option of `run` or
@@ -871,6 +935,9 @@ test "users are created" {
   `client.deinit()`. When a request failed, `err` is the error behind it, which tells you what
   caused a 500.
 * `request` takes a `.body` for anything other than JSON. Set its `Content-Type` in `.headers`.
+* `client.websocket("/rooms/1", .{})` opens a [WebSocket](#websockets), with `send`, `sendJson`, `receive`,
+  `receiveJson` and `close`, which returns the handler's error. If the handshake was refused,
+  `response.status` is not `.switching_protocols`.
 * Handlers run on `std.testing.io`, one request at a time. Timeouts and jobs don't run, and of the
   config only `limits.max_payload_size` has an effect.
 
@@ -891,3 +958,4 @@ of their methods only work on ones azig has made.
 | [`offload`](examples/offload.zig)            | `yield`, `offload` and offloaded handlers                  |
 | [`cookies`](examples/cookies.zig)            | Setting, reading, signing and clearing cookies             |
 | [`jobs`](examples/jobs.zig)                  | Jobs with `.once` and `.per_process` scopes                |
+| [`websocket`](examples/websocket.zig)        | Typed and raw WebSocket messages, and a push-only socket   |

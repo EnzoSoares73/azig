@@ -133,20 +133,25 @@ fn validateHeader(name: []const u8, value: []const u8) Response.Error!void {
     }
 }
 
-/// Replaces the contents of `out`, reusing its capacity. `out` is left empty on error.
-pub fn serializeInto(self: *Response, allocator: mem.Allocator, out: *std.ArrayList(u8), send_body: bool) mem.Allocator.Error!void {
-    out.clearRetainingCapacity();
-    errdefer out.clearRetainingCapacity();
-
-    var digits: [std.fmt.count("{d}", .{std.math.maxInt(u64)})]u8 = undefined;
-
+/// Without `Content-Length` and the empty line.
+pub fn appendHead(self: *Response, allocator: mem.Allocator, out: *std.ArrayList(u8)) mem.Allocator.Error!void {
+    var digits: [std.fmt.count("{d}", .{std.math.maxInt(@typeInfo(std.http.Status).@"enum".tag_type)})]u8 = undefined;
     const status = digits[0..std.fmt.printInt(&digits, @backingInt(self.status), 10, .lower, .{})];
     try appendParts(out, allocator, &.{ "HTTP/1.1 ", status, " ", reasonPhrase(self.status), "\r\n" });
 
     for (slotOf(self).headers.items()) |field| {
         try appendParts(out, allocator, &.{ field.name, ": ", field.value, "\r\n" });
     }
+}
 
+/// Replaces the contents of `out`, reusing its capacity. `out` is left empty on error.
+pub fn serializeInto(self: *Response, allocator: mem.Allocator, out: *std.ArrayList(u8), send_body: bool) mem.Allocator.Error!void {
+    out.clearRetainingCapacity();
+    errdefer out.clearRetainingCapacity();
+
+    try appendHead(self, allocator, out);
+
+    var digits: [std.fmt.count("{d}", .{std.math.maxInt(u64)})]u8 = undefined;
     const body = self.body orelse "";
     const content_length = digits[0..std.fmt.printInt(&digits, body.len, 10, .lower, .{})];
     try appendParts(out, allocator, &.{ "Content-Length: ", content_length, "\r\n\r\n", if (send_body) body else "" });

@@ -52,6 +52,9 @@ test {
     _ = @import("server/worker.zig");
 
     _ = @import("websocket/frame.zig");
+    _ = @import("websocket/handshake.zig");
+    _ = @import("websocket/session.zig");
+    _ = @import("websocket/websocket.zig");
 
     std.testing.refAllDecls(@This());
 }

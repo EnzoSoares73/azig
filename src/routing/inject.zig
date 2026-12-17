@@ -18,6 +18,8 @@ const RouteConfig = @import("router.zig").RouteConfig;
 const comptimeJoin = @import("../util.zig").comptimeJoin;
 const fieldIndexOfType = @import("../util.zig").fieldIndexOfType;
 const libuv_io = @import("../io/libuv.zig");
+const websocket = @import("../websocket/websocket.zig");
+const handshake = @import("../websocket/handshake.zig");
 
 const logger = std.log.scoped(.route);
 const json_media_type = "application/json";
@@ -46,11 +48,11 @@ pub const Issues = struct {
         return self.addAt(self.path, message);
     }
 
-    pub fn addAt(self: *Issues, path: []const u8, message: []const u8) !void {
+    pub fn addAt(self: *Issues, path: []const u8, message: []const u8) error{OutOfMemory}!void {
         try self.all.list.append(self.all.arena, .{ .location = self.location, .path = path, .message = message });
     }
 
-    fn addAll(self: *Issues, found: []const sv.Issue) !void {
+    fn addAll(self: *Issues, found: []const sv.Issue) error{OutOfMemory}!void {
         const arena = self.all.arena;
         for (found) |issue| {
             var message: std.Io.Writer.Allocating = .init(arena);
@@ -63,6 +65,13 @@ pub const Issues = struct {
         self.all.malformed = true;
     }
 };
+
+pub fn issuesOf(arena: std.mem.Allocator, location: []const u8, found: []const sv.Issue) error{OutOfMemory}![]const Issue {
+    var all: IssueList = .{ .arena = arena };
+    var issues: Issues = .{ .all = &all, .location = location, .path = "" };
+    try issues.addAll(found);
+    return all.list.items;
+}
 
 pub const ExtractContext = struct {
     request: *const Request,
@@ -124,7 +133,7 @@ fn isForm(comptime B: type) bool {
     return @hasDecl(B, "form_schema");
 }
 
-fn SchemaOf(comptime T: type, comptime what: []const u8) type {
+pub fn SchemaOf(comptime T: type, comptime what: []const u8) type {
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
             if (isForm(T) or (@hasDecl(T, "Type") and @hasDecl(T, "fromValue"))) return T;
@@ -303,16 +312,17 @@ fn JsonWith(comptime S: type) type {
         }
 
         fn checkConstraints(arena: std.mem.Allocator, value: S.Type, request: *const Request) !void {
-            const result = try sv.validateLeaky(S, arena, value);
-            if (result == .ok) return;
-            for (result.issues()) |issue| {
-                logger.warn("{t} {s}: the response body does not match its schema: {f}", .{
-                    request.method, request.path, issue.formatWith(sv.English{}),
-                });
-            }
-            return HttpError.InternalServerError;
+            if (!try matchesSchema(S, arena, value, "{t} {s}: the response body", .{ request.method, request.path })) return HttpError.InternalServerError;
         }
     };
+}
+
+/// Logs what does not match.
+pub fn matchesSchema(comptime S: type, arena: std.mem.Allocator, value: S.Type, comptime what: []const u8, args: anytype) error{OutOfMemory}!bool {
+    const result = try sv.validateLeaky(S, arena, value);
+    if (result == .ok) return true;
+    for (result.issues()) |issue| logger.warn(what ++ " does not match its schema: {f}", args ++ .{issue.formatWith(sv.English{})});
+    return false;
 }
 
 fn FnType(comptime f: anytype) type {
@@ -522,6 +532,26 @@ pub fn configFor(comptime f: anytype, comptime middlewares: anytype, comptime co
     }
 }
 
+fn webSocketOf(comptime f: anytype) ?type {
+    for (paramTypes(f)) |maybe_t| if (websocket.of(maybe_t orelse continue)) |W| return W;
+    return null;
+}
+
+pub fn checkWebSocket(comptime f: anytype, comptime middlewares: anytype, comptime method: ?std.http.Method, comptime own: RouteConfig, comptime offloaded: bool, comptime where: []const u8) void {
+    if (webSocketOf(f) == null) {
+        if (own.websocket != null) @compileError(where ++ ": sets websocket options, but its handler takes no *azig.WebSocket");
+        return;
+    }
+    if (method != .GET) @compileError(where ++ ": a handler that takes a *azig.WebSocket must be a GET route");
+    if (offloaded) @compileError(where ++ ": a handler that takes a *azig.WebSocket can't be offloaded; set .offload = false and use azig.offload inside it");
+    if (Payload(f) != void) @compileError(where ++ ": a handler that takes a *azig.WebSocket returns void, got " ++ @typeName(Payload(f)));
+    if (std.mem.findScalar(?type, paramTypes(f), *Response) != null)
+        @compileError(where ++ ": a handler that takes a *azig.WebSocket has no *azig.Response, as the 101 is already sent; set its headers in a middleware");
+    for (extractorTypes(f, middlewares)) |T| {
+        if (@hasDecl(ImplOf(T).?, "body_schema")) @compileError(where ++ ": a WebSocket handshake has no body, so its route can't take a Body");
+    }
+}
+
 fn checkInjected(comptime Injected: type, comptime RequestContext: type) void {
     const type_info = @typeInfo(Injected);
     if (type_info != .@"struct" or !type_info.@"struct".is_tuple)
@@ -532,6 +562,8 @@ fn checkInjected(comptime Injected: type, comptime RequestContext: type) void {
             @compileError("injected values hold two " ++ @typeName(T) ++ "; wrap one in its own struct to tell them apart");
         if (extractorOf(T) != null)
             @compileError("cannot inject " ++ @typeName(T) ++ ": it is an extractor");
+        if (websocket.of(T) != null)
+            @compileError("cannot inject " ++ @typeName(T) ++ ": handlers get their own");
         const reserved = [_]type{ std.Io, *Request, *const Request, *Response, std.mem.Allocator, Next, ExtractContext, *Issues };
         if (std.mem.findScalar(type, &reserved, T) != null or (RequestContext != void and T == *RequestContext))
             @compileError("cannot inject " ++ @typeName(T) ++ ": azig already fills parameters of that type");
@@ -608,6 +640,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             store: *const Store(types),
             action: Next,
             io: std.Io,
+            socket: anytype,
         ) std.meta.ArgsTuple(FnType(f)) {
             const state = next_mod.stateOf(action);
             var args: std.meta.ArgsTuple(FnType(f)) = undefined;
@@ -632,6 +665,8 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                     args[i] = injected(action)[k];
                 } else if (comptime RequestContext != void and T == *RequestContext) {
                     args[i] = @ptrCast(@alignCast(state.chain.request_context));
+                } else if (comptime T == @TypeOf(socket)) {
+                    args[i] = socket;
                 } else if (comptime T == Next) {
                     if (is_handler) @compileError(where ++ ": only middlewares can take an Next, to call next");
                     args[i] = action;
@@ -660,9 +695,15 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
             return struct {
                 const types = extractorTypes(f, middlewares);
                 const S = Store(types);
+                const Socket = webSocketOf(f);
 
                 fn run(action: Next) anyerror!void {
-                    try next_mod.checkRoute(action);
+                    if (Socket == null) {
+                        try next_mod.checkRoute(action);
+                    } else {
+                        const state = next_mod.stateOf(action);
+                        try handshake.check(state.request, state.response, state.chain.config.websocket.origins);
+                    }
                     var store = emptyStore(types);
                     var inner = next_mod.stateOf(action).*;
                     inner.chain.middleware_list = &.{};
@@ -681,7 +722,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                             try extractFor(middlewares[k], name, types, store, action);
                             var next = state.*;
                             next.chain.endpoint = step(k + 1);
-                            try Caller(middlewares[k]).call(argsFor(middlewares[k], name, false, types, store, next_mod.of(&next), next.io));
+                            try Caller(middlewares[k]).call(argsFor(middlewares[k], name, false, types, store, next_mod.of(&next), next.io, {}));
                         }
                     }.run;
                 }
@@ -689,9 +730,13 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 fn finish(action: Next, store: *S) anyerror!void {
                     try extractFor(f, where, types, store, action);
                     const state = next_mod.stateOf(action);
+                    if (Socket) |W| {
+                        var socket = try websocket.open(W, state);
+                        return websocket.finish(&socket, Caller(f).call(argsFor(f, where, true, types, store, action, state.io, &socket)));
+                    }
                     const offloaded = state.chain.config.offload;
                     const io = if (offloaded) libuv_io.threadedIo(state.io) else state.io;
-                    const args = argsFor(f, where, true, types, store, action, io);
+                    const args = argsFor(f, where, true, types, store, action, io, {});
                     const result = if (offloaded)
                         try libuv_io.offload(state.io, Caller(f).call, .{args})
                     else
@@ -713,7 +758,7 @@ pub fn Injector(comptime Injected: type, comptime RequestContext: type) type {
                 fn run(next: Next) anyerror!void {
                     var store = emptyStore(types);
                     try extractFor(f, where, types, &store, next);
-                    try Caller(f).call(argsFor(f, where, false, types, &store, next, next_mod.stateOf(next).io));
+                    try Caller(f).call(argsFor(f, where, false, types, &store, next, next_mod.stateOf(next).io, {}));
                 }
             }.run;
         }

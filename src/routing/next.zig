@@ -5,6 +5,7 @@ const Response = @import("../http/response.zig").Response;
 const negotiation = @import("../http/negotiation.zig");
 const HttpError = @import("../http/http_error.zig").HttpError;
 const ResolvedRouteConfig = @import("router.zig").ResolvedRouteConfig;
+const Upgrade = @import("../websocket/session.zig").Upgrade;
 
 /// Middlewares call `run` to continue the request.
 pub const Next = struct {
@@ -48,6 +49,7 @@ pub const Chain = struct {
     request_context: *anyopaque = undefined,
     config: *const ResolvedRouteConfig = &ResolvedRouteConfig.default,
     extracted: ?*anyopaque = null,
+    upgrade: ?*Upgrade = null,
 };
 
 pub fn checkRoute(action: Next) !void {

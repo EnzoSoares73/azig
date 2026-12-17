@@ -10,6 +10,7 @@ const http_response = @import("../http/response.zig");
 const Response = http_response.Response;
 const negotiation = @import("../http/negotiation.zig");
 const Field = @import("../http/fields.zig").Field;
+const WebSocketOptions = @import("../websocket/handshake.zig").Options;
 
 pub const max_params = 8;
 
@@ -31,6 +32,7 @@ pub const RouteConfig = struct {
     max_payload_size: ?u64 = null,
     handler_timeout: ?std.Io.Duration = null,
     on_error: ?Formatter = null,
+    websocket: ?WebSocketOptions = null,
 
     fn of(comptime x: anytype) RouteConfig {
         var out: RouteConfig = .{};
@@ -61,6 +63,7 @@ pub const ResolvedRouteConfig = struct {
     /// Milliseconds. Null when the server's `handler_timeout` applies.
     handler_timeout: ?u64 = null,
     on_error: Formatter = failure.problemJson,
+    websocket: WebSocketOptions = .{},
 
     pub const default: ResolvedRouteConfig = .{};
 
@@ -81,6 +84,10 @@ pub const ResolvedRouteConfig = struct {
                 @compileError("route " ++ route ++ ": \"" ++ range ++ "\" in consumes is not a type/subtype, type/* or */* without parameters");
         }
         checkDuplicates(consumes, route, "consumes");
+        if (o.websocket) |websocket| {
+            if (websocket.ping_interval.nanoseconds <= 0 or websocket.send_timeout.nanoseconds <= 0)
+                @compileError("route " ++ route ++ ": websocket durations must be positive; use .max for no limit");
+        }
         if (o.handler_timeout) |timeout| {
             if (timeout.nanoseconds <= 0) @compileError("route " ++ route ++ ": handler_timeout must be positive; use .max for no limit");
         }
@@ -93,6 +100,7 @@ pub const ResolvedRouteConfig = struct {
             .max_payload_size = o.max_payload_size,
             .handler_timeout = if (o.handler_timeout) |timeout| util.milliseconds(timeout) else null,
             .on_error = o.on_error orelse failure.problemJson,
+            .websocket = o.websocket orelse .{},
         };
     }
 
@@ -131,6 +139,8 @@ pub const Router = struct {
     handler_timeout: ?std.Io.Duration = null,
     /// Turns errors into responses. The root's also answers errors found before routing.
     on_error: ?Formatter = null,
+    /// For the handlers that take a `*azig.WebSocket`.
+    websocket: ?WebSocketOptions = null,
 
     /// `.of(.{ authenticate, logRequest })`
     pub const Middlewares = struct {
@@ -174,6 +184,7 @@ pub const Router = struct {
             max_payload_size: ?u64 = null,
             handler_timeout: ?std.Io.Duration = null,
             on_error: ?Formatter = null,
+            websocket: ?WebSocketOptions = null,
         };
 
         pub fn on(comptime method: Method, comptime path: []const u8, comptime f: anytype, comptime opts: Options) Route {
@@ -536,6 +547,7 @@ const Builder = struct {
             .allow = &.{},
             .config = .resolve(scope.config.merge(own), n.path),
         };
+        inject.checkWebSocket(route.function(), route.middlewares.tuple(), route.method, route.config, n.entries[n.entries_len].config.offload, where);
         n.entries_len += 1;
     }
 

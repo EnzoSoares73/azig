@@ -6,6 +6,7 @@ const Response = http_response.Response;
 const failure = @import("../http/failure.zig");
 const next_mod = @import("next.zig");
 const routing = @import("router.zig");
+const logger = std.log.scoped(.route);
 
 pub const Dispatch = struct {
     state: next_mod.State,
@@ -62,6 +63,11 @@ pub const Dispatch = struct {
         const request = self.state.request;
         const response = self.state.response;
         self.respond() catch |err| {
+            if (self.state.chain.upgrade) |upgrade| if (upgrade.started) {
+                // Too late for an error response.
+                if (err != error.InvalidMessage) logger.warn("{t} {s} failed after its WebSocket was opened: {t}", .{ request.method, request.path, err });
+                return err;
+            };
             failure.respond(self.on_error, failure.of(response, err), request, response);
             if (self.allow.len > 0 and response.status == .method_not_allowed) {
                 response.addHeader("Allow", self.allow) catch http_response.setResponseError(response, .internal_server_error);

@@ -129,6 +129,7 @@ pub fn Worker(comptime internals: anytype) type {
                 .connections = 0,
                 .deadlines = undefined,
                 .max_payload_size = config.limits.max_payload_size,
+                .websocket_buffer = undefined,
             };
         }
 

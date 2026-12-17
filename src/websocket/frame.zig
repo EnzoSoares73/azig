@@ -17,7 +17,22 @@ pub const Opcode = enum(u4) {
     }
 };
 
-pub const Kind = enum { text, binary };
+pub const Kind = enum {
+    text,
+    binary,
+
+    pub fn opcode(self: Kind) Opcode {
+        return switch (self) {
+            .text => .text,
+            .binary => .binary,
+        };
+    }
+};
+
+pub const Message = struct {
+    kind: Kind,
+    data: []const u8,
+};
 
 pub const CloseCode = enum(u16) {
     normal = 1000,
@@ -45,7 +60,7 @@ pub const Close = struct {
 
 /// Slices are valid until the decoder's next call.
 pub const Event = union(enum) {
-    message: struct { kind: Kind, data: []const u8 },
+    message: Message,
     ping: []const u8,
     pong: []const u8,
     close: Close,

@@ -21,6 +21,8 @@ const Task = @import("../io/libuv.zig").Task;
 const Deadline = @import("deadlines.zig").Deadline;
 const Deadlines = @import("deadlines.zig").Deadlines;
 const DeadlineKind = @import("deadlines.zig").Kind;
+const WebSocketSession = @import("../websocket/session.zig").Session;
+const Upgrade = @import("../websocket/session.zig").Upgrade;
 const logger = std.log.scoped(.server);
 
 const max_head_size: usize = suggested_buffer_size;
@@ -39,6 +41,8 @@ const Phase = enum {
     reading,
     processing,
     writing,
+    /// A WebSocket.
+    upgraded,
     draining,
     closing,
 };
@@ -47,6 +51,21 @@ const AfterWrite = enum {
     read_next,
     close,
     linger,
+};
+
+const Upgraded = struct {
+    session: WebSocketSession,
+    /// Milliseconds.
+    ping_interval: u64,
+    /// Milliseconds.
+    send_timeout: u64,
+    /// Milliseconds. Starts once the connection is over.
+    handler_timeout: u64,
+    stage: enum { open, closing, ended } = .open,
+    paused: bool = false,
+    awaiting_pong: bool = false,
+    /// Bytes, when the send deadline was last armed.
+    unsent: usize = 0,
 };
 
 const BodyMode = enum {
@@ -77,8 +96,8 @@ fn logStreamError(comptime operation: []const u8, status: c_int) void {
 }
 
 // Invariants:
-// - Reading runs only in `.reading` and `.draining`; while processing, the handler task owns the
-//   request and its buffer.
+// - Reading runs only in `.reading`, `.upgraded` and `.draining`; the handler task owns the request
+//   and its buffer, so `.upgraded` reads into another one.
 // - The state goes back to the pool only once its stream is closed and no task or write is pending.
 pub fn Connection(comptime RequestContext: type) type {
     return struct {
@@ -113,6 +132,8 @@ pub fn Connection(comptime RequestContext: type) type {
         stream_open: bool,
         deadline: Deadline,
         task_owner: TaskOwner,
+        websocket: ?*Upgraded,
+        send_deadline: Deadline,
 
         const State = @This();
         const StatePool = ReusePool(State, reuse_pool.Plain(State));
@@ -137,6 +158,8 @@ pub fn Connection(comptime RequestContext: type) type {
             connections: u32,
             deadlines: Deadlines,
             max_payload_size: u64,
+            /// Shared by every WebSocket: libuv fills it right before `onRead`.
+            websocket_buffer: [suggested_buffer_size]u8,
 
             pub fn initPools(ctx: *Context) mem.Allocator.Error!void {
                 ctx.request_allocator = try .initPreheated(ctx.allocator, ctx.pool_size);
@@ -171,7 +194,7 @@ pub fn Connection(comptime RequestContext: type) type {
 
             if (uv.uv_handle_get_type(handle) == @as(uv.uv_handle_type, uv.UV_TCP)) {
                 const state: *State = @ptrCast(@alignCast(handle.*.data));
-                closeConnection(state);
+                if (state.phase == .upgraded) stopWebSocket(state) else closeConnection(state);
             }
         }
 
@@ -213,6 +236,8 @@ pub fn Connection(comptime RequestContext: type) type {
                 .stream_open = false,
                 .deadline = .{},
                 .task_owner = .{ .connection = state },
+                .websocket = null,
+                .send_deadline = .{},
             };
 
             if (uv.uv_tcp_init(listener.*.loop, &state.client) != 0) {
@@ -240,7 +265,7 @@ pub fn Connection(comptime RequestContext: type) type {
         }
 
         fn startReading(state: *State) void {
-            std.debug.assert(state.phase == .reading or state.phase == .draining);
+            std.debug.assert(state.phase == .reading or state.phase == .upgraded or state.phase == .draining);
             _ = uv.uv_read_start(state.stream(), allocBuffer, onRead);
         }
 
@@ -314,8 +339,10 @@ pub fn Connection(comptime RequestContext: type) type {
 
             finishRequest(state, response);
 
-            if (state.phase == .closing) {
-                tryFreeState(state);
+            switch (state.phase) {
+                .closing => tryFreeState(state),
+                .upgraded => serviceWebSocket(state),
+                else => {},
             }
         }
 
@@ -343,7 +370,9 @@ pub fn Connection(comptime RequestContext: type) type {
 
             if (RequestContext != void) state.request_context = .{};
             const request_context: *anyopaque = if (RequestContext == void) undefined else &state.request_context;
-            const dispatch: Dispatch = .init(ctx.routes, ctx.lio.io(), ctx.injected, request_context, request, response);
+            var upgrade: Upgrade = .{ .context = state, .startFn = startWebSocket };
+            var dispatch: Dispatch = .init(ctx.routes, ctx.lio.io(), ctx.injected, request_context, request, response);
+            dispatch.state.chain.upgrade = &upgrade;
             // Any other phase means the request has already timed out or been dropped.
             if (state.phase == .processing) {
                 if (dispatch.handler_timeout) |timeout| ctx.deadlines.arm(&state.deadline, .handler, timeout);
@@ -353,6 +382,7 @@ pub fn Connection(comptime RequestContext: type) type {
 
         fn onRead(handle: [*c]uv.uv_stream_t, nread: isize, buf: [*c]const uv.uv_buf_t) callconv(.c) void {
             const state: *State = @ptrCast(@alignCast(handle.*.data));
+            if (state.phase == .upgraded) return onWebSocketRead(state, nread);
 
             if (buf.*.base == null) {
                 logger.debug("Closing connection", .{});
@@ -562,6 +592,169 @@ pub fn Connection(comptime RequestContext: type) type {
             startReading(state);
         }
 
+        /// Runs in the handler's task, which keeps the state alive.
+        fn startWebSocket(arg: *anyopaque, args: Upgrade.Start) anyerror!*WebSocketSession {
+            const state: *State = @ptrCast(@alignCast(arg));
+            const ctx = state.context;
+            // The request has timed out or been dropped.
+            if (state.phase != .processing) return error.Canceled;
+
+            const upgraded = try ctx.allocator.create(Upgraded);
+            errdefer ctx.allocator.destroy(upgraded);
+            upgraded.* = .{
+                .session = .init(ctx.lio.io(), ctx.allocator, args.max_message_size, .{ .context = state, .func = onWebSocketChange }),
+                .ping_interval = util.milliseconds(args.config.websocket.ping_interval),
+                .send_timeout = util.milliseconds(args.config.websocket.send_timeout),
+                .handler_timeout = args.config.handler_timeout orelse ctx.handler_timeout,
+            };
+            const session = &upgraded.session;
+            errdefer session.deinit();
+            try http_response.appendHead(args.response, ctx.allocator, &session.output);
+            try session.output.appendSlice(ctx.allocator, "\r\n");
+
+            state.websocket = upgraded;
+            state.phase = .upgraded;
+            session.feed(state.read_buf.items[state.request_len..]);
+            state.read_buf.items.len = state.request_len;
+
+            armDeadline(state, .ping);
+            startReading(state);
+            serviceWebSocket(state);
+            return session;
+        }
+
+        fn onWebSocketChange(arg: *anyopaque) void {
+            serviceWebSocket(@ptrCast(@alignCast(arg)));
+        }
+
+        fn onWebSocketRead(state: *State, nread: isize) void {
+            if (nread == 0) return;
+            const ctx = state.context;
+            const upgraded = state.websocket.?;
+            if (nread < 0) {
+                if (nread != uv.UV_EOF) logStreamError("Read", @intCast(nread));
+                loseWebSocket(state);
+            } else {
+                upgraded.awaiting_pong = false;
+                if (upgraded.stage == .open) armDeadline(state, .ping);
+                upgraded.session.feed(ctx.websocket_buffer[0..@intCast(nread)]);
+                serviceWebSocket(state);
+            }
+            ctx.lio.drain();
+        }
+
+        fn loseWebSocket(state: *State) void {
+            state.websocket.?.session.lose();
+            serviceWebSocket(state);
+        }
+
+        /// Acts on what changed in the session.
+        fn serviceWebSocket(state: *State) void {
+            if (state.phase != .upgraded) return;
+            const upgraded = state.websocket.?;
+            writeWebSocket(state);
+
+            const status = upgraded.session.status();
+            if (upgraded.stage != .ended and upgraded.paused != status.is_full) {
+                upgraded.paused = status.is_full;
+                if (status.is_full) stopReading(state) else startReading(state);
+            }
+
+            const flushed = !status.has_output and !state.write_in_flight;
+            if (status.lost or (status.closed and flushed)) {
+                endWebSocket(state, status.lost);
+            } else if (status.close_queued and flushed and upgraded.stage == .open) {
+                upgraded.stage = .closing;
+                armDeadline(state, .linger);
+                if (status.failed) _ = uv.uv_shutdown(&state.shutdown_req, state.stream(), onShutdown);
+            }
+        }
+
+        /// The handle stays open while the handler runs, so that stopping the server finds it.
+        fn endWebSocket(state: *State, lost: bool) void {
+            const upgraded = state.websocket.?;
+            if (state.task == null) return closeConnection(state);
+            if (upgraded.stage == .ended) return;
+            upgraded.stage = .ended;
+            stopReading(state);
+            state.context.deadlines.disarm(&state.send_deadline);
+            if (!lost) _ = uv.uv_shutdown(&state.shutdown_req, state.stream(), onShutdown);
+            armDeadline(state, .handler);
+        }
+
+        fn writeWebSocket(state: *State) void {
+            const upgraded = state.websocket.?;
+            if (state.write_in_flight or upgraded.stage == .ended) return;
+            upgraded.session.takeOutput(&state.write_buf);
+            const bytes = state.write_buf.items;
+            if (bytes.len == 0) return;
+
+            var buf = uv.uv_buf_init(bytes.ptr, @intCast(bytes.len));
+            const result = uv.uv_write(&state.write_req, state.stream(), &buf, 1, onWebSocketWritten);
+            if (result != 0) {
+                logStreamError("Write", result);
+                resetWriteBuf(state);
+                upgraded.session.lose();
+                return;
+            }
+            state.write_in_flight = true;
+            armSendDeadline(state);
+        }
+
+        fn armSendDeadline(state: *State) void {
+            const upgraded = state.websocket.?;
+            upgraded.unsent = uv.uv_stream_get_write_queue_size(state.stream());
+            state.context.deadlines.arm(&state.send_deadline, .send, upgraded.send_timeout);
+        }
+
+        fn onWebSocketWritten(req: [*c]uv.uv_write_t, status: c_int) callconv(.c) void {
+            const state: *State = @ptrCast(@alignCast(req.*.handle.*.data));
+            state.write_in_flight = false;
+            resetWriteBuf(state);
+            if (state.phase == .closing) return tryFreeState(state);
+
+            const ctx = state.context;
+            ctx.deadlines.disarm(&state.send_deadline);
+            if (status < 0) {
+                logStreamError("Write", status);
+                state.websocket.?.session.lose();
+            }
+            serviceWebSocket(state);
+            ctx.lio.drain();
+        }
+
+        fn onPingDue(state: *State) void {
+            const upgraded = state.websocket.?;
+            // While paused, a pong could not be seen.
+            if (!upgraded.paused) {
+                if (upgraded.awaiting_pong) {
+                    logger.debug("WebSocket closing: the client did not answer a ping", .{});
+                    return loseWebSocket(state);
+                }
+                upgraded.awaiting_pong = true;
+                upgraded.session.ping();
+            }
+            armDeadline(state, .ping);
+            serviceWebSocket(state);
+        }
+
+        fn onSendTimeout(state: *State) void {
+            const is_progressing = uv.uv_stream_get_write_queue_size(state.stream()) < state.websocket.?.unsent;
+            if (is_progressing) return armSendDeadline(state);
+            logger.debug("WebSocket closing: the client stopped reading", .{});
+            loseWebSocket(state);
+        }
+
+        fn stopWebSocket(state: *State) void {
+            const upgraded = state.websocket.?;
+            if (state.task) |task| state.context.lio.cancelTask(task);
+            if (upgraded.stage == .ended) return;
+            // Armed now, as the close frame may be stuck behind a slow client.
+            upgraded.stage = .closing;
+            armDeadline(state, .linger);
+            upgraded.session.close(.going_away, "");
+        }
+
         fn createResponse(ctx: *Context) !*Response {
             return &(try ctx.response_allocator.acquire()).response;
         }
@@ -646,8 +839,10 @@ pub fn Connection(comptime RequestContext: type) type {
             const ctx = state.context;
             ctx.deadlines.arm(&state.deadline, kind, switch (kind) {
                 .idle => ctx.idle_timeout,
-                .handler => ctx.handler_timeout,
+                .handler => if (state.websocket) |upgraded| upgraded.handler_timeout else ctx.handler_timeout,
                 .linger => linger_timeout_ms,
+                .ping => state.websocket.?.ping_interval,
+                .send => unreachable, // `armSendDeadline`
             });
         }
 
@@ -656,16 +851,19 @@ pub fn Connection(comptime RequestContext: type) type {
         }
 
         pub fn onDeadline(deadline: *Deadline, kind: DeadlineKind) void {
-            const state: *State = @fieldParentPtr("deadline", deadline);
+            const state: *State = if (kind == .send) @fieldParentPtr("send_deadline", deadline) else @fieldParentPtr("deadline", deadline);
             switch (kind) {
                 .idle => onIdleTimeout(state),
                 .handler => onHandlerTimeout(state),
-                .linger => closeConnection(state),
+                .linger => if (state.websocket != null) loseWebSocket(state) else closeConnection(state),
+                .ping => onPingDue(state),
+                .send => onSendTimeout(state),
             }
         }
 
         /// The task still owns the request until its next cancelation point ends it.
         fn onHandlerTimeout(state: *State) void {
+            if (state.phase == .upgraded) return state.context.lio.cancelTask(state.task.?);
             std.debug.assert(state.phase == .processing);
             logger.debug("Request handler exceeded the timeout", .{});
             state.context.lio.cancelTask(state.task.?);
@@ -691,6 +889,7 @@ pub fn Connection(comptime RequestContext: type) type {
             }
 
             disarmDeadline(state);
+            state.context.deadlines.disarm(&state.send_deadline);
             uv.uv_close(@ptrCast(&state.client), onHandleClosed);
         }
 
@@ -710,6 +909,10 @@ pub fn Connection(comptime RequestContext: type) type {
 
             discardRequest(state);
             state.write_buf.deinit(allocator);
+            if (state.websocket) |upgraded| {
+                upgraded.session.deinit();
+                allocator.destroy(upgraded);
+            }
 
             logger.debug("Connection closed", .{});
             ctx.state_allocator.release(state);
@@ -719,6 +922,10 @@ pub fn Connection(comptime RequestContext: type) type {
         fn allocBuffer(handle: [*c]uv.uv_handle_t, _: usize, buf: [*c]uv.uv_buf_t) callconv(.c) void {
             const state: *State = @ptrCast(@alignCast(handle.*.data));
             const ctx = state.context;
+            if (state.phase == .upgraded) {
+                buf.* = uv.uv_buf_init(&ctx.websocket_buffer, ctx.websocket_buffer.len);
+                return;
+            }
 
             const old_items = state.read_buf.items;
             const missing = state.expected_len -| old_items.len;
