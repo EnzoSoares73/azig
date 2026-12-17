@@ -51,5 +51,7 @@ test {
     _ = @import("server/supervisor.zig");
     _ = @import("server/worker.zig");
 
+    _ = @import("websocket/frame.zig");
+
     std.testing.refAllDecls(@This());
 }
