@@ -35,6 +35,50 @@ pub const WaitList = struct {
     }
 };
 
+/// Saves the running context in `old` and resumes `new`.
+///
+/// On x86_64, std's inline `contextSwitch` is unsafe: LLVM ignores its `zmm` clobbers without
+/// AVX-512, so values kept in `xmm` registers across the switch come back as garbage, and its
+/// input register is also declared clobbered. There it is a C call instead, which has the caller
+/// save every `xmm` register.
+pub inline fn switchContext(old: *Io.fiber.Context, new: *Io.fiber.Context) void {
+    if (builtin.cpu.arch == .x86_64) {
+        const call: *const fn (old: *Io.fiber.Context, new: *Io.fiber.Context) callconv(.c) void = @ptrCast(&switchX86_64);
+        call(old, new);
+    } else {
+        _ = Io.fiber.contextSwitch(&.{ .old = old, .new = new });
+    }
+}
+
+/// System V ABI: `old` in rdi, `new` in rsi; rbx, rbp and r12-r15 belong to the caller.
+fn switchX86_64() callconv(.naked) void {
+    comptime {
+        const Context = Io.fiber.Context;
+        assert(@offsetOf(Context, "rsp") == 0 and @offsetOf(Context, "rbp") == 8 and @offsetOf(Context, "rip") == 16);
+    }
+    asm volatile (
+        \\ pushq %%rbx
+        \\ pushq %%r12
+        \\ pushq %%r13
+        \\ pushq %%r14
+        \\ pushq %%r15
+        \\ leaq 0f(%%rip), %%rax
+        \\ movq %%rsp, 0(%%rdi)
+        \\ movq %%rbp, 8(%%rdi)
+        \\ movq %%rax, 16(%%rdi)
+        \\ movq 0(%%rsi), %%rsp
+        \\ movq 8(%%rsi), %%rbp
+        \\ jmpq *16(%%rsi)
+        \\0:
+        \\ popq %%r15
+        \\ popq %%r14
+        \\ popq %%r13
+        \\ popq %%r12
+        \\ popq %%rbx
+        \\ retq
+    );
+}
+
 pub const Fiber = struct {
     lio: *Libuv,
     allocator: Allocator,

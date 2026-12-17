@@ -81,6 +81,14 @@ pub const TaskOwner = union(enum) {
     job: []const u8,
 };
 
+/// A client that disconnects is routine; only other failures are logged as errors.
+fn logStreamError(comptime operation: []const u8, status: c_int) void {
+    switch (status) {
+        uv.UV_ECONNRESET, uv.UV_ECONNABORTED, uv.UV_EPIPE => logger.debug(operation ++ " error: {s}", .{uv.uv_strerror(status)}),
+        else => logger.err(operation ++ " error: {s}", .{uv.uv_strerror(status)}),
+    }
+}
+
 // Connection invariants:
 // - Reading runs only in `.reading` and `.draining`; while processing, the handler task
 //   owns the request and its buffer.
@@ -307,7 +315,7 @@ pub fn Connection(comptime RequestContext: type) type {
             };
             const result = uv.uv_write(&state.write_req, state.stream(), &bufs, if (borrowed == null) 1 else 2, onWriteComplete);
             if (result != 0) {
-                logger.err("Write error: {s}", .{uv.uv_strerror(result)});
+                logStreamError("Write", result);
                 closeConnection(state);
                 return;
             }
@@ -405,16 +413,13 @@ pub fn Connection(comptime RequestContext: type) type {
             }
 
             if (nread < 0) {
-                switch (nread) {
-                    uv.UV_EOF => {},
-                    else => {
-                        // A client that gives up on a rejected request may reset the connection.
-                        if (state.phase == .draining) {
-                            logger.debug("Read error while draining: {s}", .{uv.uv_strerror(@intCast(nread))});
-                        } else {
-                            logger.err("Read error: {s}", .{uv.uv_strerror(@intCast(nread))});
-                        }
-                    },
+                if (nread != uv.UV_EOF) {
+                    // A client that gives up on a rejected request may reset the connection.
+                    if (state.phase == .draining) {
+                        logger.debug("Read error while draining: {s}", .{uv.uv_strerror(@intCast(nread))});
+                    } else {
+                        logStreamError("Read", @intCast(nread));
+                    }
                 }
                 closeConnection(state);
                 return;
@@ -500,7 +505,7 @@ pub fn Connection(comptime RequestContext: type) type {
             var buf = uv.uv_buf_init(@constCast(continue_response.ptr), continue_response.len);
             const result = uv.uv_write(&state.continue_req, state.stream(), &buf, 1, onContinueWritten);
             if (result != 0) {
-                logger.err("Write error: {s}", .{uv.uv_strerror(result)});
+                logStreamError("Write", result);
                 return error.WriteFailed;
             }
             state.continue_in_flight = true;
@@ -578,7 +583,7 @@ pub fn Connection(comptime RequestContext: type) type {
             }
 
             if (status < 0) {
-                logger.err("Write error: {s}", .{uv.uv_strerror(status)});
+                logStreamError("Write", status);
                 closeConnection(state);
                 return;
             }

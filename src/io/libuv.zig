@@ -475,7 +475,7 @@ pub const Libuv = struct {
         if (is_windows) {
             win.SwitchToFiber(fiber.platform);
         } else {
-            _ = Io.fiber.contextSwitch(&.{ .old = &lio.main, .new = &fiber.platform.context });
+            fiber_file.switchContext(&lio.main, &fiber.platform.context);
         }
     }
 
@@ -483,7 +483,7 @@ pub const Libuv = struct {
         if (is_windows) {
             win.SwitchToFiber(lio.main);
         } else {
-            _ = Io.fiber.contextSwitch(&.{ .old = &fiber.platform.context, .new = &lio.main });
+            fiber_file.switchContext(&fiber.platform.context, &lio.main);
         }
     }
 

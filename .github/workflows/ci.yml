@@ -40,3 +40,6 @@ jobs:
 
       - name: Run tests
         run: zig build test --summary all
+
+      - name: Run tests (ReleaseSafe)
+        run: zig build test --summary all -Doptimize=ReleaseSafe
